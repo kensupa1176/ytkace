@@ -39,6 +39,8 @@ void YTKACEInstallLiveActivities(void);
 // A playlist download's name and place, for the Live Activity.
 void YTKACELiveActivityBatch(NSString *_Nullable name, NSUInteger done, NSUInteger total, BOOL active);
 void YTKACEInstallDownloadResume(void);
+// Starts a sample Live Activity and says how it went.
+NSString *YTKACELiveActivityTestMessage(void);
 void YTKACERememberPendingDownload(NSString *identifier, NSDictionary *entry);
 void YTKACEPrunePendingDownloads(NSSet<NSString *> *active);
 void YTKACEInstallStartupHooks(void);

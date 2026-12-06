@@ -2,6 +2,7 @@
 #import "../../Runtime/Preferences.h"
 #import "../../Runtime/Localization.h"
 #import "../Downloads/DownloadProgressView.h"
+#import "../Downloads/DownloadLog.h"
 
 #import <MediaPlayer/MediaPlayer.h>
 #import <QuartzCore/QuartzCore.h>
@@ -30,18 +31,58 @@ static NSDate *YTKACELivePlayingStart;
 static BOOL YTKACELivePlayingShown;
 static NSUInteger YTKACELivePlayingIdle;
 
+static NSString *YTKACELiveLoadError;
+
 static Class YTKACELiveBridge(void) {
     static Class bridge;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         NSString *path = [NSBundle.mainBundle.privateFrameworksPath
             stringByAppendingPathComponent:@"YTKACELiveActivity.dylib"];
-        if ([NSFileManager.defaultManager fileExistsAtPath:path]) {
-            dlopen(path.fileSystemRepresentation, RTLD_NOW);
+        if (![NSFileManager.defaultManager fileExistsAtPath:path]) {
+            YTKACELiveLoadError = @"YTKACELiveActivity.dylib is not in the app";
+        } else if (dlopen(path.fileSystemRepresentation, RTLD_NOW) == NULL) {
+            const char *error = dlerror();
+            YTKACELiveLoadError = error != NULL ? @(error) : @"dlopen failed";
         }
         bridge = NSClassFromString(@"YTKACELiveActivityBridge");
+        if (bridge == Nil && YTKACELiveLoadError == nil) {
+            YTKACELiveLoadError = @"YTKACELiveActivityBridge class not found";
+        }
+        if (YTKACELiveLoadError != nil) {
+            YTKACEDownloadLog(@"live-activity", @"bridge unavailable: %@", YTKACELiveLoadError);
+        }
     });
     return bridge;
+}
+
+// Request failures land in the download log.
+static void YTKACELiveLogError(Class bridge) {
+    SEL getter = NSSelectorFromString(@"lastError");
+    SEL setter = NSSelectorFromString(@"setLastError:");
+    if (![bridge respondsToSelector:getter] || ![bridge respondsToSelector:setter]) return;
+    NSString *error = ((NSString *(*)(id, SEL))objc_msgSend)(bridge, getter);
+    if (error.length == 0) return;
+    YTKACEDownloadLog(@"live-activity", @"request failed: %@", error);
+    ((void (*)(id, SEL, NSString *))objc_msgSend)(bridge, setter, @"");
+}
+
+NSString *YTKACELiveActivityTestMessage(void) {
+    Class bridge = YTKACELiveBridge();
+    SEL selector = NSSelectorFromString(@"startTest");
+    if (![bridge respondsToSelector:selector]) {
+        return [NSString stringWithFormat:YTKACELocalized(@"The Live Activity part couldn't load (%@)."),
+                YTKACELiveLoadError ?: @"?"];
+    }
+    NSString *result = ((NSString *(*)(id, SEL))objc_msgSend)(bridge, selector);
+    if ([result isEqualToString:@"ok"]) {
+        return YTKACELocalized(@"A test is showing for 15 seconds. Go to the Home Screen or lock your iPhone to see it.");
+    }
+    if ([result isEqualToString:@"disabled"]) {
+        return YTKACELocalized(@"Live Activities are off for this app. Turn them on in iPhone Settings, under this app.");
+    }
+    YTKACEDownloadLog(@"live-activity", @"test failed: %@", result);
+    return [NSString stringWithFormat:YTKACELocalized(@"iOS refused the Live Activity: %@"), result];
 }
 
 static void YTKACELiveUpdate(NSString *kind, NSString *header, NSString *title, NSString *subtitle,
@@ -55,6 +96,7 @@ static void YTKACELiveUpdate(NSString *kind, NSString *header, NSString *title, 
                BOOL, BOOL, NSDate *, NSDate *))objc_msgSend)(
         bridge, selector, kind, header ?: @"", title ?: @"", subtitle ?: @"", progress, done, total,
         finished, playing, start, end);
+    YTKACELiveLogError(bridge);
 }
 
 static void YTKACELiveEnd(NSString *kind, double after) {

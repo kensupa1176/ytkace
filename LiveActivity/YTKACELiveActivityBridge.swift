@@ -7,6 +7,9 @@ import Foundation
 public final class YTKACELiveActivityBridge: NSObject {
     private static var activities: [String: Activity<YTKACEActivityAttributes>] = [:]
 
+    // The last request that failed, for YTKACE's log.
+    @objc public static var lastError: String = ""
+
     @objc public static var available: Bool {
         ActivityAuthorizationInfo().areActivitiesEnabled
     }
@@ -41,7 +44,28 @@ public final class YTKACELiveActivityBridge: NSObject {
             activities[kind] = try Activity.request(
                 attributes: YTKACEActivityAttributes(kind: kind), content: content, pushType: nil)
         } catch {
-            NSLog("YTKACE live activity %@ failed: %@", kind, String(describing: error))
+            lastError = "\(kind): \(error)"
+        }
+    }
+
+    // Shows a sample activity for 15 seconds. "ok", "disabled" or the error.
+    @objc(startTest)
+    public static func startTest() -> String {
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return "disabled" }
+        let state = YTKACEActivityAttributes.ContentState(
+            header: "YTKACE", title: "Live Activity", subtitle: "15s", progress: 0.5,
+            done: 1, total: 2, finished: false, playing: false, start: nil, end: nil)
+        do {
+            let activity = try Activity.request(
+                attributes: YTKACEActivityAttributes(kind: "test"),
+                content: ActivityContent(state: state, staleDate: nil), pushType: nil)
+            Task {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                await activity.end(nil, dismissalPolicy: .immediate)
+            }
+            return "ok"
+        } catch {
+            return String(describing: error)
         }
     }
 

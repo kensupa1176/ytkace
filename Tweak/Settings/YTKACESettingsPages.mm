@@ -2506,6 +2506,16 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
             YTKACEToggleDetail(@"Now Playing Live Activity",
                 @"Show the playing video on the Lock Screen and in the Dynamic Island.",
                 @"YTKACE.Preference.LiveActivity.NowPlaying"),
+            YTKACEActionDetail(@"Test Live Activity", @"Shows a sample and tells you if iOS refused it.",
+                               ^(UIViewController *controller) {
+                UIAlertController *alert = [UIAlertController
+                    alertControllerWithTitle:YTKACELocalized(@"Test Live Activity")
+                                     message:YTKACELiveActivityTestMessage()
+                              preferredStyle:UIAlertControllerStyleAlert];
+                [alert addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"OK")
+                    style:UIAlertActionStyleDefault handler:nil]];
+                [controller presentViewController:alert animated:YES completion:nil];
+            }),
             YTKACEToggleDetail(@"Compatible MP4",
                 @"Save videos as H.264 and AAC so they play anywhere, like on a PC or in editing apps. Up to 1080p.",
                 @"YTKACE.Preference.Downloads.CompatibleMP4"),
