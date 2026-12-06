@@ -30,6 +30,8 @@ void YTKACEInstallCustomFontHooks(void);
 NSInteger YTKACELaunchAnimationStyle(void);
 void YTKACEBeginLaunchAnimation(void);
 void YTKACEPreviewLaunchAnimation(void);
+void YTKACEInstallPlayerActionButtons(void);
+NSArray<NSString *> *YTKACEShortsButtonIDs(void);
 void YTKACEInstallStartupHooks(void);
 void YTKACEInstallPremiumLogoHooks(void);
 void YTKACEInstallBackgroundPlaybackHooks(void);

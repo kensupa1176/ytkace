@@ -4,6 +4,7 @@
 #import "../../Runtime/Preferences.h"
 #import "../Downloads/DownloadCoordinator.h"
 #import "../Downloads/DownloadLog.h"
+#import "../../Settings/YTKACEOrderEditorController.h"
 
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
@@ -267,9 +268,49 @@ static BOOL YTKACEShortsHasDislikeView(NSArray<UIView *> *actions) {
     return NO;
 }
 
+static NSString *const YTKACEShortsOrderKey = @"YTKACE.Preference.Shorts.ButtonOrder";
+
+NSArray<NSString *> *YTKACEShortsButtonIDs(void) {
+    return @[@"Like", @"Dislike", @"Comments", @"Share", @"Save", @"Remix", @"Sound", @"Ask"];
+}
+
+static BOOL YTKACEShortsCustomOrder(void) {
+    id stored = YTKACEPreferenceObject(YTKACEShortsOrderKey);
+    return [stored isKindOfClass:NSArray.class] && [stored count] != 0;
+}
+
+static NSString *YTKACEShortsActionName(UIView *view) {
+    NSString *identifier = view.accessibilityIdentifier.lowercaseString ?: @"";
+    if ([identifier isEqualToString:@"id.reel_like_button"]) return @"Like";
+    if ([identifier isEqualToString:@"id.reel_dislike_button"] ||
+        [identifier isEqualToString:@"id.ytkace_dislike_button"]) return @"Dislike";
+    if ([identifier isEqualToString:@"id.reel_comment_button"]) return @"Comments";
+    if ([identifier isEqualToString:@"id.reel_share_button"]) return @"Share";
+    if ([identifier isEqualToString:@"id.reel_remix_button"]) return @"Remix";
+    if ([identifier isEqualToString:@"id.reel_pivot_button"]) return @"Sound";
+    if (YTKACEShortsIsAskButton(identifier)) return @"Ask";
+    // Save is the only rail button collected without an identifier.
+    if (identifier.length == 0) return @"Save";
+    return @"";
+}
+
 static UIView *YTKACEVisibleShortsAction(UIView *root) {
     NSMutableArray<UIView *> *actions = [NSMutableArray array];
     YTKACECollectShortsActions(root, root, NO, actions);
+    // Reordered: whichever button ended up on top.
+    if (YTKACEShortsCustomOrder()) {
+        UIView *top = nil;
+        CGFloat topY = CGFLOAT_MAX;
+        for (UIView *action in actions) {
+            if (YTKACEShortsPlaybackOverlay(action, root) == nil) continue;
+            CGFloat y = CGRectGetMinY([action convertRect:action.bounds toView:root]);
+            if (y < topY) {
+                topY = y;
+                top = action;
+            }
+        }
+        return top;
+    }
     NSString *expected = nil;
     if (!YTKACEFeatureEnabled(@"YTKACE.Preference.Shorts.LikeHidden")) {
         expected = @"id.reel_like_button";
@@ -323,8 +364,57 @@ static UIView *YTKACECurrentShortsPlaybackOverlay(UIView *root) {
     return nil;
 }
 
+// The rail's spots stay where YouTube put them; the shown buttons fill the
+// lowest ones, top to bottom in the saved order.
+static void YTKACEOrderShortsRail(NSArray<UIView *> *actions, UIView *root) {
+    NSArray<NSString *> *order = YTKACEResolvedOrder(YTKACEShortsOrderKey, YTKACEShortsButtonIDs());
+    NSMapTable<UIView *, NSMutableArray<UIView *> *> *groups =
+        [NSMapTable strongToStrongObjectsMapTable];
+    for (UIView *action in actions) {
+        UIView *overlay = YTKACEShortsPlaybackOverlay(action, root) ?: root;
+        NSMutableArray<UIView *> *group = [groups objectForKey:overlay];
+        if (group == nil) {
+            group = [NSMutableArray array];
+            [groups setObject:group forKey:overlay];
+        }
+        [group addObject:action];
+    }
+    for (UIView *overlay in groups) {
+        NSArray<UIView *> *group = [groups objectForKey:overlay];
+        NSMutableArray<NSNumber *> *slots = [NSMutableArray array];
+        NSMutableArray<UIView *> *shown = [NSMutableArray array];
+        for (UIView *action in group) {
+            [slots addObject:@(CGRectGetMinY([action convertRect:action.bounds toView:root]))];
+            if (!action.hidden) [shown addObject:action];
+        }
+        [slots sortUsingSelector:@selector(compare:)];
+        [shown sortUsingComparator:^NSComparisonResult(UIView *left, UIView *right) {
+            NSUInteger leftRank = [order indexOfObject:YTKACEShortsActionName(left)];
+            NSUInteger rightRank = [order indexOfObject:YTKACEShortsActionName(right)];
+            if (leftRank == rightRank) {
+                CGFloat leftY = CGRectGetMinY([left convertRect:left.bounds toView:root]);
+                CGFloat rightY = CGRectGetMinY([right convertRect:right.bounds toView:root]);
+                if (leftY == rightY) return NSOrderedSame;
+                return leftY < rightY ? NSOrderedAscending : NSOrderedDescending;
+            }
+            return leftRank < rightRank ? NSOrderedAscending : NSOrderedDescending;
+        }];
+        NSUInteger first = slots.count - shown.count;
+        for (NSUInteger index = 0; index < shown.count; index++) {
+            UIView *action = shown[index];
+            NSValue *baselineValue = objc_getAssociatedObject(
+                action, YTKACEShortsRailTransformAssociation);
+            CGFloat current = CGRectGetMinY([action convertRect:action.bounds toView:root]);
+            CGFloat target = slots[first + index].doubleValue;
+            action.transform = CGAffineTransformTranslate(
+                baselineValue.CGAffineTransformValue, 0.0, target - current);
+        }
+    }
+}
+
 static void YTKACECompactShortsRail(UIView *root) {
-    if (!YTKACEAnyShortsActionHidden()) return;
+    BOOL ordered = YTKACEShortsCustomOrder();
+    if (!ordered && !YTKACEAnyShortsActionHidden()) return;
     NSMutableArray<UIView *> *actions = [NSMutableArray array];
     YTKACECollectShortsActions(root, root, YES, actions);
     for (UIView *action in actions) {
@@ -337,6 +427,10 @@ static void YTKACECompactShortsRail(UIView *root) {
                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         action.transform = baselineValue.CGAffineTransformValue;
+    }
+    if (ordered) {
+        YTKACEOrderShortsRail(actions, root);
+        return;
     }
     for (UIView *action in actions) {
         NSValue *baselineValue = objc_getAssociatedObject(

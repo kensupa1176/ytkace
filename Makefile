@@ -70,6 +70,7 @@ YTKACE_FILES = \
 	Tweak/Features/Streaming/TVClient.mm \
 	Tweak/Features/Streaming/HLSPlayback.mm \
 	Tweak/Features/Interface/HomeTabs.mm \
+	Tweak/Features/Interface/PlayerActionButtons.mm \
 	Tweak/UI/ExtraDim.mm \
 	Tweak/Features/Playback/RemoteSkip.mm \
 	Tweak/Features/Shorts/ShortsHooks.mm \
@@ -118,7 +119,8 @@ YTKACE_FILES = \
 	Tweak/Settings/YTKACETabEditorController.mm \
 	Tweak/Settings/YTKACEActionBarLayoutView.mm \
 	Tweak/Settings/YTKACEButtonLayoutView.mm \
-	Tweak/Settings/YTKACEDownloadsController.mm
+	Tweak/Settings/YTKACEDownloadsController.mm \
+	Tweak/Settings/YTKACEOrderEditorController.mm
 
 YTKACE_CFLAGS = -fobjc-arc -Wall -Wextra -Werror=return-type
 YTKACE_CFLAGS += -DYTKACE_COMBINED_SABR=1

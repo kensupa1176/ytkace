@@ -18,6 +18,7 @@
 #import "../Features/SponsorBlock/DeArrow.h"
 #import "../Features/Appearance/BackgroundImage.h"
 #import "../Features/Appearance/CustomFont.h"
+#import "YTKACEOrderEditorController.h"
 
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -2124,7 +2125,21 @@ static NSDictionary *YTKACEShortsOptionsDefinition(void) {
             YTKACEToggle(@"Disable PiP for Shorts", @"YTKACE.Preference.Shorts.PiPDisabled", @"", @""),
             YTKACEPickerDetail(@"Download Button Position", @"Needs Download Button turned on in Downloads.",
                          @"YTKACE.Preference.Shorts.DownloadPosition",
-                         @[@"Top Corner", @"Action Buttons"], @[@0, @1], 0)
+                         @[@"Top Corner", @"Action Buttons"], @[@0, @1], 0),
+            YTKACEActionDetail(@"Button Order",
+                               @"Drag the buttons on the right side of Shorts into any order.",
+                               ^(UIViewController *controller) {
+                NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
+                for (NSString *identifier in YTKACEShortsButtonIDs()) {
+                    [items addObject:@{@"id": identifier, @"title": identifier}];
+                }
+                YTKACEOrderEditorController *editor = [[YTKACEOrderEditorController alloc]
+                    initWithTitle:@"Button Order"
+                              key:@"YTKACE.Preference.Shorts.ButtonOrder"
+                            items:items
+                           footer:@"Top to bottom. Buttons removed below stay hidden."];
+                [controller.navigationController pushViewController:editor animated:YES];
+            })
         ],
         @[
             YTKACEToggleDetail(@"Limit Shorts",
