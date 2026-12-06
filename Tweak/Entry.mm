@@ -75,6 +75,7 @@ static void YTKACEInstallModules(void) {
     YTKACEInstallReturnDislikeHooks();
     YTKACEInstallSettingsEntryHooks();
     YTKACEInstallNativeSettingsHooks();
+    YTKACEInstallBackgroundImageHooks();
 }
 
 __attribute__((constructor))

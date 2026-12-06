@@ -2,6 +2,7 @@
 #import "../../Runtime/Hooking.h"
 #import "../../Runtime/Preferences.h"
 #import "../Interface/NavigationVisibility.h"
+#import "BackgroundImage.h"
 
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -31,6 +32,7 @@ static NSString *YTKACEOLEDOriginalKey(id receiver, SEL selector) {
 }
 
 static UIColor *YTKACEOLEDColor(id receiver, SEL selector) {
+    if (YTKACEBackgroundImageClearsColor(selector)) return UIColor.clearColor;
     IMP original = YTKACEOLEDImplementation(
         YTKACEOLEDOriginals[YTKACEOLEDOriginalKey(receiver, selector)]
     );

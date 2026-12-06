@@ -16,6 +16,7 @@
 #import "../Features/Downloads/YTKACEMediaImporter.h"
 #import "../Features/SponsorBlock/SponsorPreferences.h"
 #import "../Features/SponsorBlock/DeArrow.h"
+#import "../Features/Appearance/BackgroundImage.h"
 
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -353,6 +354,7 @@ static UIColor *YTKACESettingsCellBackground(void) {
 BOOL YTKACEPreferenceNeedsRestart(NSString *key) {
     return [@[
         YTKACEOLEDKey,
+        YTKACEBackgroundImageKey,
         @"YTKACE.Preference.Navigation.PremiumLogo",
         @"YTKACE.Preference.Navigation.LogoHidden",
         @"YTKACE.Preference.App.LayoutIdiom",
@@ -2232,6 +2234,24 @@ static NSDictionary *YTKACEGeneralDefinition(void) {
                                @"YTKACE.Preference.App.HapticsDisabled")
         ],
         @[
+            YTKACEToggleDetail(@"Background Image", @"Show your own picture behind YouTube's pages.",
+                               YTKACEBackgroundImageKey),
+            YTKACEActionDetail(@"Choose Image", @"Pick a picture from your photo library.",
+                               ^(UIViewController *controller) {
+                YTKACEPickBackgroundImage(controller, ^(BOOL needsRestart) {
+                    [((UITableViewController *)controller).tableView reloadData];
+                    if (needsRestart) YTKACEShowRestartNotice(controller);
+                });
+            }),
+            YTKACEActionDetail(@"Remove Image", @"", ^(UIViewController *controller) {
+                BOOL needsRestart = YTKACERemoveBackgroundImage();
+                [((UITableViewController *)controller).tableView reloadData];
+                if (needsRestart) YTKACEShowRestartNotice(controller);
+            }),
+            YTKACEPercentSlider(@"Image Fade", YTKACEBackgroundFadeKey, 0.0, 90.0, 5.0, 0.0),
+            YTKACEPercentSlider(@"Image Blur", YTKACEBackgroundBlurKey, 0.0, 100.0, 10.0, 0.0)
+        ],
+        @[
             YTKACEToggleDetail(@"Use iOS Share Sheet", @"Use the iOS share sheet instead of YouTube's.",
                                @"YTKACE.Preference.Sharing.NativeSheet"),
             YTKACEToggleDetail(@"Share at Current Time",
@@ -2265,7 +2285,8 @@ static NSDictionary *YTKACEGeneralDefinition(void) {
             YTKACEToggleDetail(@"Skip Age Gate", @"Skip the age check screen. Some videos may still be blocked.",
                                @"YTKACE.Preference.Content.AgeGateBypass")
         ]
-    ], @[YTKACELocalized(@"LANGUAGE"), YTKACELocalized(@"APPEARANCE"), YTKACELocalized(@"SHARING & EXTRAS"),
+    ], @[YTKACELocalized(@"LANGUAGE"), YTKACELocalized(@"APPEARANCE"), YTKACELocalized(@"BACKGROUND IMAGE"),
+         YTKACELocalized(@"SHARING & EXTRAS"),
          YTKACELocalized(@"PRIVACY & PROMPTS")]);
 }
 
