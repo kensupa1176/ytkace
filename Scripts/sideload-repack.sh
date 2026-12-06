@@ -93,6 +93,10 @@ with open(sys.argv[2], "rb") as handle:
 ext["CFBundleIdentifier"] = app["CFBundleIdentifier"] + ".YTKACELiveActivity"
 ext["CFBundleShortVersionString"] = app["CFBundleShortVersionString"]
 ext["CFBundleVersion"] = app["CFBundleVersion"]
+# The platform and SDK keys Xcode writes into every extension.
+for key, value in app.items():
+    if key.startswith("DT") or key in ("BuildMachineOSBuild", "UIRequiredDeviceCapabilities"):
+        ext[key] = value
 with open(sys.argv[2], "wb") as handle:
     plistlib.dump(ext, handle)
 # Download progress changes often; let iOS take updates at that pace.

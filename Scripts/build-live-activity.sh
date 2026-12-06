@@ -23,6 +23,7 @@ cp "$SRC/Info.plist" "$APPEX/Info.plist"
 
 xcrun -sdk iphoneos swiftc -target "$TARGET" -sdk "$SDK_PATH" \
   -parse-as-library -application-extension -O -module-name YTKACELiveActivity \
+  -Xlinker -e -Xlinker _NSExtensionMain \
   "$SRC/YTKACEActivityAttributes.swift" "$SRC/YTKACELiveActivityWidget.swift" \
   -o "$APPEX/YTKACELiveActivity"
 
