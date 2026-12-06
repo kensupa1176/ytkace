@@ -18,6 +18,24 @@ private func symbol(_ kind: String, _ state: YTKACEActivityAttributes.ContentSta
     return state.playing ? "play.circle.fill" : "pause.circle.fill"
 }
 
+// Drawn from shapes, sized from the value on every update.
+struct YTKACEBar: View {
+    let value: Double
+    let height: CGFloat
+    var opacity: Double = 1.0
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.18))
+                Capsule().fill(accent.opacity(opacity))
+                    .frame(width: proxy.size.width * min(max(value, 0.0), 1.0))
+            }
+        }
+        .frame(height: height)
+    }
+}
+
 struct YTKACEProgressRow: View {
     let kind: String
     let state: YTKACEActivityAttributes.ContentState
@@ -33,8 +51,11 @@ struct YTKACEProgressRow: View {
                 }
                 .tint(accent)
             } else {
-                ProgressView(value: min(max(state.finished ? 1.0 : state.progress, 0.0), 1.0))
-                    .tint(accent)
+                YTKACEBar(value: state.finished ? 1.0 : state.progress, height: 5)
+                // The video in progress, under the playlist's bar.
+                if kind == "download", !state.finished, let item = state.item {
+                    YTKACEBar(value: item, height: 2, opacity: 0.6)
+                }
             }
             if !state.subtitle.isEmpty {
                 Text(state.subtitle)

@@ -26,12 +26,14 @@ public final class YTKACELiveActivityBridge: NSObject {
         return existing
     }
 
-    @objc(updateKind:header:title:subtitle:progress:done:total:finished:playing:start:end:)
+    // A negative item means there's no separate video progress.
+    @objc(updateKind:header:title:subtitle:progress:item:done:total:finished:playing:start:end:)
     public static func update(kind: String, header: String, title: String, subtitle: String,
-                              progress: Double, done: Int, total: Int, finished: Bool,
+                              progress: Double, item: Double, done: Int, total: Int, finished: Bool,
                               playing: Bool, start: Date?, end: Date?) -> Bool {
         let state = YTKACEActivityAttributes.ContentState(
             header: header, title: title, subtitle: subtitle, progress: progress,
+            item: item >= 0 ? item : nil,
             done: done, total: total, finished: finished, playing: playing,
             start: start, end: end)
         let content = ActivityContent(state: state, staleDate: nil)
