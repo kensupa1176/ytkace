@@ -77,6 +77,66 @@ static uint64_t YTKACERead64(const uint8_t *bytes) {
         ((uint64_t)YTKACERead32(bytes + 4) << 32);
 }
 
+// The library sorts by when each file was saved, so backups carry the
+// date: ZIP's own (two-second) field plus an extended timestamp (0x5455).
+static NSDate *YTKACEModificationDate(NSURL *URL) {
+    NSDate *date = nil;
+    [URL getResourceValue:&date forKey:NSURLContentModificationDateKey error:nil];
+    return date;
+}
+
+static void YTKACEDOSDateTime(NSDate *date, uint16_t *dosTime, uint16_t *dosDate) {
+    *dosTime = 0;
+    *dosDate = 0;
+    if (date == nil) return;
+    NSCalendar *calendar = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian];
+    NSDateComponents *parts = [calendar components:NSCalendarUnitYear | NSCalendarUnitMonth |
+        NSCalendarUnitDay | NSCalendarUnitHour | NSCalendarUnitMinute | NSCalendarUnitSecond
+        fromDate:date];
+    if (parts.year < 1980 || parts.year > 2107) return;
+    *dosTime = (uint16_t)((parts.hour << 11) | (parts.minute << 5) | (parts.second / 2));
+    *dosDate = (uint16_t)(((parts.year - 1980) << 9) | (parts.month << 5) | parts.day);
+}
+
+static NSDate *YTKACEDateFromDOS(uint16_t dosTime, uint16_t dosDate) {
+    if (dosDate == 0) return nil;
+    NSDateComponents *parts = [NSDateComponents new];
+    parts.year = 1980 + (dosDate >> 9);
+    parts.month = (dosDate >> 5) & 0x0F;
+    parts.day = dosDate & 0x1F;
+    parts.hour = dosTime >> 11;
+    parts.minute = (dosTime >> 5) & 0x3F;
+    parts.second = (dosTime & 0x1F) * 2;
+    return [[NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian]
+        dateFromComponents:parts];
+}
+
+static void YTKACEAppendTimestamp(NSMutableData *extra, NSDate *date) {
+    double seconds = date.timeIntervalSince1970;
+    if (date == nil || seconds < 0.0 || seconds > (double)UINT32_MAX) return;
+    YTKACEAppend16(extra, 0x5455);
+    YTKACEAppend16(extra, 5);
+    const uint8_t flags = 0x01;
+    [extra appendBytes:&flags length:1];
+    YTKACEAppend32(extra, (uint32_t)seconds);
+}
+
+static NSDate *YTKACEExtraTimestamp(NSData *extra) {
+    const uint8_t *bytes = (const uint8_t *)extra.bytes;
+    NSUInteger cursor = 0;
+    while (cursor + 4 <= extra.length) {
+        uint16_t identifier = YTKACERead16(bytes + cursor);
+        uint16_t length = YTKACERead16(bytes + cursor + 2);
+        cursor += 4;
+        if (cursor + length > extra.length) break;
+        if (identifier == 0x5455 && length >= 5 && (bytes[cursor] & 0x01) != 0) {
+            return [NSDate dateWithTimeIntervalSince1970:YTKACERead32(bytes + cursor + 1)];
+        }
+        cursor += length;
+    }
+    return nil;
+}
+
 static NSString *YTKACERelativePath(NSURL *URL, NSURL *baseURL) {
     NSString *path = URL.URLByResolvingSymlinksInPath.path.stringByStandardizingPath;
     NSString *base = baseURL.URLByResolvingSymlinksInPath.path.stringByStandardizingPath;
@@ -211,6 +271,10 @@ static BOOL YTKACEWriteZip(NSURL *outputURL,
         }
         uint64_t offset64 = output.offsetInFile;
         BOOL largeFile = size >= UINT32_MAX;
+        NSDate *modified = YTKACEModificationDate(URL);
+        uint16_t dosTime = 0;
+        uint16_t dosDate = 0;
+        YTKACEDOSDateTime(modified, &dosTime, &dosDate);
         NSMutableData *extra = [NSMutableData data];
         if (largeFile) {
             YTKACEAppend16(extra, 0x0001);
@@ -218,13 +282,14 @@ static BOOL YTKACEWriteZip(NSURL *outputURL,
             YTKACEAppend64(extra, size);
             YTKACEAppend64(extra, size);
         }
+        YTKACEAppendTimestamp(extra, modified);
         NSMutableData *header = [NSMutableData data];
         YTKACEAppend32(header, 0x04034b50);
         YTKACEAppend16(header, largeFile ? 45 : 20);
         YTKACEAppend16(header, 0x0800);
         YTKACEAppend16(header, 0);
-        YTKACEAppend16(header, 0);
-        YTKACEAppend16(header, 0);
+        YTKACEAppend16(header, dosTime);
+        YTKACEAppend16(header, dosDate);
         YTKACEAppend32(header, crc);
         YTKACEAppend32(header, largeFile ? UINT32_MAX : (uint32_t)size);
         YTKACEAppend32(header, largeFile ? UINT32_MAX : (uint32_t)size);
@@ -242,7 +307,8 @@ static BOOL YTKACEWriteZip(NSURL *outputURL,
         }
         [central addObject:@{
             @"name": name, @"crc": @(crc), @"size": @(size),
-            @"offset": @(offset64)
+            @"offset": @(offset64), @"time": @(dosTime), @"date": @(dosDate),
+            @"modified": modified ?: NSNull.null
         }];
     }
     uint64_t centralOffset = output.offsetInFile;
@@ -267,14 +333,16 @@ static BOOL YTKACEWriteZip(NSURL *outputURL,
             YTKACEAppend16(extra, (uint16_t)values.length);
             [extra appendData:values];
         }
+        id modified = entry[@"modified"];
+        if ([modified isKindOfClass:NSDate.class]) YTKACEAppendTimestamp(extra, modified);
         NSMutableData *record = [NSMutableData data];
         YTKACEAppend32(record, 0x02014b50);
         YTKACEAppend16(record, largeEntry ? 45 : 20);
         YTKACEAppend16(record, largeEntry ? 45 : 20);
         YTKACEAppend16(record, 0x0800);
         YTKACEAppend16(record, 0);
-        YTKACEAppend16(record, 0);
-        YTKACEAppend16(record, 0);
+        YTKACEAppend16(record, [entry[@"time"] unsignedShortValue]);
+        YTKACEAppend16(record, [entry[@"date"] unsignedShortValue]);
         YTKACEAppend32(record, [entry[@"crc"] unsignedIntValue]);
         YTKACEAppend32(record, largeFile ? UINT32_MAX : (uint32_t)size);
         YTKACEAppend32(record, largeFile ? UINT32_MAX : (uint32_t)size);
@@ -422,6 +490,8 @@ static BOOL YTKACEExtractStoredZip(NSURL *URL, NSURL *destination, NSError **err
         }
         uint16_t flags = YTKACERead16(bytes + 6);
         uint16_t method = YTKACERead16(bytes + 8);
+        uint16_t dosTime = YTKACERead16(bytes + 10);
+        uint16_t dosDate = YTKACERead16(bytes + 12);
         uint32_t expectedCRC = YTKACERead32(bytes + 14);
         uint32_t compressedSize32 = YTKACERead32(bytes + 18);
         uint32_t size32 = YTKACERead32(bytes + 22);
@@ -537,6 +607,12 @@ static BOOL YTKACEExtractStoredZip(NSURL *URL, NSURL *destination, NSError **err
             if (error != NULL) *error = YTKACEBackupError(12, @"A backup file is damaged");
             return NO;
         }
+        // Backups made before dates were saved have none; those files keep
+        // the time they were restored.
+        NSDate *modified = YTKACEExtraTimestamp(extra) ?: YTKACEDateFromDOS(dosTime, dosDate);
+        if (modified != nil) {
+            [outputURL setResourceValue:modified forKey:NSURLContentModificationDateKey error:nil];
+        }
     }
     [input closeFile];
     return YES;
@@ -573,7 +649,10 @@ static void YTKACERestoreDownloads(NSURL *source, NSURL *destination) {
         [manager createDirectoryAtURL:target.URLByDeletingLastPathComponent
           withIntermediateDirectories:YES attributes:nil error:nil];
         [manager removeItemAtURL:target error:nil];
-        [manager copyItemAtURL:URL toURL:target error:nil];
+        NSDate *modified = YTKACEModificationDate(URL);
+        if ([manager copyItemAtURL:URL toURL:target error:nil] && modified != nil) {
+            [target setResourceValue:modified forKey:NSURLContentModificationDateKey error:nil];
+        }
     }
 }
 
