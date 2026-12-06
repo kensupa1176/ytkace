@@ -44,6 +44,9 @@ static void YTKACEStartupViewDidLoad(UIViewController *receiver,
         YTKACEStartupBlacken(receiver.view);
         receiver.view.window.backgroundColor = UIColor.blackColor;
     }
+    if (!YTKACEFeatureEnabled(@"YTKACE.Preference.Appearance.LaunchAnimationDisabled")) {
+        YTKACEBeginLaunchAnimation();
+    }
 }
 
 static void YTKACEFinishStartup(UIViewController *receiver) {
@@ -77,7 +80,9 @@ static void YTKACEStartupViewDidAppear(UIViewController *receiver,
         YTKACEStartupBlacken(receiver.view);
         receiver.view.window.backgroundColor = UIColor.blackColor;
     }
-    if (YTKACEFeatureEnabled(@"YTKACE.Preference.Appearance.LaunchAnimationDisabled")) {
+    // A YTKACE animation plays in its own window, so YouTube's can end now.
+    if (YTKACEFeatureEnabled(@"YTKACE.Preference.Appearance.LaunchAnimationDisabled") ||
+        YTKACELaunchAnimationStyle() != 0) {
         dispatch_async(dispatch_get_main_queue(), ^{
             YTKACEFinishStartup(receiver);
         });

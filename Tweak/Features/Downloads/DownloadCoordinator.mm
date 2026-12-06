@@ -239,6 +239,31 @@ static NSString * const YTKACESaveLocationKey =
 static NSString * const YTKACEAudioSaveLocationKey =
     @"YTKACE.Preference.Downloads.AudioSaveLocation";
 
+static NSString *YTKACEPhotosAlbumName(void) {
+    id value = YTKACEPreferenceObject(@"YTKACE.Preference.Downloads.PhotosAlbum");
+    if (![value isKindOfClass:NSString.class]) return @"";
+    return [value stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+
+// One save at a time, so back-to-back downloads don't each create the album.
+static dispatch_queue_t YTKACEPhotosAlbumQueue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        queue = dispatch_queue_create("YTKACE.PhotosAlbum", DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
+}
+
+static PHAssetCollection *YTKACEFetchPhotosAlbum(NSString *name) {
+    PHFetchOptions *options = [PHFetchOptions new];
+    options.predicate = [NSPredicate predicateWithFormat:@"title = %@", name];
+    return [PHAssetCollection fetchAssetCollectionsWithType:PHAssetCollectionTypeAlbum
+                                                    subtype:PHAssetCollectionSubtypeAlbumRegular
+                                                    options:options].firstObject;
+}
+
 void YTKACESaveVideoToPhotosFile(NSURL *url,
                                  void (^completion)(BOOL, NSError *)) {
     if (url == nil) {
@@ -262,18 +287,50 @@ void YTKACESaveVideoToPhotosFile(NSURL *url,
         YTKACEDownloadLog(@"photos", @"save %@ bytes=%@ codecs=[%@]",
                           url.lastPathComponent, size, codecs);
 
+        void (^finish)(BOOL, NSError *) = ^(BOOL success, NSError *error) {
+            if (!success) {
+                YTKACEDownloadLog(@"photos", @"failed domain=%@ code=%ld",
+                                  error.domain, (long)error.code);
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completion != NULL) completion(success, error);
+            });
+        };
         void (^save)(void) = ^{
             [PHPhotoLibrary.sharedPhotoLibrary performChanges:^{
                 [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:url];
-            } completionHandler:^(BOOL success, NSError *error) {
-                if (!success) {
-                    YTKACEDownloadLog(@"photos", @"failed domain=%@ code=%ld",
-                                      error.domain, (long)error.code);
+            } completionHandler:finish];
+        };
+        NSString *albumName = YTKACEPhotosAlbumName();
+        void (^saveToAlbum)(void) = ^{
+            dispatch_async(YTKACEPhotosAlbumQueue(), ^{
+                dispatch_semaphore_t done = dispatch_semaphore_create(0);
+                __block BOOL saved = NO;
+                __block NSError *failure = nil;
+                PHAssetCollection *album = YTKACEFetchPhotosAlbum(albumName);
+                [PHPhotoLibrary.sharedPhotoLibrary performChanges:^{
+                    PHAssetChangeRequest *request =
+                        [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:url];
+                    PHObjectPlaceholder *placeholder = request.placeholderForCreatedAsset;
+                    PHAssetCollectionChangeRequest *albumRequest = album != nil
+                        ? [PHAssetCollectionChangeRequest changeRequestForAssetCollection:album]
+                        : [PHAssetCollectionChangeRequest
+                            creationRequestForAssetCollectionWithTitle:albumName];
+                    if (placeholder != nil) [albumRequest addAssets:@[placeholder]];
+                } completionHandler:^(BOOL success, NSError *error) {
+                    saved = success;
+                    failure = error;
+                    dispatch_semaphore_signal(done);
+                }];
+                dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+                if (saved) {
+                    finish(YES, nil);
+                    return;
                 }
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    if (completion != NULL) completion(success, error);
-                });
-            }];
+                YTKACEDownloadLog(@"photos", @"album %@ failed domain=%@ code=%ld, saving without it",
+                                  albumName, failure.domain, (long)failure.code);
+                save();
+            });
         };
 
         void (^afterAuthorization)(PHAuthorizationStatus) =
@@ -291,6 +348,21 @@ void YTKACESaveVideoToPhotosFile(NSURL *url,
         };
 
         if (@available(iOS 14.0, *)) {
+            // Putting videos in an album needs full library access; without
+            // it they still go to Photos on their own.
+            if (albumName.length != 0) {
+                [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelReadWrite
+                                                           handler:^(PHAuthorizationStatus status) {
+                    if (status == PHAuthorizationStatusAuthorized ||
+                        status == PHAuthorizationStatusLimited) {
+                        saveToAlbum();
+                        return;
+                    }
+                    [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly
+                                                               handler:afterAuthorization];
+                }];
+                return;
+            }
             [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly
                                                        handler:afterAuthorization];
         } else {

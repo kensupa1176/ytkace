@@ -17,6 +17,7 @@
 #import "../Features/SponsorBlock/SponsorPreferences.h"
 #import "../Features/SponsorBlock/DeArrow.h"
 #import "../Features/Appearance/BackgroundImage.h"
+#import "../Features/Appearance/CustomFont.h"
 
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -355,6 +356,8 @@ BOOL YTKACEPreferenceNeedsRestart(NSString *key) {
     return [@[
         YTKACEOLEDKey,
         YTKACEBackgroundImageKey,
+        YTKACEFontFamilyKey,
+        YTKACEFontScaleKey,
         @"YTKACE.Preference.Navigation.PremiumLogo",
         @"YTKACE.Preference.Navigation.LogoHidden",
         @"YTKACE.Preference.App.LayoutIdiom",
@@ -2208,6 +2211,24 @@ static NSDictionary *YTKACEGeneralDefinition(void) {
         [languageTitles addObject:[code isEqualToString:@"system"]
             ? @"System" : YTKACELanguageDisplayName(code)];
     }
+    NSMutableArray<NSString *> *fontTitles = [@[@"Default", @"Hiragino Sans",
+        @"Hiragino Maru Gothic", @"Hiragino Mincho"] mutableCopy];
+    NSMutableArray<NSString *> *fontValues = [@[@"", @"Hiragino Sans",
+        @"Hiragino Maru Gothic ProN", @"Hiragino Mincho ProN"] mutableCopy];
+    NSMutableArray<NSString *> *otherFonts = [YTKACEImportedFontFamilies() mutableCopy];
+    id chosenFont = YTKACEPreferenceObject(YTKACEFontFamilyKey);
+    if ([chosenFont isKindOfClass:NSString.class] && [chosenFont length] != 0) {
+        [otherFonts addObject:chosenFont];
+    }
+    for (NSString *family in otherFonts) {
+        if ([fontValues containsObject:family]) continue;
+        [fontTitles addObject:family];
+        [fontValues addObject:family];
+    }
+    YTKACEAction fontChanged = ^(UIViewController *controller) {
+        [((UITableViewController *)controller).tableView reloadData];
+        YTKACEShowRestartNotice(controller);
+    };
     return YTKACEPageDefinition(@"general", @"General", @[
         @[
             YTKACEPickerDetail(@"Language",
@@ -2221,6 +2242,14 @@ static NSDictionary *YTKACEGeneralDefinition(void) {
                                 0.0, 80.0, 5.0, 0.0),
             YTKACEToggleDetail(@"Skip Launch Animation", @"Starts YouTube faster.",
                                @"YTKACE.Preference.Appearance.LaunchAnimationDisabled"),
+            YTKACEPickerDetail(@"Launch Animation",
+                @"Plays when YouTube opens. Turn off Skip Launch Animation to see it.",
+                @"YTKACE.Preference.Appearance.LaunchStyle",
+                @[@"Standard", @"Neon", @"Zoom", @"Glitch"], @[@0, @1, @2, @3], 0),
+            YTKACEActionDetail(@"Preview Launch Animation", @"",
+                               ^(__unused UIViewController *controller) {
+                YTKACEPreviewLaunchAnimation();
+            }),
             YTKACEPickerDetail(@"Device Layout",
                 @"Force the iPhone or iPad layout instead of following the device.",
                 @"YTKACE.Preference.App.LayoutIdiom",
@@ -2250,6 +2279,20 @@ static NSDictionary *YTKACEGeneralDefinition(void) {
             }),
             YTKACEPercentSlider(@"Image Fade", YTKACEBackgroundFadeKey, 0.0, 90.0, 5.0, 0.0),
             YTKACEPercentSlider(@"Image Blur", YTKACEBackgroundBlurKey, 0.0, 100.0, 10.0, 0.0)
+        ],
+        @[
+            YTKACEPickerDetail(@"Font",
+                @"Changes the font in YouTube and YTKACE, including video titles. Restart YouTube after changing.",
+                YTKACEFontFamilyKey, fontTitles, fontValues, 0),
+            YTKACEActionDetail(@"Import Font File", @"Add a .ttf or .otf font from Files.",
+                               ^(UIViewController *controller) {
+                YTKACEImportFontFile(controller, ^{ fontChanged(controller); });
+            }),
+            YTKACEActionDetail(@"Choose Installed Font", @"Pick from the fonts on your iPhone.",
+                               ^(UIViewController *controller) {
+                YTKACEPickInstalledFont(controller, ^{ fontChanged(controller); });
+            }),
+            YTKACEPercentSlider(@"Text Size", YTKACEFontScaleKey, 80.0, 130.0, 5.0, 100.0)
         ],
         @[
             YTKACEToggleDetail(@"Use iOS Share Sheet", @"Use the iOS share sheet instead of YouTube's.",
@@ -2286,7 +2329,7 @@ static NSDictionary *YTKACEGeneralDefinition(void) {
                                @"YTKACE.Preference.Content.AgeGateBypass")
         ]
     ], @[YTKACELocalized(@"LANGUAGE"), YTKACELocalized(@"APPEARANCE"), YTKACELocalized(@"BACKGROUND IMAGE"),
-         YTKACELocalized(@"SHARING & EXTRAS"),
+         YTKACELocalized(@"FONT"), YTKACELocalized(@"SHARING & EXTRAS"),
          YTKACELocalized(@"PRIVACY & PROMPTS")]);
 }
 
@@ -2397,6 +2440,9 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
                          @"YTKACE.Preference.Downloads.SaveLocation",
                          @[@"YTKACE Library", @"Photos", @"Ask", @"Share Sheet"],
                          @[@0, @1, @2, @3], 0, @"", @""),
+            YTKACEInput(@"Photos Album",
+                        @"Videos saved to Photos go into this album. Leave it empty to skip the album.",
+                        @"YTKACE.Preference.Downloads.PhotosAlbum", @"YouTube"),
             YTKACEPicker(@"Save Audio To",
                          @"YTKACE.Preference.Downloads.AudioSaveLocation",
                          @[@"YTKACE Library", @"Photos", @"Ask", @"Share Sheet"],
