@@ -1334,3 +1334,7 @@ CC BY-NC-SA 4.0 でライセンスされています。";
 "A test is showing for 15 seconds. Go to the Home Screen or lock your iPhone to see it." = "テスト表示を15秒間出しています。ホーム画面に戻るか、iPhoneをロックして確認してください。";
 "Live Activities are off for this app. Turn them on in iPhone Settings, under this app." = "このアプリのライブアクティビティがオフになっています。iPhoneの「設定」→このアプリ→「ライブアクティビティ」をオンにしてください。";
 "iOS refused the Live Activity: %@" = "iOSにライブアクティビティを拒否されました: %@";
+"Less than a minute left" = "あと1分未満";
+"About %ld min left" = "あと約%ld分";
+"About %ld h %ld min left" = "あと約%ld時間%ld分";
+"%@ · Done around %@" = "%@ · %@ごろ完了";

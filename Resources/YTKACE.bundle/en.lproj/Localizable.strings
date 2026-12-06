@@ -1351,3 +1351,7 @@ Licensed under CC BY-NC-SA 4.0.";
 "A test is showing for 15 seconds. Go to the Home Screen or lock your iPhone to see it." = "A test is showing for 15 seconds. Go to the Home Screen or lock your iPhone to see it.";
 "Live Activities are off for this app. Turn them on in iPhone Settings, under this app." = "Live Activities are off for this app. Turn them on in iPhone Settings, under this app.";
 "iOS refused the Live Activity: %@" = "iOS refused the Live Activity: %@";
+"Less than a minute left" = "Less than a minute left";
+"About %ld min left" = "About %ld min left";
+"About %ld h %ld min left" = "About %ld h %ld min left";
+"%@ · Done around %@" = "%@ · Done around %@";

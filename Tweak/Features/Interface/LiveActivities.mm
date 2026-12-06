@@ -109,6 +109,44 @@ static void YTKACELiveEnd(NSString *kind, double after) {
     ((void (*)(id, SEL, NSString *, double))objc_msgSend)(bridge, selector, kind, after);
 }
 
+static NSTimeInterval YTKACELiveEtaStart;
+static NSUInteger YTKACELiveEtaStartDone;
+static NSString *YTKACELiveEtaJob;
+
+// Time left from the pace so far: a playlist from when it started (or
+// resumed), a single download from when it began. Held back until there's
+// enough to go on.
+static NSString *YTKACELiveEstimate(BOOL batch, NSString *job, NSUInteger done,
+                                    NSUInteger total, double progress) {
+    NSTimeInterval now = NSDate.timeIntervalSinceReferenceDate;
+    if (batch ? YTKACELiveEtaStart == 0.0 : ![job isEqual:YTKACELiveEtaJob]) {
+        YTKACELiveEtaStart = now;
+        YTKACELiveEtaStartDone = done;
+        YTKACELiveEtaJob = batch ? nil : [job copy];
+    }
+    double span = batch ? (double)(total - MIN(YTKACELiveEtaStartDone, total)) : 1.0;
+    double fraction = span > 0.0
+        ? ((batch ? (double)(done - MIN(YTKACELiveEtaStartDone, done)) : 0.0) + progress) / span : 0.0;
+    NSTimeInterval elapsed = now - YTKACELiveEtaStart;
+    if (fraction < 0.03 || elapsed < 5.0) return nil;
+    NSTimeInterval left = MAX(0.0, elapsed / fraction - elapsed);
+    NSString *remaining;
+    if (left < 60.0) {
+        remaining = YTKACELocalized(@"Less than a minute left");
+    } else if (left < 3600.0) {
+        remaining = [NSString stringWithFormat:YTKACELocalized(@"About %ld min left"),
+                     (long)lround(left / 60.0)];
+    } else {
+        long minutes = lround(left / 60.0);
+        remaining = [NSString stringWithFormat:YTKACELocalized(@"About %ld h %ld min left"),
+                     minutes / 60, minutes % 60];
+    }
+    NSString *clock = [NSDateFormatter localizedStringFromDate:[NSDate dateWithTimeIntervalSinceNow:left]
+                                                     dateStyle:NSDateFormatterNoStyle
+                                                     timeStyle:NSDateFormatterShortStyle];
+    return [NSString stringWithFormat:YTKACELocalized(@"%@ · Done around %@"), remaining, clock];
+}
+
 static void YTKACEPushDownloadActivity(void) {
     YTKACELiveDownloadQueued = NO;
     YTKACELiveLastDownloadPush = CACurrentMediaTime();
@@ -133,6 +171,8 @@ static void YTKACEPushDownloadActivity(void) {
                          YES, NO, nil, nil);
         YTKACELiveEnd(@"download", 8.0);
         YTKACELiveBatchTotal = 0;
+        YTKACELiveEtaStart = 0.0;
+        YTKACELiveEtaJob = nil;
         return;
     }
     if (current == nil) return;
@@ -144,9 +184,11 @@ static void YTKACEPushDownloadActivity(void) {
         ? [NSString stringWithFormat:@"%@ · %@", YTKACELocalized(@"Downloading"), name]
         : YTKACELocalized(@"Downloading");
     NSString *stage = current[@"stage"];
-    NSString *subtitle = [stage length] != 0
-        ? [NSString stringWithFormat:@"%ld%% · %@", (long)(progress * 100.0), stage]
-        : [NSString stringWithFormat:@"%ld%%", (long)(progress * 100.0)];
+    NSString *eta = YTKACELiveEstimate(batch, current[@"identifier"], done, total, progress);
+    NSString *detail = eta ?: ([stage length] != 0 ? stage : nil);
+    NSString *subtitle = detail != nil
+        ? [NSString stringWithFormat:@"%ld%% · %@", (long)(overall * 100.0), detail]
+        : [NSString stringWithFormat:@"%ld%%", (long)(overall * 100.0)];
     if (YTKACELiveUpdate(@"download", header, current[@"title"], subtitle, overall, (NSInteger)done,
                          (NSInteger)total, NO, NO, nil, nil)) {
         YTKACELiveDownloadShown = YES;
@@ -171,6 +213,8 @@ static void YTKACEScheduleDownloadActivity(void) {
 
 void YTKACELiveActivityBatch(NSString *name, NSUInteger done, NSUInteger total, BOOL active) {
     dispatch_async(dispatch_get_main_queue(), ^{
+        // A new or resumed playlist times itself from here.
+        if (active && !YTKACELiveBatchActive) YTKACELiveEtaStart = 0.0;
         YTKACELiveBatchName = [name copy];
         YTKACELiveBatchDone = done;
         YTKACELiveBatchTotal = total;
