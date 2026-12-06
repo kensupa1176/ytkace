@@ -18,7 +18,7 @@
 #import "../Features/SponsorBlock/DeArrow.h"
 #import "../Features/Appearance/BackgroundImage.h"
 #import "../Features/Appearance/CustomFont.h"
-#import "YTKACEOrderEditorController.h"
+#import "YTKACEShortsLayoutController.h"
 
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -2126,19 +2126,11 @@ static NSDictionary *YTKACEShortsOptionsDefinition(void) {
             YTKACEPickerDetail(@"Download Button Position", @"Needs Download Button turned on in Downloads.",
                          @"YTKACE.Preference.Shorts.DownloadPosition",
                          @[@"Top Corner", @"Action Buttons"], @[@0, @1], 0),
-            YTKACEActionDetail(@"Button Order",
-                               @"Drag the buttons on the right side of Shorts into any order.",
+            YTKACEActionDetail(@"Button Layout",
+                               @"Move the Shorts side buttons to the right, left or top, or hide them.",
                                ^(UIViewController *controller) {
-                NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
-                for (NSString *identifier in YTKACEShortsButtonIDs()) {
-                    [items addObject:@{@"id": identifier, @"title": identifier}];
-                }
-                YTKACEOrderEditorController *editor = [[YTKACEOrderEditorController alloc]
-                    initWithTitle:@"Button Order"
-                              key:@"YTKACE.Preference.Shorts.ButtonOrder"
-                            items:items
-                           footer:@"Top to bottom. Buttons removed below stay hidden."];
-                [controller.navigationController pushViewController:editor animated:YES];
+                [controller.navigationController
+                    pushViewController:[YTKACEShortsLayoutController new] animated:YES];
             })
         ],
         @[
@@ -2278,8 +2270,9 @@ static NSDictionary *YTKACEGeneralDefinition(void) {
                                @"YTKACE.Preference.App.HapticsDisabled")
         ],
         @[
-            YTKACEToggleDetail(@"Background Image", @"Show your own picture behind YouTube's pages.",
-                               YTKACEBackgroundImageKey),
+            YTKACEToggleDetail(@"Background Image",
+                @"Show your own picture behind YouTube's pages. Text Backing applies after restarting YouTube.",
+                YTKACEBackgroundImageKey),
             YTKACEActionDetail(@"Choose Image", @"Pick a picture from your photo library.",
                                ^(UIViewController *controller) {
                 YTKACEPickBackgroundImage(controller, ^(BOOL needsRestart) {
@@ -2293,7 +2286,8 @@ static NSDictionary *YTKACEGeneralDefinition(void) {
                 if (needsRestart) YTKACEShowRestartNotice(controller);
             }),
             YTKACEPercentSlider(@"Image Fade", YTKACEBackgroundFadeKey, 0.0, 90.0, 5.0, 0.0),
-            YTKACEPercentSlider(@"Image Blur", YTKACEBackgroundBlurKey, 0.0, 100.0, 10.0, 0.0)
+            YTKACEPercentSlider(@"Image Blur", YTKACEBackgroundBlurKey, 0.0, 100.0, 10.0, 0.0),
+            YTKACEPercentSlider(@"Text Backing", YTKACEBackgroundBackingKey, 0.0, 90.0, 5.0, 0.0)
         ],
         @[
             YTKACEPickerDetail(@"Font",

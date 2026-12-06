@@ -12,6 +12,7 @@
 NSString * const YTKACEBackgroundImageKey = @"YTKACE.Preference.Appearance.BackgroundImage";
 NSString * const YTKACEBackgroundFadeKey = @"YTKACE.Preference.Appearance.BackgroundImageFade";
 NSString * const YTKACEBackgroundBlurKey = @"YTKACE.Preference.Appearance.BackgroundImageBlur";
+NSString * const YTKACEBackgroundBackingKey = @"YTKACE.Preference.Appearance.BackgroundImageBacking";
 
 static const void *YTKACERootBackdropAssociation = &YTKACERootBackdropAssociation;
 static const void *YTKACEBackdropSkipAssociation = &YTKACEBackdropSkipAssociation;
@@ -22,6 +23,7 @@ static IMP OriginalCollectionLayout;
 // On/off is read once at launch: the palette colors YouTube already handed
 // out can't be taken back, so switching needs a restart.
 static BOOL YTKACEBackdropLaunchEnabled;
+static CGFloat YTKACEBackdropBacking;
 static UIImage *YTKACEBackdropImage;
 static NSHashTable *YTKACEBackdrops;
 static NSUInteger YTKACEBackdropGeneration;
@@ -36,7 +38,7 @@ static BOOL YTKACEBackgroundImageStored(void) {
     return [NSFileManager.defaultManager fileExistsAtPath:YTKACEBackgroundImageURL().path];
 }
 
-BOOL YTKACEBackgroundImageClearsColor(SEL selector) {
+static BOOL YTKACEBackgroundImageClearsColor(SEL selector) {
     if (!YTKACEBackdropLaunchEnabled) return NO;
     static SEL selectors[5];
     static dispatch_once_t onceToken;
@@ -51,6 +53,17 @@ BOOL YTKACEBackgroundImageClearsColor(SEL selector) {
         if (selector == selectors[index]) return YES;
     }
     return NO;
+}
+
+UIColor *YTKACEBackgroundImageColor(SEL selector, UIColor *color) {
+    if (!YTKACEBackgroundImageClearsColor(selector)) return nil;
+    CGFloat alpha = YTKACEBackdropBacking;
+    if (alpha <= 0.001 || color == nil) return UIColor.clearColor;
+    return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *traits) {
+        UIColor *resolved = YTKACEOLEDActive(traits) ? UIColor.blackColor
+            : [color resolvedColorWithTraitCollection:traits];
+        return [resolved colorWithAlphaComponent:alpha];
+    }];
 }
 
 static UIColor *YTKACEBackdropFadeColor(void) {
@@ -325,6 +338,8 @@ void YTKACEInstallBackgroundImageHooks(void) {
     YTKACEAppClassCache = [NSMutableDictionary dictionary];
     YTKACEBackdropLaunchEnabled = YTKACEFeatureEnabled(YTKACEBackgroundImageKey) &&
         YTKACEBackgroundImageStored();
+    double backing = [YTKACEPreferenceObject(YTKACEBackgroundBackingKey) doubleValue];
+    YTKACEBackdropBacking = (CGFloat)MAX(0.0, MIN(90.0, backing)) / 100.0;
     [NSNotificationCenter.defaultCenter
         addObserverForName:YTKACEPreferencesDidChangeNotification
                     object:nil

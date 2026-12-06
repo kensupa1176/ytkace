@@ -74,6 +74,7 @@ YTKACE_FILES = \
 	Tweak/UI/ExtraDim.mm \
 	Tweak/Features/Playback/RemoteSkip.mm \
 	Tweak/Features/Shorts/ShortsHooks.mm \
+	Tweak/Features/Shorts/ShortsButtonLayout.mm \
 	Tweak/Features/Shorts/ShortsFeedFilter.mm \
 	Tweak/Features/Shorts/ShortsSessionLimit.mm \
 	Tweak/Features/Shorts/ShortsStartup.mm \
@@ -120,7 +121,7 @@ YTKACE_FILES = \
 	Tweak/Settings/YTKACEActionBarLayoutView.mm \
 	Tweak/Settings/YTKACEButtonLayoutView.mm \
 	Tweak/Settings/YTKACEDownloadsController.mm \
-	Tweak/Settings/YTKACEOrderEditorController.mm
+	Tweak/Settings/YTKACEShortsLayoutController.mm
 
 YTKACE_CFLAGS = -fobjc-arc -Wall -Wextra -Werror=return-type
 YTKACE_CFLAGS += -DYTKACE_COMBINED_SABR=1

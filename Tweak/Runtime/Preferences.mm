@@ -146,6 +146,7 @@ void YTKACERegisterDefaults(void) {
         @"YTKACE.Preference.Appearance.LaunchAnimationDisabled": @NO,
         @"YTKACE.Preference.Appearance.BackgroundImage": @NO,
         @"YTKACE.Preference.Appearance.BackgroundImageFade": @40,
+        @"YTKACE.Preference.Appearance.BackgroundImageBacking": @45,
         @"YTKACE.Preference.Appearance.FontFamily": @"",
         @"YTKACE.Preference.Appearance.FontScale": @100,
         @"YTKACE.Preference.Appearance.LaunchStyle": @0,

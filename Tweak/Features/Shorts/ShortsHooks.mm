@@ -4,7 +4,7 @@
 #import "../../Runtime/Preferences.h"
 #import "../Downloads/DownloadCoordinator.h"
 #import "../Downloads/DownloadLog.h"
-#import "../../Settings/YTKACEOrderEditorController.h"
+#import "ShortsButtonLayout.h"
 
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
@@ -268,17 +268,6 @@ static BOOL YTKACEShortsHasDislikeView(NSArray<UIView *> *actions) {
     return NO;
 }
 
-static NSString *const YTKACEShortsOrderKey = @"YTKACE.Preference.Shorts.ButtonOrder";
-
-NSArray<NSString *> *YTKACEShortsButtonIDs(void) {
-    return @[@"Like", @"Dislike", @"Comments", @"Share", @"Save", @"Remix", @"Sound", @"Ask"];
-}
-
-static BOOL YTKACEShortsCustomOrder(void) {
-    id stored = YTKACEPreferenceObject(YTKACEShortsOrderKey);
-    return [stored isKindOfClass:NSArray.class] && [stored count] != 0;
-}
-
 static NSString *YTKACEShortsActionName(UIView *view) {
     NSString *identifier = view.accessibilityIdentifier.lowercaseString ?: @"";
     if ([identifier isEqualToString:@"id.reel_like_button"]) return @"Like";
@@ -297,12 +286,14 @@ static NSString *YTKACEShortsActionName(UIView *view) {
 static UIView *YTKACEVisibleShortsAction(UIView *root) {
     NSMutableArray<UIView *> *actions = [NSMutableArray array];
     YTKACECollectShortsActions(root, root, NO, actions);
-    // Reordered: whichever button ended up on top.
-    if (YTKACEShortsCustomOrder()) {
+    // Rearranged: whichever button ended up on top of YouTube's column.
+    if (YTKACEShortsButtonsCustomized()) {
+        NSArray<NSString *> *column = YTKACEShortsButtonZones()[YTKACEShortsZoneRight];
         UIView *top = nil;
         CGFloat topY = CGFLOAT_MAX;
         for (UIView *action in actions) {
             if (YTKACEShortsPlaybackOverlay(action, root) == nil) continue;
+            if (![column containsObject:YTKACEShortsActionName(action)]) continue;
             CGFloat y = CGRectGetMinY([action convertRect:action.bounds toView:root]);
             if (y < topY) {
                 topY = y;
@@ -364,10 +355,97 @@ static UIView *YTKACECurrentShortsPlaybackOverlay(UIView *root) {
     return nil;
 }
 
-// The rail's spots stay where YouTube put them; the shown buttons fill the
-// lowest ones, top to bottom in the saved order.
-static void YTKACEOrderShortsRail(NSArray<UIView *> *actions, UIView *root) {
-    NSArray<NSString *> *order = YTKACEResolvedOrder(YTKACEShortsOrderKey, YTKACEShortsButtonIDs());
+static const void *YTKACEShortsMovedAssociation = &YTKACEShortsMovedAssociation;
+static IMP OriginalReelContainerHitTest;
+static IMP OriginalReelOverlayHitTest;
+
+static NSUInteger YTKACEShortsRank(NSArray<NSString *> *order, UIView *action) {
+    NSUInteger rank = [order indexOfObject:YTKACEShortsActionName(action)];
+    return rank == NSNotFound ? order.count : rank;
+}
+
+static void YTKACESortShortsActions(NSMutableArray<UIView *> *actions,
+                                    NSArray<NSString *> *order, UIView *root) {
+    [actions sortUsingComparator:^NSComparisonResult(UIView *left, UIView *right) {
+        NSUInteger leftRank = YTKACEShortsRank(order, left);
+        NSUInteger rightRank = YTKACEShortsRank(order, right);
+        if (leftRank == rightRank) {
+            CGFloat leftY = CGRectGetMinY([left convertRect:left.bounds toView:root]);
+            CGFloat rightY = CGRectGetMinY([right convertRect:right.bounds toView:root]);
+            if (leftY == rightY) return NSOrderedSame;
+            return leftY < rightY ? NSOrderedAscending : NSOrderedDescending;
+        }
+        return leftRank < rightRank ? NSOrderedAscending : NSOrderedDescending;
+    }];
+}
+
+// Moves a button (at its baseline) so its center lands on `target`.
+static void YTKACEMoveShortsAction(UIView *action, UIView *root, CGPoint target) {
+    NSValue *baselineValue = objc_getAssociatedObject(action, YTKACEShortsRailTransformAssociation);
+    CGRect frame = [action convertRect:action.bounds toView:root];
+    CGAffineTransform shift = CGAffineTransformMakeTranslation(
+        target.x - CGRectGetMidX(frame), target.y - CGRectGetMidY(frame));
+    action.transform = CGAffineTransformConcat(baselineValue.CGAffineTransformValue, shift);
+}
+
+// Buttons moved off YouTube's column sit outside its bounds, where touches
+// never reach them; the reel's container hands those touches over.
+static void YTKACENoteMovedShortsAction(UIView *action) {
+    Class container = NSClassFromString(@"YTReelContainerView");
+    Class overlay = NSClassFromString(@"YTReelWatchPlaybackOverlayView");
+    for (UIView *view = action.superview; view != nil; view = view.superview) {
+        if ((container == Nil || ![view isKindOfClass:container]) &&
+            (overlay == Nil || ![view isKindOfClass:overlay])) continue;
+        NSHashTable<UIView *> *moved = objc_getAssociatedObject(view, YTKACEShortsMovedAssociation);
+        if (moved == nil) {
+            moved = [NSHashTable weakObjectsHashTable];
+            objc_setAssociatedObject(view, YTKACEShortsMovedAssociation, moved,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        [moved addObject:action];
+    }
+}
+
+static BOOL YTKACEShortsActionShown(UIView *action, UIView *limit) {
+    for (UIView *view = action; view != nil && view != limit; view = view.superview) {
+        if (view.hidden || view.alpha < 0.05 || !view.userInteractionEnabled) return NO;
+    }
+    return YES;
+}
+
+static UIView *YTKACEMovedShortsHit(UIView *receiver, CGPoint point, UIEvent *event) {
+    NSHashTable<UIView *> *moved = objc_getAssociatedObject(receiver, YTKACEShortsMovedAssociation);
+    for (UIView *action in moved.allObjects) {
+        if (action.window == nil || ![action isDescendantOfView:receiver] ||
+            !YTKACEShortsActionShown(action, receiver)) continue;
+        CGPoint inner = [receiver convertPoint:point toView:action];
+        if (![action pointInside:inner withEvent:event]) continue;
+        return [action hitTest:inner withEvent:event] ?: action;
+    }
+    return nil;
+}
+
+static UIView *YTKACEReelContainerHitTest(UIView *receiver, SEL selector, CGPoint point, UIEvent *event) {
+    UIView *moved = YTKACEMovedShortsHit(receiver, point, event);
+    if (moved != nil) return moved;
+    return ((UIView *(*)(id, SEL, CGPoint, UIEvent *))OriginalReelContainerHitTest)(
+        receiver, selector, point, event);
+}
+
+static UIView *YTKACEReelOverlayHitTest(UIView *receiver, SEL selector, CGPoint point, UIEvent *event) {
+    UIView *moved = YTKACEMovedShortsHit(receiver, point, event);
+    if (moved != nil) return moved;
+    return ((UIView *(*)(id, SEL, CGPoint, UIEvent *))OriginalReelOverlayHitTest)(
+        receiver, selector, point, event);
+}
+
+// YouTube's column keeps its spots and the buttons left in it fill the lowest
+// ones. The left column mirrors it from the top spot down, clear of the
+// title; the top row sits under the top bar, ending at the column's edge.
+static void YTKACEArrangeShortsRail(NSArray<UIView *> *actions, UIView *root) {
+    NSDictionary<NSString *, NSArray<NSString *> *> *zones = YTKACEShortsButtonZones();
+    NSArray<NSString *> *leftNames = zones[YTKACEShortsZoneLeft];
+    NSArray<NSString *> *topNames = zones[YTKACEShortsZoneTop];
     NSMapTable<UIView *, NSMutableArray<UIView *> *> *groups =
         [NSMapTable strongToStrongObjectsMapTable];
     for (UIView *action in actions) {
@@ -380,40 +458,52 @@ static void YTKACEOrderShortsRail(NSArray<UIView *> *actions, UIView *root) {
         [group addObject:action];
     }
     for (UIView *overlay in groups) {
-        NSArray<UIView *> *group = [groups objectForKey:overlay];
         NSMutableArray<NSNumber *> *slots = [NSMutableArray array];
-        NSMutableArray<UIView *> *shown = [NSMutableArray array];
-        for (UIView *action in group) {
-            [slots addObject:@(CGRectGetMinY([action convertRect:action.bounds toView:root]))];
-            if (!action.hidden) [shown addObject:action];
+        NSMutableArray<UIView *> *column = [NSMutableArray array];
+        NSMutableArray<UIView *> *left = [NSMutableArray array];
+        NSMutableArray<UIView *> *top = [NSMutableArray array];
+        CGFloat columnX = 0.0;
+        CGFloat width = 0.0;
+        CGFloat height = 0.0;
+        for (UIView *action in [groups objectForKey:overlay]) {
+            CGRect frame = [action convertRect:action.bounds toView:root];
+            [slots addObject:@(CGRectGetMidY(frame))];
+            columnX = CGRectGetMidX(frame);
+            width = MAX(width, CGRectGetWidth(frame));
+            height = MAX(height, CGRectGetHeight(frame));
+            if (action.hidden) continue;
+            NSString *name = YTKACEShortsActionName(action);
+            if ([leftNames containsObject:name]) [left addObject:action];
+            else if ([topNames containsObject:name]) [top addObject:action];
+            else [column addObject:action];
         }
         [slots sortUsingSelector:@selector(compare:)];
-        [shown sortUsingComparator:^NSComparisonResult(UIView *left, UIView *right) {
-            NSUInteger leftRank = [order indexOfObject:YTKACEShortsActionName(left)];
-            NSUInteger rightRank = [order indexOfObject:YTKACEShortsActionName(right)];
-            if (leftRank == rightRank) {
-                CGFloat leftY = CGRectGetMinY([left convertRect:left.bounds toView:root]);
-                CGFloat rightY = CGRectGetMinY([right convertRect:right.bounds toView:root]);
-                if (leftY == rightY) return NSOrderedSame;
-                return leftY < rightY ? NSOrderedAscending : NSOrderedDescending;
-            }
-            return leftRank < rightRank ? NSOrderedAscending : NSOrderedDescending;
-        }];
-        NSUInteger first = slots.count - shown.count;
-        for (NSUInteger index = 0; index < shown.count; index++) {
-            UIView *action = shown[index];
-            NSValue *baselineValue = objc_getAssociatedObject(
-                action, YTKACEShortsRailTransformAssociation);
-            CGFloat current = CGRectGetMinY([action convertRect:action.bounds toView:root]);
-            CGFloat target = slots[first + index].doubleValue;
-            action.transform = CGAffineTransformTranslate(
-                baselineValue.CGAffineTransformValue, 0.0, target - current);
+        YTKACESortShortsActions(column, zones[YTKACEShortsZoneRight], root);
+        YTKACESortShortsActions(left, leftNames, root);
+        YTKACESortShortsActions(top, topNames, root);
+        NSUInteger first = slots.count - column.count;
+        for (NSUInteger index = 0; index < column.count; index++) {
+            YTKACEMoveShortsAction(column[index], root,
+                CGPointMake(columnX, slots[first + index].doubleValue));
+        }
+        CGFloat mirroredX = CGRectGetWidth(root.bounds) - columnX;
+        for (NSUInteger index = 0; index < left.count && index < slots.count; index++) {
+            YTKACEMoveShortsAction(left[index], root,
+                CGPointMake(mirroredX, slots[index].doubleValue));
+            YTKACENoteMovedShortsAction(left[index]);
+        }
+        CGFloat rowY = root.safeAreaInsets.top + 64.0 + height / 2.0;
+        CGFloat step = width + 6.0;
+        for (NSUInteger index = 0; index < top.count; index++) {
+            CGFloat x = columnX - (CGFloat)(top.count - 1 - index) * step;
+            YTKACEMoveShortsAction(top[index], root, CGPointMake(MAX(width / 2.0, x), rowY));
+            YTKACENoteMovedShortsAction(top[index]);
         }
     }
 }
 
 static void YTKACECompactShortsRail(UIView *root) {
-    BOOL ordered = YTKACEShortsCustomOrder();
+    BOOL ordered = YTKACEShortsButtonsCustomized();
     if (!ordered && !YTKACEAnyShortsActionHidden()) return;
     NSMutableArray<UIView *> *actions = [NSMutableArray array];
     YTKACECollectShortsActions(root, root, YES, actions);
@@ -429,7 +519,7 @@ static void YTKACECompactShortsRail(UIView *root) {
         action.transform = baselineValue.CGAffineTransformValue;
     }
     if (ordered) {
-        YTKACEOrderShortsRail(actions, root);
+        YTKACEArrangeShortsRail(actions, root);
         return;
     }
     for (UIView *action in actions) {
@@ -1370,6 +1460,10 @@ void YTKACEInstallShortsHooks(void) {
                               (IMP)YTKACEAsyncElementUpdate, &OriginalAsyncElementUpdate);
     YTKACEInstallShortsLayout(@"YTReelWatchPlaybackOverlayView",
                               (IMP)YTKACEReelOverlayLayout);
+    YTKACEInstallInstanceHook(@"YTReelContainerView", @"hitTest:withEvent:",
+                              (IMP)YTKACEReelContainerHitTest, &OriginalReelContainerHitTest);
+    YTKACEInstallInstanceHook(@"YTReelWatchPlaybackOverlayView", @"hitTest:withEvent:",
+                              (IMP)YTKACEReelOverlayHitTest, &OriginalReelOverlayHitTest);
     for (NSString *className in @[
         @"YTAppReelWatchRootViewController",
         @"YTReelWatchRootViewController",

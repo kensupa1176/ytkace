@@ -32,13 +32,14 @@ static NSString *YTKACEOLEDOriginalKey(id receiver, SEL selector) {
 }
 
 static UIColor *YTKACEOLEDColor(id receiver, SEL selector) {
-    if (YTKACEBackgroundImageClearsColor(selector)) return UIColor.clearColor;
     IMP original = YTKACEOLEDImplementation(
         YTKACEOLEDOriginals[YTKACEOLEDOriginalKey(receiver, selector)]
     );
     UIColor *base = original == NULL
         ? nil
         : ((id (*)(id, SEL))original)(receiver, selector);
+    UIColor *backdrop = YTKACEBackgroundImageColor(selector, base);
+    if (backdrop != nil) return backdrop;
     if (!YTKACEFeatureEnabled(YTKACEOLEDKey)) return base;
     // light mode: leave YouTube's colors alone
     if (!YTKACEOLEDActive(nil)) return base;
