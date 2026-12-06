@@ -55,7 +55,51 @@ static BOOL YTKACEBackgroundImageClearsColor(SEL selector) {
     return NO;
 }
 
+// Buttons and cards in one chosen color each, so they sit evenly over a
+// background picture instead of in YouTube's mix of greys.
+static NSString *const YTKACESurfaceColorsKey = @"YTKACE.Preference.Appearance.SurfaceColors";
+static BOOL YTKACESurfaceColorsOn;
+static NSMutableDictionary<NSString *, NSValue *> *YTKACESurfaceOriginals;
+
+static UIColor *YTKACEChosenColor(NSString *colorKey, NSString *opacityKey, UIColor *fallback) {
+    UIColor *color = fallback;
+    id value = YTKACEPreferenceObject(colorKey);
+    if ([value isKindOfClass:NSString.class]) {
+        NSString *hex = [value stringByReplacingOccurrencesOfString:@"#" withString:@""];
+        unsigned int rgb = 0;
+        if (hex.length == 6 && [[NSScanner scannerWithString:hex] scanHexInt:&rgb]) {
+            color = [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
+                                    green:((rgb >> 8) & 0xFF) / 255.0
+                                     blue:(rgb & 0xFF) / 255.0 alpha:1.0];
+        }
+    }
+    double percent = [YTKACEPreferenceObject(opacityKey) doubleValue];
+    return [color colorWithAlphaComponent:(CGFloat)MAX(0.0, MIN(100.0, percent)) / 100.0];
+}
+
+static BOOL YTKACESelectorIn(SEL selector, NSArray<NSString *> *names) {
+    return [names containsObject:NSStringFromSelector(selector)];
+}
+
+static UIColor *YTKACESurfaceColor(SEL selector) {
+    if (!YTKACESurfaceColorsOn) return nil;
+    if (YTKACESelectorIn(selector, @[@"tonalBackground", @"tonalBackgroundInverse",
+                                     @"badgeChipBackground"])) {
+        return YTKACEChosenColor(@"YTKACE.Preference.Appearance.ButtonColor",
+                                 @"YTKACE.Preference.Appearance.ButtonOpacity", UIColor.whiteColor);
+    }
+    if (YTKACESelectorIn(selector, @[@"generalBackgroundB", @"generalBackgroundC", @"raisedBackground",
+                                     @"surfaceContainer", @"brandSurfaceContainer",
+                                     @"brandSurfaceContainerHigh", @"brandSurfaceContainerHighest"])) {
+        return YTKACEChosenColor(@"YTKACE.Preference.Appearance.FrameColor",
+                                 @"YTKACE.Preference.Appearance.FrameOpacity", UIColor.blackColor);
+    }
+    return nil;
+}
+
 UIColor *YTKACEBackgroundImageColor(SEL selector, UIColor *color) {
+    UIColor *surface = YTKACESurfaceColor(selector);
+    if (surface != nil) return surface;
     if (!YTKACEBackgroundImageClearsColor(selector)) return nil;
     CGFloat alpha = YTKACEBackdropBacking;
     if (alpha <= 0.001 || color == nil) return UIColor.clearColor;
@@ -333,7 +377,31 @@ static void YTKACECollectionLayout(UICollectionView *receiver, SEL selector) {
     receiver.backgroundView = [[YTKACEBackdropView alloc] initWithFrame:receiver.bounds];
 }
 
+// Palette colors OLED doesn't already hook; the rest reach
+// YTKACEBackgroundImageColor through its hook.
+static UIColor *YTKACESurfacePaletteColor(id receiver, SEL selector) {
+    IMP original = NULL;
+    [YTKACESurfaceOriginals[NSStringFromSelector(selector)] getValue:&original];
+    UIColor *base = original != NULL ? ((UIColor *(*)(id, SEL))original)(receiver, selector) : nil;
+    return YTKACESurfaceColor(selector) ?: base;
+}
+
+static void YTKACEInstallSurfaceColorHooks(void) {
+    YTKACESurfaceColorsOn = YTKACEFeatureEnabled(YTKACESurfaceColorsKey);
+    if (!YTKACESurfaceColorsOn) return;
+    YTKACESurfaceOriginals = [NSMutableDictionary dictionary];
+    for (NSString *selector in @[@"tonalBackground", @"tonalBackgroundInverse",
+                                 @"badgeChipBackground", @"surfaceContainer"]) {
+        IMP original = NULL;
+        if (YTKACEInstallInstanceHook(@"YTCommonColorPalette", selector,
+                                      (IMP)YTKACESurfacePaletteColor, &original) && original != NULL) {
+            YTKACESurfaceOriginals[selector] = [NSValue value:&original withObjCType:@encode(IMP)];
+        }
+    }
+}
+
 void YTKACEInstallBackgroundImageHooks(void) {
+    YTKACEInstallSurfaceColorHooks();
     YTKACEBackdrops = [NSHashTable weakObjectsHashTable];
     YTKACEAppClassCache = [NSMutableDictionary dictionary];
     YTKACEBackdropLaunchEnabled = YTKACEFeatureEnabled(YTKACEBackgroundImageKey) &&

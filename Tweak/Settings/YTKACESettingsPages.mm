@@ -359,6 +359,7 @@ BOOL YTKACEPreferenceNeedsRestart(NSString *key) {
         YTKACEBackgroundImageKey,
         YTKACEFontFamilyKey,
         YTKACEFontScaleKey,
+        @"YTKACE.Preference.Appearance.SurfaceColors",
         @"YTKACE.Preference.Appearance.ThemeColorEnabled",
         @"YTKACE.Preference.Appearance.ThemeColor",
         @"YTKACE.Preference.Navigation.PremiumLogo",
@@ -2307,6 +2308,17 @@ static NSDictionary *YTKACEGeneralDefinition(void) {
             YTKACEPercentSlider(@"Text Backing", YTKACEBackgroundBackingKey, 0.0, 90.0, 5.0, 0.0)
         ],
         @[
+            YTKACEToggleDetail(@"Custom Button and Card Colors",
+                @"Give YouTube's buttons and cards your own color. Restart YouTube after changing.",
+                @"YTKACE.Preference.Appearance.SurfaceColors"),
+            YTKACEColor(@"Button Color", @"YTKACE.Preference.Appearance.ButtonColor", @"#FFFFFF"),
+            YTKACEPercentSlider(@"Button Opacity", @"YTKACE.Preference.Appearance.ButtonOpacity",
+                                0.0, 100.0, 5.0, 0.0),
+            YTKACEColor(@"Card Color", @"YTKACE.Preference.Appearance.FrameColor", @"#000000"),
+            YTKACEPercentSlider(@"Card Opacity", @"YTKACE.Preference.Appearance.FrameOpacity",
+                                0.0, 100.0, 5.0, 0.0)
+        ],
+        @[
             YTKACEPickerDetail(@"Font",
                 @"Changes the font in YouTube and YTKACE, including video titles. Restart YouTube after changing.",
                 YTKACEFontFamilyKey, fontTitles, fontValues, 0),
@@ -2355,7 +2367,7 @@ static NSDictionary *YTKACEGeneralDefinition(void) {
                                @"YTKACE.Preference.Content.AgeGateBypass")
         ]
     ], @[YTKACELocalized(@"LANGUAGE"), YTKACELocalized(@"APPEARANCE"), YTKACELocalized(@"BACKGROUND IMAGE"),
-         YTKACELocalized(@"FONT"), YTKACELocalized(@"SHARING & EXTRAS"),
+         YTKACELocalized(@"BUTTONS & CARDS"), YTKACELocalized(@"FONT"), YTKACELocalized(@"SHARING & EXTRAS"),
          YTKACELocalized(@"PRIVACY & PROMPTS")]);
 }
 
