@@ -4,14 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       ipa_url:
-        description: YouTube IPA URL (iOS 16 base, 21.33.6)
+        description: YouTube IPA URL (iOS 17+ base, 21.47.6)
         required: true
-        default: "https://www.dropbox.com/scl/fi/1m7rq3lpkg3mfsone2299/com.google.ios.youtube-21.33.6-eeveedecrypter.ipa?rlkey=b2nsvre89881puprynwkfau8q&st=4fkh7ry8&dl=1"
+        default: "https://www.dropbox.com/scl/fi/0pa15ymo1crqoh37ua14v/com.google.ios.youtube-21.47.6-eeveedecrypter.ipa?rlkey=q66okvz57iox2harvkra17cij&st=kj9fensp&dl=1"
         type: string
       ipa_url_ios17:
-        description: Second YouTube IPA URL (iOS 17+ base, 21.47.6). Leave empty to build one IPA.
+        description: Optional second YouTube IPA URL (iOS 16 base, 21.33.6). Leave empty to build one IPA.
         required: false
-        default: "https://www.dropbox.com/scl/fi/0pa15ymo1crqoh37ua14v/com.google.ios.youtube-21.47.6-eeveedecrypter.ipa?rlkey=q66okvz57iox2harvkra17cij&st=kj9fensp&dl=1"
+        default: ""
         type: string
 
 permissions:
@@ -36,10 +36,10 @@ jobs:
           import json
           import os
 
-          targets = [{"label": "ios16", "url": os.environ["IPA_URL"]}]
+          targets = [{"label": "ios17", "url": os.environ["IPA_URL"]}]
           second = os.environ.get("IPA_URL_IOS17", "").strip()
           if second:
-              targets.append({"label": "ios17", "url": second})
+              targets.append({"label": "ios16", "url": second})
           print("targets=" + json.dumps(targets))
           PY
 
