@@ -177,6 +177,14 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
 @property(nonatomic, assign) BOOL scrubbing;
 @property(nonatomic, assign) NSInteger sleepMinutes;
 @property(nonatomic, copy) NSURL *artworkURL;
+// The artwork keeps its own shape, and shrinks while the queue is half open
+// so the title, progress bar and controls stay above it.
+@property(nonatomic, strong) NSLayoutConstraint *artworkAspect;
+@property(nonatomic, strong) NSLayoutConstraint *artworkWidth;
+@property(nonatomic, strong) NSLayoutConstraint *artworkLimit;
+@property(nonatomic, assign) CGFloat artworkRatio;
+@property(nonatomic, strong) UILabel *skipFlash;
+@property(nonatomic, strong) UILabel *repeatCaption;
 @end
 
 @implementation YTKACEAudioPlayerController
@@ -267,6 +275,78 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
     return button;
 }
 
+// A small name under a control, so each icon says what it does.
+- (UILabel *)caption:(NSString *)text under:(UIButton *)button {
+    UILabel *label = [UILabel new];
+    label.text = text;
+    label.font = [UIFont systemFontOfSize:9.5 weight:UIFontWeightMedium];
+    label.textColor = UIColor.secondaryLabelColor;
+    label.textAlignment = NSTextAlignmentCenter;
+    label.adjustsFontSizeToFitWidth = YES;
+    label.minimumScaleFactor = 0.7;
+    label.userInteractionEnabled = NO;
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    [button addSubview:label];
+    [NSLayoutConstraint activateConstraints:@[
+        [label.topAnchor constraintEqualToAnchor:button.bottomAnchor constant:1.0],
+        [label.centerXAnchor constraintEqualToAnchor:button.centerXAnchor],
+        [label.widthAnchor constraintEqualToConstant:54.0]
+    ]];
+    return label;
+}
+
+- (NSInteger)skipSeconds {
+    double seconds = [YTKACEPreferenceObject(@"YTKACE.Preference.Playback.DoubleTapSeconds") doubleValue];
+    return seconds >= 1.0 ? (NSInteger)seconds : 10;
+}
+
+- (void)flashSkip:(NSString *)text {
+    self.skipFlash.text = text;
+    [self.skipFlash.layer removeAllAnimations];
+    self.skipFlash.alpha = 1.0;
+    [UIView animateWithDuration:0.35 delay:0.5 options:UIViewAnimationOptionBeginFromCurrentState
+        animations:^{ self.skipFlash.alpha = 0.0; } completion:nil];
+}
+
+- (void)skipBackward {
+    NSInteger seconds = [self skipSeconds];
+    [self.session seekBy:-(NSTimeInterval)seconds];
+    [self flashSkip:[NSString stringWithFormat:@"−%ld%@", (long)seconds, YTKACELocalized(@"sec")]];
+}
+
+- (void)skipForward {
+    NSInteger seconds = [self skipSeconds];
+    [self.session seekBy:(NSTimeInterval)seconds];
+    [self flashSkip:[NSString stringWithFormat:@"+%ld%@", (long)seconds, YTKACELocalized(@"sec")]];
+}
+
+- (void)artworkDoubleTapped:(UITapGestureRecognizer *)tap {
+    CGPoint point = [tap locationInView:self.artworkView];
+    if (point.x < CGRectGetMidX(self.artworkView.bounds)) {
+        [self skipBackward];
+    } else {
+        [self skipForward];
+    }
+}
+
+// Landscape thumbnails get a wider, shorter frame instead of being cropped
+// into a square.
+- (void)fitArtwork:(UIImage *)image {
+    CGFloat ratio = 1.0;
+    if (image != nil && image.size.width > 0.0 && image.size.height > 0.0) {
+        ratio = MIN(MAX(image.size.height / image.size.width, 0.5), 1.0);
+    }
+    if (fabs(ratio - self.artworkRatio) < 0.01) return;
+    self.artworkRatio = ratio;
+    [NSLayoutConstraint deactivateConstraints:@[self.artworkAspect, self.artworkWidth]];
+    self.artworkAspect = [self.artworkView.heightAnchor
+        constraintEqualToAnchor:self.artworkView.widthAnchor multiplier:ratio];
+    self.artworkWidth = [self.artworkView.widthAnchor
+        constraintEqualToAnchor:self.view.widthAnchor multiplier:ratio < 0.8 ? 0.9 : 0.78];
+    self.artworkWidth.priority = UILayoutPriorityDefaultHigh;
+    [NSLayoutConstraint activateConstraints:@[self.artworkAspect, self.artworkWidth]];
+}
+
 - (UILabel *)timeLabel {
     UILabel *label = [UILabel new];
     label.font = [UIFont monospacedDigitSystemFontOfSize:11.0
@@ -299,7 +379,20 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
     self.topBar = top;
 
     self.artworkView = [UIImageView new];
-    self.artworkView.contentMode = UIViewContentModeScaleAspectFill;
+    self.artworkView.contentMode = UIViewContentModeScaleAspectFit;
+    self.artworkView.userInteractionEnabled = YES;
+    UITapGestureRecognizer *doubleTap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(artworkDoubleTapped:)];
+    doubleTap.numberOfTapsRequired = 2;
+    [self.artworkView addGestureRecognizer:doubleTap];
+    self.skipFlash = [UILabel new];
+    self.skipFlash.font = [UIFont systemFontOfSize:17.0 weight:UIFontWeightBold];
+    self.skipFlash.textColor = UIColor.whiteColor;
+    self.skipFlash.textAlignment = NSTextAlignmentCenter;
+    self.skipFlash.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
+    self.skipFlash.layer.cornerRadius = 16.0;
+    self.skipFlash.layer.masksToBounds = YES;
+    self.skipFlash.alpha = 0.0;
     self.artworkView.clipsToBounds = YES;
     self.artworkView.layer.cornerRadius = 9.0;
     self.artworkView.backgroundColor =
@@ -346,26 +439,55 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
         action:@selector(next)];
     UIButton *shuffle = [self symbolButton:@"shuffle" size:19.0
         action:@selector(shuffleQueue)];
+    NSInteger seconds = [self skipSeconds];
+    BOOL named = seconds == 5 || seconds == 10 || seconds == 15 || seconds == 30 ||
+        seconds == 45 || seconds == 60 || seconds == 75 || seconds == 90;
+    UIButton *back = [self symbolButton:named
+        ? [NSString stringWithFormat:@"gobackward.%ld", (long)seconds] : @"gobackward"
+        size:19.0 action:@selector(skipBackward)];
+    UIButton *forward = [self symbolButton:named
+        ? [NSString stringWithFormat:@"goforward.%ld", (long)seconds] : @"goforward"
+        size:19.0 action:@selector(skipForward)];
+    self.repeatCaption = [self caption:YTKACELocalized(@"Repeat") under:self.repeatButton];
+    [self caption:YTKACELocalized(@"Previous") under:previous];
+    [self caption:[NSString stringWithFormat:YTKACELocalized(@"Back %lds"), (long)seconds] under:back];
+    [self caption:[NSString stringWithFormat:YTKACELocalized(@"Ahead %lds"), (long)seconds] under:forward];
+    [self caption:YTKACELocalized(@"Next") under:next];
+    [self caption:YTKACELocalized(@"Shuffle") under:shuffle];
     UIStackView *controls = [[UIStackView alloc] initWithArrangedSubviews:@[
-        self.repeatButton, previous, self.playButton, next, shuffle
+        self.repeatButton, previous, back, self.playButton, forward, next, shuffle
     ]];
     controls.axis = UILayoutConstraintAxisHorizontal;
     controls.alignment = UIStackViewAlignmentCenter;
     controls.distribution = UIStackViewDistributionEqualSpacing;
     controls.translatesAutoresizingMaskIntoConstraints = NO;
-    for (UIButton *button in @[self.repeatButton, previous, next, shuffle]) {
-        [button.widthAnchor constraintEqualToConstant:44.0].active = YES;
-        [button.heightAnchor constraintEqualToConstant:44.0].active = YES;
+    for (UIButton *button in @[self.repeatButton, previous, back, forward, next, shuffle]) {
+        [button.widthAnchor constraintEqualToConstant:40.0].active = YES;
+        [button.heightAnchor constraintEqualToConstant:40.0].active = YES;
     }
-    [self.playButton.widthAnchor constraintEqualToConstant:72.0].active = YES;
-    [self.playButton.heightAnchor constraintEqualToConstant:72.0].active = YES;
+    [self.playButton.widthAnchor constraintEqualToConstant:64.0].active = YES;
+    [self.playButton.heightAnchor constraintEqualToConstant:64.0].active = YES;
     [self.view addSubview:controls];
     self.controlsView = controls;
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
-    NSLayoutConstraint *artworkWidth = [self.artworkView.widthAnchor
+    self.skipFlash.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.skipFlash];
+    self.artworkRatio = 1.0;
+    self.artworkWidth = [self.artworkView.widthAnchor
         constraintEqualToAnchor:self.view.widthAnchor multiplier:0.78];
-    artworkWidth.priority = UILayoutPriorityDefaultHigh;
+    self.artworkWidth.priority = UILayoutPriorityDefaultHigh;
+    self.artworkAspect = [self.artworkView.heightAnchor
+        constraintEqualToAnchor:self.artworkView.widthAnchor];
+    self.artworkLimit = [self.artworkView.heightAnchor constraintLessThanOrEqualToConstant:10000.0];
+    [NSLayoutConstraint activateConstraints:@[
+        self.artworkAspect,
+        self.artworkLimit,
+        [self.skipFlash.centerXAnchor constraintEqualToAnchor:self.artworkView.centerXAnchor],
+        [self.skipFlash.centerYAnchor constraintEqualToAnchor:self.artworkView.centerYAnchor],
+        [self.skipFlash.widthAnchor constraintEqualToConstant:96.0],
+        [self.skipFlash.heightAnchor constraintEqualToConstant:32.0]
+    ]];
     [NSLayoutConstraint activateConstraints:@[
         [top.topAnchor constraintEqualToAnchor:safe.topAnchor constant:4.0],
         [top.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12.0],
@@ -373,9 +495,8 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
         [top.heightAnchor constraintEqualToConstant:44.0],
         [self.artworkView.topAnchor constraintEqualToAnchor:top.bottomAnchor constant:12.0],
         [self.artworkView.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-        artworkWidth,
+        self.artworkWidth,
         [self.artworkView.widthAnchor constraintLessThanOrEqualToConstant:410.0],
-        [self.artworkView.heightAnchor constraintEqualToAnchor:self.artworkView.widthAnchor],
         [self.titleLabel.topAnchor constraintEqualToAnchor:self.artworkView.bottomAnchor constant:16.0],
         [self.titleLabel.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20.0],
         [self.titleLabel.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20.0],
@@ -555,7 +676,7 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
     icon.tintColor = UIColor.labelColor;
     icon.contentMode = UIViewContentModeScaleAspectFit;
     UILabel *name = [UILabel new];
-    name.text = title;
+    name.text = YTKACELocalized(title);
     name.textColor = UIColor.labelColor;
     name.font = [UIFont systemFontOfSize:15.0];
     UILabel *value = [UILabel new];
@@ -631,7 +752,7 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
     self.sleepDetail = sleepDetail;
     self.autoplayDetail = autoplayDetail;
     [rows addArrangedSubview:[self optionRow:@"list.bullet"
-        title:@"Play Next" detail:NULL action:@selector(next)]];
+        title:@"Next Track" detail:NULL action:@selector(next)]];
     [rows addArrangedSubview:[self optionRow:@"xmark"
         title:@"Close" detail:NULL action:@selector(hideOptions)]];
     [self.optionsCard addSubview:rows];
@@ -668,6 +789,7 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
         self.artworkURL = URL;
         UIImage *artwork = URL == nil ? nil : YTKACEMediaArtworkImage(URL);
         self.artworkView.image = artwork ?: [UIImage systemImageNamed:@"music.note"];
+        [self fitArtwork:artwork];
         self.miniArtwork.image = self.artworkView.image;
     }
     self.artworkView.tintColor = UIColor.systemGrayColor;
@@ -688,17 +810,21 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
     [self.miniPlay setImage:[UIImage systemImageNamed:play] forState:UIControlStateNormal];
     self.repeatButton.tintColor = self.session.repeatEnabled
         ? UIColor.systemRedColor : UIColor.labelColor;
+    self.repeatCaption.textColor = self.session.repeatEnabled
+        ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
+    self.repeatCaption.text = self.session.repeatEnabled
+        ? YTKACELocalized(@"Repeat On") : YTKACELocalized(@"Repeat");
     self.speedDetail.text = [NSString stringWithFormat:@"· %.2gx",
         self.session.playbackRate];
     if (self.session.pauseAtEnd) {
         self.sleepDetail.text = YTKACELocalized(@"· End of track");
     } else if (self.sleepTimer.isValid) {
-        self.sleepDetail.text = [NSString stringWithFormat:@"· %ldm",
+        self.sleepDetail.text = [NSString stringWithFormat:YTKACELocalized(@"· %ld min"),
             (long)self.sleepMinutes];
     } else {
         self.sleepDetail.text = YTKACELocalized(@"· Off");
     }
-    self.autoplayDetail.text = self.session.autoplayEnabled ? @"· On" : @"· Off";
+    self.autoplayDetail.text = YTKACELocalized(self.session.autoplayEnabled ? @"· On" : @"· Off");
     [self.queueTable reloadData];
     [self refreshTime];
 }
@@ -735,9 +861,18 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
     CGFloat full = MAX(height - CGRectGetMaxY(self.topBar.frame) - 6.0, collapsed);
     if (state <= 0) return collapsed;
     if (state >= 2) return full;
-    CGFloat below = height - CGRectGetMaxY(self.controlsView.frame) - 8.0;
-    CGFloat half = below >= 220.0 ? below : height * 0.46;
-    return MIN(MAX(half, collapsed + 80.0), full);
+    return MIN(MAX(MAX(height * 0.42, 300.0), collapsed + 80.0), full);
+}
+
+- (void)fitArtworkForQueueState:(NSInteger)state {
+    if (state != 1) {
+        self.artworkLimit.constant = 10000.0;
+        return;
+    }
+    CGFloat top = CGRectGetHeight(self.view.bounds) - [self queueHeightForState:1] - 8.0;
+    CGFloat overlap = CGRectGetMaxY(self.controlsView.frame) + 14.0 - top;
+    CGFloat artwork = CGRectGetHeight(self.artworkView.frame);
+    self.artworkLimit.constant = MAX(72.0, artwork - overlap);
 }
 
 - (void)updateQueueProgress {
@@ -756,6 +891,7 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
 
 - (void)setQueueState:(NSInteger)state velocity:(CGFloat)velocity {
     self.queueState = MIN(MAX(state, 0), 2);
+    [self fitArtworkForQueueState:self.queueState];
     self.queueHeight.constant = [self queueHeightForState:self.queueState];
     self.queueTable.showsVerticalScrollIndicator = self.queueState == 2;
     [self updateQueueProgress];
@@ -949,7 +1085,7 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
             selected = index;
         }
     }
-    YTKACEPresentSelectionMenu(self, self.optionsCard, @"Playback Speed", titles,
+    YTKACEPresentSelectionMenu(self, self.optionsCard, YTKACELocalized(@"Playback Speed"), titles,
         selected, ^(NSUInteger index) {
             self.session.playbackRate = speeds[index].floatValue;
             [self refresh];
@@ -958,8 +1094,8 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
 
 - (void)selectSleep {
     NSArray<NSString *> *titles = @[
-        @"Off", @"End of track", @"15 Minutes", @"30 Minutes",
-        @"45 Minutes", @"60 Minutes"
+        YTKACELocalized(@"Off"), YTKACELocalized(@"End of track"), YTKACELocalized(@"15 Minutes"),
+        YTKACELocalized(@"30 Minutes"), YTKACELocalized(@"45 Minutes"), YTKACELocalized(@"60 Minutes")
     ];
     NSArray<NSNumber *> *minutes = @[@0, @0, @15, @30, @45, @60];
     NSUInteger selected = self.session.pauseAtEnd ? 1 : 0;
@@ -967,7 +1103,7 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
         NSUInteger match = [minutes indexOfObject:@(self.sleepMinutes)];
         if (match != NSNotFound) selected = match;
     }
-    YTKACEPresentSelectionMenu(self, self.optionsCard, @"Sleep Timer", titles,
+    YTKACEPresentSelectionMenu(self, self.optionsCard, YTKACELocalized(@"Sleep Timer"), titles,
         selected, ^(NSUInteger index) {
             [self.sleepTimer invalidate];
             self.sleepTimer = nil;
