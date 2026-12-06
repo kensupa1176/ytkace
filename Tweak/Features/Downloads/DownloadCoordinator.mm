@@ -841,7 +841,7 @@ void YTKACESaveVideoToPhotosFileWithDate(NSURL *url, NSDate *date,
         self.playerResponse = currentResponse;
     }
     if (self.playerResponse == nil) {
-        [self showAlertWithTitle:@"YTKACE" message:YTKACELocalized(@"No active video was found.")];
+        [self showAlertWithTitle:YTKACEBrandName message:YTKACELocalized(@"No active video was found.")];
         return;
     }
     // With the HLS swap the player's response has no formats; fetch the
@@ -1184,7 +1184,7 @@ void YTKACESaveVideoToPhotosFileWithDate(NSURL *url, NSDate *date,
 - (void)presentShortsDownloadMenuFromView:(UIView *)sourceView
                                   response:(id)response {
     if (!YTKACEDownloadsEnabled() || response == nil) {
-        [self showAlertWithTitle:@"YTKACE" message:YTKACELocalized(@"No active Short was found.")];
+        [self showAlertWithTitle:YTKACEBrandName message:YTKACELocalized(@"No active Short was found.")];
         return;
     }
     self.playerResponse = response;

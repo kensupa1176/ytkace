@@ -3,6 +3,8 @@
 NS_ASSUME_NONNULL_BEGIN
 
 FOUNDATION_EXPORT NSString * const YTKACELanguageKey;
+// The name the build shows; settings, files and code keep YTKACE.
+FOUNDATION_EXPORT NSString * const YTKACEBrandName;
 
 FOUNDATION_EXPORT NSString *YTKACELocalized(NSString *key);
 FOUNDATION_EXPORT NSArray<NSString *> *YTKACEAvailableLanguages(void);

@@ -1545,7 +1545,7 @@ void YTKACEStartupDestinations(NSArray<NSString *> * _Nullable * _Nullable outTi
         @[@"subscriptions", YTKACELocalized(@"Subscriptions"), @"YTKACE.Preference.Tabs.Hidden.Subscriptions"],
         @[@"shorts", YTKACELocalized(@"Shorts"), @"YTKACE.Preference.Tabs.Hidden.Shorts"],
         @[@"library", YTKACELocalized(@"You"), @"YTKACE.Preference.Tabs.Hidden.Library"],
-        @[@"ytkace", @"YTKACE", @"YTKACE.Preference.Tabs.Hidden.YTKACETab"],
+        @[@"ytkace", YTKACEBrandName, @"YTKACE.Preference.Tabs.Hidden.YTKACETab"],
         @[@"create", YTKACELocalized(@"Create"), @"YTKACE.Preference.Tabs.Hidden.Create"],
         @[@"music", YTKACELocalized(@"Music"), @"YTKACE.Preference.Tabs.Hidden.Music"],
         @[@"live", YTKACELocalized(@"Live"), @"YTKACE.Preference.Tabs.Hidden.Live"],
@@ -2213,7 +2213,7 @@ static NSDictionary *YTKACEGlassOptionsDefinition(void) {
         @[
             YTKACEPickerDetail(@"Tab Bar", @"Default leaves YouTube's own tab bar as is.",
                                @"YTKACE.Preference.Tabs.GlassMode",
-                               @[@"Default", @"YTKACE", @"YouTube", @"Off"], @[@0, @1, @2, @3],
+                               @[@"Default", YTKACEBrandName, @"YouTube", @"Off"], @[@0, @1, @2, @3],
                                YTKACETabBarOwnGlass() ? 1 : 0),
             YTKACEToggle(@"Top Bar Buttons", @"YTKACE.Preference.Glass.TopBar", @"", @""),
             YTKACEToggle(@"Menus and Sheets", @"YTKACE.Preference.Glass.Menus", @"", @""),
@@ -2710,7 +2710,9 @@ NSArray<NSDictionary *> *YTKACEAllPageDefinitions(void) {
 
 UIViewController *YTKACEMakeCreditsController(void) {
     UILabel *label = [UILabel new];
-    label.text = YTKACELocalized(@"YTKACE\nClean-room implementation\nMIT licensed code\nBuilt by Epic");
+    // Based on YTKACE (MIT): its credit stays as it was.
+    label.text = [NSString stringWithFormat:@"%@\n\n%@", YTKACEBrandName,
+        @"Based on YTKACE\ngithub.com/itzzace/ytkace\nClean-room implementation\nMIT licensed code\nBuilt by Epic"];
     label.numberOfLines = 0;
     label.textAlignment = NSTextAlignmentCenter;
     label.textColor = UIColor.secondaryLabelColor;

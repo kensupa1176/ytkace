@@ -162,7 +162,7 @@ static void YTKACEPushDownloadActivity(void) {
         }
     }
     BOOL batch = YTKACELiveBatchActive && YTKACELiveBatchTotal > 1;
-    NSString *name = YTKACELiveBatchName.length != 0 ? YTKACELiveBatchName : @"YTKACE";
+    NSString *name = YTKACELiveBatchName.length != 0 ? YTKACELiveBatchName : YTKACEBrandName;
     if (current == nil && !YTKACELiveBatchActive) {
         if (!YTKACELiveDownloadShown) return;
         YTKACELiveDownloadShown = NO;

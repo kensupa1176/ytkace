@@ -630,7 +630,7 @@ static void YTKACEStoreMode(NSString *field, NSInteger segment, NSInteger mode) 
     self.controlBar.translatesAutoresizingMaskIntoConstraints = NO;
 
     self.libraryTitleLabel = [UILabel new];
-    self.libraryTitleLabel.text = @"YTKACE";
+    self.libraryTitleLabel.text = YTKACEBrandName;
     self.libraryTitleLabel.font = [UIFont systemFontOfSize:22.0
                                                     weight:UIFontWeightBold];
     self.libraryTitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -956,7 +956,7 @@ referenceSizeForHeaderInSection:(NSInteger)section {
 
 - (void)closeFolder {
     self.openFolder = nil;
-    self.libraryTitleLabel.text = @"YTKACE";
+    self.libraryTitleLabel.text = YTKACEBrandName;
     self.segmentedControl.hidden = NO;
     self.folderBackButton.hidden = YES;
     [self reloadFiles];

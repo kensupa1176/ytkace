@@ -678,7 +678,7 @@ static void YTKACERestoreDownloads(NSURL *source, NSURL *destination) {
                   withIntermediateDirectories:YES attributes:nil error:&error];
                 NSDateFormatter *formatter = [NSDateFormatter new];
                 formatter.dateFormat = @"yyyyMMdd-HHmmss";
-                NSString *name = [NSString stringWithFormat:@"YTKACE-%@-%@.zip",
+                NSString *name = [NSString stringWithFormat:@"YTPRO-%@-%@.zip",
                     includeDownloads ? @"Backup" : @"Settings", [formatter stringFromDate:NSDate.date]];
                 URL = error == nil ? [backups URLByAppendingPathComponent:name] : nil;
                 NSArray *entries = error == nil ? YTKACEBackupEntries(includeDownloads, &error) : nil;

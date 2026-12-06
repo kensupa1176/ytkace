@@ -60,7 +60,7 @@ public final class YTKACELiveActivityBridge: NSObject {
     public static func startTest() -> String {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return "disabled" }
         let state = YTKACEActivityAttributes.ContentState(
-            header: "YTKACE", title: "Live Activity", subtitle: "15s", progress: 0.5,
+            header: "YTPRO", title: "Live Activity", subtitle: "15s", progress: 0.5,
             done: 1, total: 2, finished: false, playing: false, start: nil, end: nil)
         do {
             let activity = try Activity.request(

@@ -5,6 +5,7 @@
 #import <UIKit/UIKit.h>
 
 NSString * const YTKACELanguageKey = @"YTKACE.Preference.Language";
+NSString * const YTKACEBrandName = @"YTPRO";
 
 NSArray<NSString *> *YTKACEAvailableLanguages(void) {
     return @[@"system", @"en", @"ar", @"ckb", @"de", @"es", @"fr", @"it",
@@ -91,5 +92,7 @@ NSString *YTKACELocalized(NSString *key) {
         YTKACEActiveStrings = YTKACEStringsForLanguage(language);
     }
     NSString *value = YTKACEActiveStrings[key];
-    return value.length != 0 ? value : key;
+    NSString *text = value.length != 0 ? value : key;
+    return [text containsString:@"YTKACE"]
+        ? [text stringByReplacingOccurrencesOfString:@"YTKACE" withString:YTKACEBrandName] : text;
 }
