@@ -2472,6 +2472,12 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
             YTKACEToggleDetail(@"Keep Downloading in Background",
                 @"Downloads keep going after you leave YouTube. Uses a little more battery.",
                 @"YTKACE.Preference.Downloads.KeepRunning"),
+            YTKACEToggleDetail(@"Download Live Activity",
+                @"Show download progress on the Lock Screen and in the Dynamic Island.",
+                @"YTKACE.Preference.LiveActivity.Downloads"),
+            YTKACEToggleDetail(@"Now Playing Live Activity",
+                @"Show the playing video on the Lock Screen and in the Dynamic Island.",
+                @"YTKACE.Preference.LiveActivity.NowPlaying"),
             YTKACEToggleDetail(@"Compatible MP4",
                 @"Save videos as H.264 and AAC so they play anywhere, like on a PC or in editing apps. Up to 1080p.",
                 @"YTKACE.Preference.Downloads.CompatibleMP4"),
@@ -2575,6 +2581,9 @@ NSArray<NSDictionary *> *YTKACESettingsMenu(void) {
         @{@"id": @"watch", @"title": @"Watch Page", @"detail": @"Comments, suggestions, and the button row", @"symbol": @"rectangle.on.rectangle"},
         @{@"id": @"feed", @"title": @"Home & Feed", @"detail": @"Home redesign, shelves, mixes, and posts", @"symbol": @"house"},
         @{@"id": @"shorts", @"title": @"Shorts", @"detail": @"Playback, limit, and buttons", @"symbol": @"shorts"},
+        @{@"id": @"shortslayout", @"title": @"Shorts Button Layout",
+          @"detail": @"Move the side buttons right, left or top, or hide them",
+          @"symbol": @"rectangle.portrait.on.rectangle.portrait"},
         @{@"id": @"tabs", @"title": @"Tabs", @"detail": @"Choose, reorder, and rename tabs", @"symbol": @"rectangle.bottomthird.inset.filled"},
         @{@"id": @"topbar", @"title": @"Top Bar", @"detail": @"Logo, buttons, and status bar", @"symbol": @"rectangle.topthird.inset.filled"}
     ]];
@@ -2617,6 +2626,7 @@ static NSDictionary *YTKACEDefinitionForPage(NSString *pageID) {
 
 UIViewController *YTKACEMakeSettingsPage(NSString *pageID) {
     if ([pageID isEqualToString:@"tabs"]) return YTKACEMakeTabBarOptionsController();
+    if ([pageID isEqualToString:@"shortslayout"]) return [YTKACEShortsLayoutController new];
     NSDictionary *definition = YTKACEDefinitionForPage(pageID);
     return definition != nil ? YTKACEPageFromDefinition(definition) : nil;
 }

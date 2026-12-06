@@ -49,6 +49,8 @@ static void YTKACEInstallModules(void) {
     YTKACEInstallQueueHooks();
     YTKACEInstallPlayerActionButtons();
     YTKACEInstallBackgroundDownloads();
+    YTKACEInstallLiveActivities();
+    YTKACEInstallDownloadResume();
     YTKACEInstallGlobalDownloadMiniPlayer();
     YTKACEInstallDoubleTapHooks();
     YTKACEInstallVideoZoomHooks();

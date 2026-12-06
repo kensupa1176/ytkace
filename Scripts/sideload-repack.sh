@@ -75,6 +75,34 @@ with open(sys.argv[2], "wb") as handle:
 PY
 fi
 
+# Optional Live Activities (Scripts/build-live-activity.sh): the widget
+# extension that draws them and the bridge YTKACE loads to start them.
+if [[ -n "${LIVE_ACTIVITY_DIR:-}" && -f "$LIVE_ACTIVITY_DIR/YTKACELiveActivity.dylib" ]]; then
+  EXTENSION="$APP/PlugIns/YTKACELiveActivity.appex"
+  mkdir -p "$APP/PlugIns"
+  rm -rf "$EXTENSION"
+  cp -R "$LIVE_ACTIVITY_DIR/YTKACELiveActivity.appex" "$EXTENSION"
+  cp "$LIVE_ACTIVITY_DIR/YTKACELiveActivity.dylib" "$APP/Frameworks/YTKACELiveActivity.dylib"
+  python3 - "$APP/Info.plist" "$EXTENSION/Info.plist" <<'PY'
+import plistlib
+import sys
+with open(sys.argv[1], "rb") as handle:
+    app = plistlib.load(handle)
+with open(sys.argv[2], "rb") as handle:
+    ext = plistlib.load(handle)
+ext["CFBundleIdentifier"] = app["CFBundleIdentifier"] + ".YTKACELiveActivity"
+ext["CFBundleShortVersionString"] = app["CFBundleShortVersionString"]
+ext["CFBundleVersion"] = app["CFBundleVersion"]
+with open(sys.argv[2], "wb") as handle:
+    plistlib.dump(ext, handle)
+# Download progress changes often; let iOS take updates at that pace.
+app["NSSupportsLiveActivities"] = True
+app["NSSupportsLiveActivitiesFrequentUpdates"] = True
+with open(sys.argv[1], "wb") as handle:
+    plistlib.dump(app, handle)
+PY
+fi
+
 bash "$ROOT/Scripts/sign-bundle.sh" "$APP"
 
 mkdir -p "$(dirname "$OUTPUT")"

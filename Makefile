@@ -73,6 +73,7 @@ YTKACE_FILES = \
 	Tweak/Features/Streaming/HLSPlayback.mm \
 	Tweak/Features/Interface/HomeTabs.mm \
 	Tweak/Features/Interface/PlayerActionButtons.mm \
+	Tweak/Features/Interface/LiveActivities.mm \
 	Tweak/UI/ExtraDim.mm \
 	Tweak/Features/Playback/RemoteSkip.mm \
 	Tweak/Features/Shorts/ShortsHooks.mm \

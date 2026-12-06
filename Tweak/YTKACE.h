@@ -35,6 +35,12 @@ void YTKACEInstallBackgroundDownloads(void);
 // A playlist download keeps going between videos; downloads stay awake.
 void YTKACESetPlaylistDownloadRunning(BOOL running);
 void YTKACEInstallColorThemeHooks(void);
+void YTKACEInstallLiveActivities(void);
+// A playlist download's name and place, for the Live Activity.
+void YTKACELiveActivityBatch(NSString *_Nullable name, NSUInteger done, NSUInteger total, BOOL active);
+void YTKACEInstallDownloadResume(void);
+void YTKACERememberPendingDownload(NSString *identifier, NSDictionary *entry);
+void YTKACEPrunePendingDownloads(NSSet<NSString *> *active);
 void YTKACEInstallStartupHooks(void);
 void YTKACEInstallPremiumLogoHooks(void);
 void YTKACEInstallBackgroundPlaybackHooks(void);

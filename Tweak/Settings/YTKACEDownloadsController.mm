@@ -542,8 +542,8 @@ static NSArray<NSURL *> *YTKACEFolderMedia(NSURL *folder) {
 }
 
 static NSString *YTKACECategoryKey(NSInteger segment) {
-    NSArray<NSString *> *names = @[@"All", @"Video", @"Audio", @"Shorts"];
-    NSInteger index = MAX(0, MIN(segment, 3));
+    NSArray<NSString *> *names = @[@"All", @"Playlists", @"Video", @"Audio", @"Shorts"];
+    NSInteger index = MAX(0, MIN(segment, 4));
     return names[(NSUInteger)index];
 }
 
@@ -588,15 +588,15 @@ static void YTKACEStoreMode(NSString *field, NSInteger segment, NSInteger mode) 
     self.metadataQueue.qualityOfService = NSQualityOfServiceUserInitiated;
     self.metadataLoading = [NSMutableSet set];
     self.segmentedControl = [[UISegmentedControl alloc] initWithItems:@[
-        YTKACELocalized(@"All"), YTKACELocalized(@"Video"), YTKACELocalized(@"Audio"),
-        YTKACELocalized(@"Shorts")
+        YTKACELocalized(@"All"), YTKACELocalized(@"Playlists"), YTKACELocalized(@"Video"),
+        YTKACELocalized(@"Audio"), YTKACELocalized(@"Shorts")
     ]];
     id storedTab = YTKACEPreferenceObject(@"YTKACE.Preference.Downloads.SelectedSegment");
     if (![storedTab respondsToSelector:@selector(integerValue)]) {
         id legacy = YTKACEPreferenceObject(@"YTKACE.Preference.Downloads.SelectedTab");
         storedTab = [legacy respondsToSelector:@selector(integerValue)] ? @([legacy integerValue] + 1) : @0;
     }
-    NSInteger tab = MAX(0, MIN([storedTab integerValue], 3));
+    NSInteger tab = MAX(0, MIN([storedTab integerValue], 4));
     self.segmentedControl.selectedSegmentIndex = tab;
     self.layoutMode = YTKACEStoredMode(@"Layout", tab, 3);
     self.sortMode = YTKACEStoredMode(@"Sort", tab, 4);
@@ -1003,7 +1003,9 @@ referenceSizeForHeaderInSection:(NSInteger)section {
 - (NSArray<NSURL *> *)selectedDirectories {
     if (self.openFolder != nil) return @[self.openFolder];
     NSArray<NSString *> *names = @[@"Video", @"Audio", @"Shorts"];
-    NSInteger segment = MAX(0, MIN(self.segmentedControl.selectedSegmentIndex, 3));
+    // All and Playlists look in every folder; the rest in their own.
+    NSInteger segment = MAX(0, MIN(self.segmentedControl.selectedSegmentIndex, 4));
+    segment = segment <= 1 ? 0 : segment - 1;
     NSURL *downloads = [YTKACEApplicationSupportDirectory()
         URLByAppendingPathComponent:@"Downloads" isDirectory:YES];
     NSMutableArray<NSURL *> *directories = [NSMutableArray array];
@@ -1047,7 +1049,9 @@ referenceSizeForHeaderInSection:(NSInteger)section {
         }];
     NSArray<NSURL *> *filtered = [contents filteredArrayUsingPredicate:regular];
     NSMutableArray<NSURL *> *folders = [NSMutableArray array];
-    if (self.openFolder == nil) {
+    NSInteger tab = self.segmentedControl.selectedSegmentIndex;
+    if (self.openFolder == nil && tab == 1) filtered = @[];
+    if (self.openFolder == nil && tab <= 1) {
         for (NSURL *url in contents) {
             if (YTKACEURLIsFolder(url) && YTKACEFolderMedia(url).count != 0) [folders addObject:url];
         }

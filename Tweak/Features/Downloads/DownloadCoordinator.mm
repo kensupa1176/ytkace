@@ -403,6 +403,17 @@ void YTKACESaveVideoToPhotosFileWithDate(NSURL *url, NSDate *date,
     if (self) {
         _jobs = [NSMutableDictionary dictionary];
         _activeJobs = [NSMutableDictionary dictionary];
+        __weak YTKACEDownloadCoordinator *weakCoordinator = self;
+        void (^prune)(NSNotification *) = ^(__unused NSNotification *note) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                YTKACEDownloadCoordinator *strongCoordinator = weakCoordinator;
+                if (strongCoordinator == nil) return;
+                YTKACEPrunePendingDownloads([NSSet setWithArray:strongCoordinator.activeJobs.allKeys]);
+            });
+        };
+        [NSNotificationCenter.defaultCenter addObserverForName:YTKACEDownloadJobsDidChangeNotification
+            object:nil queue:NSOperationQueue.mainQueue usingBlock:prune];
         NSURLSessionConfiguration *configuration =
             NSURLSessionConfiguration.defaultSessionConfiguration;
         configuration.timeoutIntervalForRequest = 30.0;
@@ -1671,6 +1682,15 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
         if (self.retryableJobs.count >= 24) [self.retryableJobs removeAllObjects];
         self.retryableJobs[job.identifier] = job;
         self.activeJobs[job.identifier] = job;
+        // Playlist batches keep their own place; single downloads are
+        // remembered here in case YouTube is closed mid-download.
+        if (job.folder.length == 0 && !job.sharesFile && job.videoID.length != 0) {
+            YTKACERememberPendingDownload(job.identifier, @{
+                @"videoID": job.videoID, @"title": job.title ?: @"",
+                @"audioOnly": @(job.audioOnly), @"height": @(job.videoOption.height),
+                @"photos": @(job.savesToPhotos)
+            });
+        }
         [YTKACEDownloadProgressView.sharedView beginJob:job.identifier
             title:job.title thumbnailURL:job.thumbnailURL];
         YTKACEDownloadLog(job.identifier,

@@ -152,6 +152,8 @@ void YTKACERegisterDefaults(void) {
         @"YTKACE.Preference.Appearance.LaunchStyle": @0,
         @"YTKACE.Preference.Downloads.PhotosAlbum": @"YouTube",
         @"YTKACE.Preference.Downloads.KeepRunning": @YES,
+        @"YTKACE.Preference.LiveActivity.Downloads": @YES,
+        @"YTKACE.Preference.LiveActivity.NowPlaying": @YES,
         @"YTKACE.Preference.Downloads.CompatibleMP4": @YES,
         @"YTKACE.Preference.Appearance.ThemeColorEnabled": @NO,
         @"YTKACE.Preference.Appearance.ThemeColor": @"#7C4DFF",

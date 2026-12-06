@@ -1,0 +1,57 @@
+import ActivityKit
+import Foundation
+
+// Loaded into YouTube next to YTKACE.dylib. ActivityKit is Swift only, so the
+// tweak calls these through the Objective-C runtime.
+@objc(YTKACELiveActivityBridge)
+public final class YTKACELiveActivityBridge: NSObject {
+    private static var activities: [String: Activity<YTKACEActivityAttributes>] = [:]
+
+    @objc public static var available: Bool {
+        ActivityAuthorizationInfo().areActivitiesEnabled
+    }
+
+    private static func current(_ kind: String) -> Activity<YTKACEActivityAttributes>? {
+        if let activity = activities[kind], activity.activityState == .active {
+            return activity
+        }
+        // One left from before YouTube restarted.
+        let existing = Activity<YTKACEActivityAttributes>.activities.first {
+            $0.attributes.kind == kind && $0.activityState == .active
+        }
+        activities[kind] = existing
+        return existing
+    }
+
+    @objc(updateKind:header:title:subtitle:progress:done:total:finished:playing:start:end:)
+    public static func update(kind: String, header: String, title: String, subtitle: String,
+                              progress: Double, done: Int, total: Int, finished: Bool,
+                              playing: Bool, start: Date?, end: Date?) {
+        let state = YTKACEActivityAttributes.ContentState(
+            header: header, title: title, subtitle: subtitle, progress: progress,
+            done: done, total: total, finished: finished, playing: playing,
+            start: start, end: end)
+        let content = ActivityContent(state: state, staleDate: nil)
+        if let activity = current(kind) {
+            Task { await activity.update(content) }
+            return
+        }
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        do {
+            activities[kind] = try Activity.request(
+                attributes: YTKACEActivityAttributes(kind: kind), content: content, pushType: nil)
+        } catch {
+            NSLog("YTKACE live activity %@ failed: %@", kind, String(describing: error))
+        }
+    }
+
+    // Leaves the last state up for `after` seconds, then removes it.
+    @objc(endKind:after:)
+    public static func end(kind: String, after: Double) {
+        guard let activity = current(kind) else { return }
+        activities[kind] = nil
+        let policy: ActivityUIDismissalPolicy = after > 0
+            ? .after(Date().addingTimeInterval(after)) : .immediate
+        Task { await activity.end(nil, dismissalPolicy: policy) }
+    }
+}

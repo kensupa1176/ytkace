@@ -105,6 +105,10 @@ jobs:
           fi
           # Open in YTKACE Safari extension, off until turned on in Settings.
           bash Scripts/build-safari-extension.sh safari-extension iphoneos
+          # Live Activities are optional: a build problem leaves them out.
+          bash Scripts/build-live-activity.sh live-activity ||
+            echo "::warning::Live Activity build failed; the IPA ships without it"
+          LIVE_ACTIVITY_DIR=live-activity \
           SAFARI_EXTENSION_APPEX=safari-extension/OpenInYTKACE.appex \
             bash Scripts/sideload-repack.sh YouTube.ipa deb-root/var/jb/Library/MobileSubstrate/DynamicLibraries/YTKACE.dylib "$output"
           bash Tools/verify-artifacts.sh deb-root/var/jb/Library/MobileSubstrate/DynamicLibraries/YTKACE.dylib "$output"

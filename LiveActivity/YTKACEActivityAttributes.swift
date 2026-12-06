@@ -1,0 +1,23 @@
+import ActivityKit
+import Foundation
+
+// Shared by the widget extension, which draws the activity, and the bridge
+// the tweak loads, which starts and updates it. ActivityKit matches the two
+// by this type's name.
+struct YTKACEActivityAttributes: ActivityAttributes {
+    struct ContentState: Codable, Hashable {
+        var header: String
+        var title: String
+        var subtitle: String
+        var progress: Double
+        var done: Int
+        var total: Int
+        var finished: Bool
+        var playing: Bool
+        var start: Date?
+        var end: Date?
+    }
+
+    // "download" or "playing".
+    var kind: String
+}

@@ -307,6 +307,10 @@ static void YTKACEWaitForIdleDownloads(NSUInteger attempt,
         });
 }
 
+static void YTKACESavePendingBatch(NSArray<NSDictionary *> *queue, NSUInteger index,
+                                   NSInteger quality, BOOL audioOnly, BOOL savesToPhotos,
+                                   NSString *folder, NSDate *orderBase);
+
 static void YTKACERunPlaylistQueue(NSArray<NSDictionary *> *queue,
                                    NSUInteger index,
                                    NSInteger quality,
@@ -319,6 +323,8 @@ static void YTKACERunPlaylistQueue(NSArray<NSDictionary *> *queue,
                                    NSUInteger failed) {
     if (index >= queue.count) {
         YTKACESetPlaylistDownloadRunning(NO);
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:@"YTKACE.Pending.PlaylistBatch"];
+        YTKACELiveActivityBatch(folder, queue.count, queue.count, NO);
         YTKACEDownloadLog(@"playlist", @"queue finished started=%lu failed=%lu",
             (unsigned long)started, (unsigned long)failed);
         NSString *message = failed == 0
@@ -339,6 +345,10 @@ static void YTKACERunPlaylistQueue(NSArray<NSDictionary *> *queue,
         });
         return;
     }
+    if (!sharesFile) {
+        YTKACESavePendingBatch(queue, index, quality, audioOnly, savesToPhotos, folder, orderBase);
+    }
+    YTKACELiveActivityBatch(folder, index, queue.count, YES);
     NSDictionary *item = queue[index];
     NSString *videoID = item[@"videoId"];
     YTKACEResolvePlayerResponse(videoID, ^(id playerResponse, NSError *error) {
@@ -409,6 +419,135 @@ static void YTKACEStartPlaylistDownload(NSArray<NSDictionary *> *items,
                                        savesToPhotos, sharesFile, folder, orderBase, 0, 0);
             });
         }];
+}
+
+
+// Downloads that were running when YouTube was closed: a playlist batch with
+// the place it reached, and single downloads still in progress. Offered once
+// on the next launch; the video that was cut off starts again.
+static NSString *const YTKACEPendingBatchKey = @"YTKACE.Pending.PlaylistBatch";
+static NSString *const YTKACEPendingSinglesKey = @"YTKACE.Pending.Downloads";
+
+static void YTKACESavePendingBatch(NSArray<NSDictionary *> *queue, NSUInteger index,
+                                   NSInteger quality, BOOL audioOnly, BOOL savesToPhotos,
+                                   NSString *folder, NSDate *orderBase) {
+    NSMutableArray<NSDictionary *> *items = [NSMutableArray arrayWithCapacity:queue.count];
+    for (NSDictionary *item in queue) {
+        [items addObject:@{
+            @"videoId": item[@"videoId"] ?: @"",
+            @"title": item[@"title"] ?: @"",
+            @"position": item[@"position"] ?: @0
+        }];
+    }
+    [NSUserDefaults.standardUserDefaults setObject:@{
+        @"items": items, @"index": @(index), @"quality": @(quality), @"audioOnly": @(audioOnly),
+        @"photos": @(savesToPhotos), @"folder": folder ?: @"", @"base": orderBase ?: NSDate.date
+    } forKey:YTKACEPendingBatchKey];
+}
+
+void YTKACERememberPendingDownload(NSString *identifier, NSDictionary *entry) {
+    if (identifier.length == 0 || entry == nil) return;
+    NSMutableDictionary *pending = [[NSUserDefaults.standardUserDefaults
+        dictionaryForKey:YTKACEPendingSinglesKey] mutableCopy] ?: [NSMutableDictionary dictionary];
+    pending[identifier] = entry;
+    [NSUserDefaults.standardUserDefaults setObject:pending forKey:YTKACEPendingSinglesKey];
+}
+
+void YTKACEPrunePendingDownloads(NSSet<NSString *> *active) {
+    NSDictionary *pending = [NSUserDefaults.standardUserDefaults dictionaryForKey:YTKACEPendingSinglesKey];
+    if (pending.count == 0) return;
+    NSMutableDictionary *kept = [NSMutableDictionary dictionary];
+    for (NSString *identifier in pending) {
+        if ([active containsObject:identifier]) kept[identifier] = pending[identifier];
+    }
+    if (kept.count == pending.count) return;
+    if (kept.count == 0) {
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:YTKACEPendingSinglesKey];
+    } else {
+        [NSUserDefaults.standardUserDefaults setObject:kept forKey:YTKACEPendingSinglesKey];
+    }
+}
+
+static void YTKACEResumeSingles(NSArray<NSDictionary *> *singles, NSUInteger index) {
+    if (index >= singles.count) return;
+    NSDictionary *entry = singles[index];
+    YTKACEResolvePlayerResponse(entry[@"videoID"], ^(id playerResponse, __unused NSError *error) {
+        if (playerResponse != nil) {
+            [YTKACEDownloadCoordinator.sharedCoordinator
+                enqueueDownloadForResponse:playerResponse
+                                   quality:[entry[@"height"] integerValue]
+                                 audioOnly:[entry[@"audioOnly"] boolValue]
+                             savesToPhotos:[entry[@"photos"] boolValue]
+                                sharesFile:NO];
+        }
+        YTKACEWaitForIdleDownloads(0, ^{
+            YTKACEResumeSingles(singles, index + 1);
+        });
+    });
+}
+
+static void YTKACEResumePendingDownloads(NSDictionary *batch, NSArray<NSDictionary *> *singles) {
+    if (batch != nil) {
+        NSMutableArray<NSDictionary *> *queue = [NSMutableArray array];
+        for (NSDictionary *item in batch[@"items"]) [queue addObject:[item mutableCopy]];
+        NSUInteger index = MIN([batch[@"index"] unsignedIntegerValue], queue.count);
+        NSString *folder = [batch[@"folder"] length] != 0 ? batch[@"folder"] : nil;
+        NSDate *orderBase = [batch[@"base"] isKindOfClass:NSDate.class] ? batch[@"base"] : NSDate.date;
+        YTKACEBatchFolder = folder;
+        YTKACESetPlaylistDownloadRunning(YES);
+        YTKACEWaitForIdleDownloads(0, ^{
+            YTKACERunPlaylistQueue(queue, index, [batch[@"quality"] integerValue],
+                                   [batch[@"audioOnly"] boolValue], [batch[@"photos"] boolValue],
+                                   NO, folder, orderBase, 0, 0);
+            YTKACEResumeSingles(singles, 0);
+        });
+        return;
+    }
+    YTKACEResumeSingles(singles, 0);
+}
+
+static void YTKACEOfferResume(NSUInteger attempt) {
+    NSDictionary *batch = [NSUserDefaults.standardUserDefaults dictionaryForKey:YTKACEPendingBatchKey];
+    NSArray<NSDictionary *> *singles =
+        [[NSUserDefaults.standardUserDefaults dictionaryForKey:YTKACEPendingSinglesKey] allValues] ?: @[];
+    NSUInteger left = singles.count;
+    if (batch != nil) {
+        left += [batch[@"items"] count] - MIN([batch[@"index"] unsignedIntegerValue], [batch[@"items"] count]);
+    }
+    if (left == 0) return;
+    // Resolving a video needs the request YouTube's player makes.
+    if (!YTKACEPlaybackTemplateReady() && attempt < 40) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            YTKACEOfferResume(attempt + 1);
+        });
+        return;
+    }
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:YTKACEPendingBatchKey];
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:YTKACEPendingSinglesKey];
+    dispatch_block_t resume = ^{
+        YTKACEShowNotice(YTKACELocalized(@"Resuming downloads"));
+        YTKACEResumePendingDownloads(batch, singles);
+    };
+    BOOL asked = YTKACEShowYouTubeConfirmation(
+        YTKACELocalized(@"Resume downloads?"),
+        [NSString stringWithFormat:YTKACELocalized(@"Some downloads stopped when YouTube closed (%lu left)."),
+            (unsigned long)left],
+        YTKACELocalized(@"Resume"), resume);
+    if (!asked) resume();
+}
+
+void YTKACEInstallDownloadResume(void) {
+    __block id observer = [NSNotificationCenter.defaultCenter
+        addObserverForName:UIApplicationDidBecomeActiveNotification object:nil
+                     queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) {
+        [NSNotificationCenter.defaultCenter removeObserver:observer];
+        observer = nil;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            YTKACEOfferResume(0);
+        });
+    }];
 }
 
 static void YTKACEPresentCustomQualityMenu(UIView *source,
