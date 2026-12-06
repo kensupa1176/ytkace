@@ -28,7 +28,7 @@ EXTENSION_SOURCES=(
 build_with_xcode() {
   local work="$OUT/xcode"
   rm -rf "$work" && mkdir -p "$work" &&
-    cp "${EXTENSION_SOURCES[\]}" "$SRC/Info.plist" "$SRC/project.yml" "$work/" || return 1
+    cp "${EXTENSION_SOURCES[@]}" "$SRC/Info.plist" "$SRC/project.yml" "$work/" || return 1
   if ! command -v xcodegen >/dev/null 2>&1; then
     HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen >/dev/null || return 1
   fi
@@ -37,7 +37,7 @@ build_with_xcode() {
   local built="$work/build/Release-iphoneos/YTKACELiveActivity.appex"
   for attempt in 1 2; do
     (cd "$work" && xcodebuild -project YTKACELiveActivity.xcodeproj -target YTKACELiveActivity \
-      -configuration Release -sdk iphoneos SYMROOT="$work/build" ${flags[\]+"${flags[\]}"} build -quiet) || return 1
+      -configuration Release -sdk iphoneos SYMROOT="$work/build" ${flags[@]+"${flags[@]}"} build -quiet) || return 1
     # Extensions start at NSExtensionMain; add it if Xcode didn't.
     if xcrun nm -u "$built/YTKACELiveActivity" | grep -q '_NSExtensionMain$'; then
       test -d "$built/Metadata.appintents" || return 1
@@ -58,7 +58,7 @@ if ! build_with_xcode; then
   xcrun -sdk iphoneos swiftc -target "$TARGET" -sdk "$SDK_PATH" \
     -parse-as-library -application-extension -O -module-name YTKACELiveActivity \
     -Xlinker -e -Xlinker _NSExtensionMain \
-    "${EXTENSION_SOURCES[\]}" \
+    "${EXTENSION_SOURCES[@]}" \
     -o "$APPEX/YTKACELiveActivity"
 fi
 
