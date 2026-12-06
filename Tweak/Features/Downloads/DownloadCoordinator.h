@@ -7,6 +7,10 @@ FOUNDATION_EXPORT UIImage *YTKACEDownloadGlyphImage(void);
 
 FOUNDATION_EXPORT void YTKACESaveVideoToPhotosFile(
     NSURL *url, void (^_Nullable completion)(BOOL success, NSError *_Nullable error));
+// `date` becomes the video's date in Photos, so a playlist keeps its order.
+FOUNDATION_EXPORT void YTKACESaveVideoToPhotosFileWithDate(
+    NSURL *url, NSDate *_Nullable date,
+    void (^_Nullable completion)(BOOL success, NSError *_Nullable error));
 
 // Shows the playlist download menu (download all or select videos, then
 // quality) for a list of videos; items need a "videoId" key.
@@ -27,6 +31,14 @@ FOUNDATION_EXPORT void YTKACEPresentVideoListDownloadMenu(
                          audioOnly:(BOOL)audioOnly
                       savesToPhotos:(BOOL)savesToPhotos
                         sharesFile:(BOOL)sharesFile;
+- (BOOL)enqueueDownloadForResponse:(id)response
+                           quality:(NSInteger)quality
+                         audioOnly:(BOOL)audioOnly
+                     savesToPhotos:(BOOL)savesToPhotos
+                        sharesFile:(BOOL)sharesFile
+                            folder:(nullable NSString *)folder
+                       folderIndex:(NSInteger)folderIndex
+                         orderBase:(nullable NSDate *)orderBase;
 - (void)beginBatchSharing;
 - (void)flushBatchSharingFromView:(nullable UIView *)sourceView;
 - (void)resolvePlaylistDestinationFromView:(nullable UIView *)sourceView

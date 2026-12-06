@@ -2,6 +2,9 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+// Compatible MP4: H.264 video and AAC audio, so files play anywhere.
+FOUNDATION_EXPORT BOOL YTKACECompatibleDownloads(void);
+
 @interface YTKACEStreamOption : NSObject
 @property(nonatomic, strong, nullable) NSURL *URL;
 @property(nonatomic, copy) NSString *mimeType;

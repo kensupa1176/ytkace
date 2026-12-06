@@ -22,6 +22,7 @@ static void YTKACEInstallModules(void) {
     YTKACEInstallDeArrow();
     YTKACEInstallOLEDHooks();
     YTKACEInstallCustomFontHooks();
+    YTKACEInstallColorThemeHooks();
     YTKACEInstallStartupHooks();
     YTKACEInstallPremiumLogoHooks();
     YTKACEInstallBackgroundPlaybackHooks();
@@ -47,6 +48,7 @@ static void YTKACEInstallModules(void) {
     YTKACEInstallFeedDownloadHooks();
     YTKACEInstallQueueHooks();
     YTKACEInstallPlayerActionButtons();
+    YTKACEInstallBackgroundDownloads();
     YTKACEInstallGlobalDownloadMiniPlayer();
     YTKACEInstallDoubleTapHooks();
     YTKACEInstallVideoZoomHooks();

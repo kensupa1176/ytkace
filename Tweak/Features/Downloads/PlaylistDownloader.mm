@@ -23,6 +23,8 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *YTKACEPlayli
 static NSString *YTKACECurrentPlaylistID;
 static __weak UIViewController *YTKACEPlaylistBrowseController;
 static NSString *YTKACECurrentPlaylistTitle;
+// The menu's playlist name: downloads from it go in a folder of that name.
+static NSString *YTKACEBatchFolder;
 
 static NSArray<NSDictionary *> *YTKACECurrentPlaylistItems(void);
 
@@ -311,9 +313,12 @@ static void YTKACERunPlaylistQueue(NSArray<NSDictionary *> *queue,
                                    BOOL audioOnly,
                                    BOOL savesToPhotos,
                                    BOOL sharesFile,
+                                   NSString *folder,
+                                   NSDate *orderBase,
                                    NSUInteger started,
                                    NSUInteger failed) {
     if (index >= queue.count) {
+        YTKACESetPlaylistDownloadRunning(NO);
         YTKACEDownloadLog(@"playlist", @"queue finished started=%lu failed=%lu",
             (unsigned long)started, (unsigned long)failed);
         NSString *message = failed == 0
@@ -344,14 +349,17 @@ static void YTKACERunPlaylistQueue(NSArray<NSDictionary *> *queue,
                                    quality:quality
                                  audioOnly:audioOnly
                              savesToPhotos:savesToPhotos
-                                sharesFile:sharesFile];
+                                sharesFile:sharesFile
+                                    folder:folder
+                               folderIndex:[item[@"position"] integerValue]
+                                 orderBase:orderBase];
         }
         YTKACEDownloadLog(@"playlist", @"item %lu/%lu video=%@ queued=%d error=%@",
             (unsigned long)(index + 1), (unsigned long)queue.count, videoID,
             queued, error.localizedDescription ?: @"none");
         YTKACEWaitForIdleDownloads(0, ^{
             YTKACERunPlaylistQueue(queue, index + 1, quality, audioOnly,
-                savesToPhotos, sharesFile, started + (queued ? 1 : 0),
+                savesToPhotos, sharesFile, folder, orderBase, started + (queued ? 1 : 0),
                 failed + (queued ? 0 : 1));
         });
     });
@@ -363,11 +371,16 @@ static void YTKACEStartPlaylistDownload(NSArray<NSDictionary *> *items,
                                         BOOL audioOnly,
                                         UIView *source) {
     NSMutableArray<NSDictionary *> *queue = [NSMutableArray array];
-    for (NSDictionary *item in items) {
+    for (NSUInteger position = 0; position < items.count; position++) {
+        NSDictionary *item = items[position];
         if (selection == nil || [selection containsObject:item[@"videoId"]]) {
-            [queue addObject:item];
+            NSMutableDictionary *entry = [item mutableCopy];
+            entry[@"position"] = @(position + 1);
+            [queue addObject:entry];
         }
     }
+    NSString *folder = YTKACEBatchFolder;
+    NSDate *orderBase = NSDate.date;
     if (queue.count == 0) {
         YTKACEShowNotice(YTKACELocalized(@"No videos selected"));
         return;
@@ -390,9 +403,10 @@ static void YTKACEStartPlaylistDownload(NSArray<NSDictionary *> *items,
             if (sharesFile) {
                 [YTKACEDownloadCoordinator.sharedCoordinator beginBatchSharing];
             }
+            YTKACESetPlaylistDownloadRunning(YES);
             YTKACEWaitForIdleDownloads(0, ^{
                 YTKACERunPlaylistQueue(queue, 0, quality, audioOnly,
-                                       savesToPhotos, sharesFile, 0, 0);
+                                       savesToPhotos, sharesFile, folder, orderBase, 0, 0);
             });
         }];
 }
@@ -741,6 +755,7 @@ static void YTKACEPresentPlaylistMenu(UIView *source) {
 
 static void YTKACEShowVideoListMenu(UIView *source, NSArray<NSDictionary *> *items,
                                     NSString *title, NSString *name) {
+    YTKACEBatchFolder = [title copy];
     YTKACEDownloadCoordinator *coordinator =
         YTKACEDownloadCoordinator.sharedCoordinator;
     NSMutableArray *actions = [NSMutableArray array];

@@ -1,0 +1,154 @@
+#import "../../YTKACE.h"
+#import "../../Runtime/Preferences.h"
+#import "DownloadCoordinator.h"
+#import "DownloadLog.h"
+
+#import <AVFoundation/AVFoundation.h>
+#import <MediaPlayer/MediaPlayer.h>
+#import <UIKit/UIKit.h>
+
+// iOS suspends YouTube a few seconds after it leaves the screen, which stops
+// downloads. While one runs, silence plays (mixed with other apps' audio) so
+// the app keeps running, the same way background playback does.
+
+static NSString *const YTKACEKeepRunningKey = @"YTKACE.Preference.Downloads.KeepRunning";
+
+static AVAudioPlayer *YTKACESilencePlayer;
+static NSTimer *YTKACEKeepAliveTimer;
+static UIBackgroundTaskIdentifier YTKACEKeepAliveTask = UIBackgroundTaskInvalid;
+static AVAudioSessionCategory YTKACESavedCategory;
+static AVAudioSessionMode YTKACESavedMode;
+static AVAudioSessionCategoryOptions YTKACESavedOptions;
+static BOOL YTKACEPlaylistDownloading;
+
+void YTKACESetPlaylistDownloadRunning(BOOL running) {
+    YTKACEPlaylistDownloading = running;
+}
+
+static BOOL YTKACEDownloadsBusy(void) {
+    return YTKACEPlaylistDownloading ||
+        YTKACEDownloadCoordinator.sharedCoordinator.activeJobCount != 0;
+}
+
+// YouTube's own audio already keeps the app running.
+static BOOL YTKACEYouTubePlaying(void) {
+    NSDictionary *info = MPNowPlayingInfoCenter.defaultCenter.nowPlayingInfo;
+    return [info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue] > 0.0 &&
+        YTKACESilencePlayer == nil;
+}
+
+static NSData *YTKACESilenceWAV(void) {
+    const uint32_t sampleRate = 8000;
+    const uint32_t samples = sampleRate;
+    const uint32_t dataSize = samples * 2;
+    NSMutableData *wav = [NSMutableData dataWithCapacity:44 + dataSize];
+    uint32_t chunkSize = 36 + dataSize, formatSize = 16, byteRate = sampleRate * 2;
+    uint16_t format = 1, channels = 1, blockAlign = 2, bits = 16;
+    [wav appendBytes:"RIFF" length:4];
+    [wav appendBytes:&chunkSize length:4];
+    [wav appendBytes:"WAVEfmt " length:8];
+    [wav appendBytes:&formatSize length:4];
+    [wav appendBytes:&format length:2];
+    [wav appendBytes:&channels length:2];
+    [wav appendBytes:&sampleRate length:4];
+    [wav appendBytes:&byteRate length:4];
+    [wav appendBytes:&blockAlign length:2];
+    [wav appendBytes:&bits length:2];
+    [wav appendBytes:"data" length:4];
+    [wav appendBytes:&dataSize length:4];
+    [wav increaseLengthBy:dataSize];
+    return wav;
+}
+
+static void YTKACEStartSilence(void) {
+    if (YTKACESilencePlayer != nil || YTKACEYouTubePlaying()) return;
+    AVAudioSession *session = AVAudioSession.sharedInstance;
+    YTKACESavedCategory = session.category;
+    YTKACESavedMode = session.mode;
+    YTKACESavedOptions = session.categoryOptions;
+    NSError *error = nil;
+    [session setCategory:AVAudioSessionCategoryPlayback
+                    mode:AVAudioSessionModeDefault
+                 options:AVAudioSessionCategoryOptionMixWithOthers
+                   error:&error];
+    [session setActive:YES error:nil];
+    YTKACESilencePlayer = [[AVAudioPlayer alloc] initWithData:YTKACESilenceWAV() error:&error];
+    YTKACESilencePlayer.numberOfLoops = -1;
+    YTKACESilencePlayer.volume = 0.0;
+    BOOL playing = [YTKACESilencePlayer play];
+    YTKACEDownloadLog(@"background", @"keep running started=%d error=%@", playing,
+                      error.localizedDescription ?: @"none");
+}
+
+static void YTKACEStopSilence(void) {
+    if (YTKACESilencePlayer == nil) return;
+    [YTKACESilencePlayer stop];
+    YTKACESilencePlayer = nil;
+    AVAudioSession *session = AVAudioSession.sharedInstance;
+    if ((session.categoryOptions & AVAudioSessionCategoryOptionMixWithOthers) != 0 &&
+        YTKACESavedCategory != nil) {
+        [session setCategory:YTKACESavedCategory mode:YTKACESavedMode
+                     options:YTKACESavedOptions error:nil];
+    }
+    if (!YTKACEYouTubePlaying()) {
+        [session setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                     error:nil];
+    }
+    YTKACEDownloadLog(@"background", @"keep running stopped");
+}
+
+static void YTKACEEndKeepAlive(void) {
+    [YTKACEKeepAliveTimer invalidate];
+    YTKACEKeepAliveTimer = nil;
+    YTKACEStopSilence();
+    if (YTKACEKeepAliveTask != UIBackgroundTaskInvalid) {
+        [UIApplication.sharedApplication endBackgroundTask:YTKACEKeepAliveTask];
+        YTKACEKeepAliveTask = UIBackgroundTaskInvalid;
+    }
+}
+
+static void YTKACECheckKeepAlive(void) {
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateBackground ||
+        !YTKACEDownloadsBusy()) {
+        YTKACEEndKeepAlive();
+        return;
+    }
+    if (YTKACEYouTubePlaying()) {
+        YTKACEStopSilence();
+    } else {
+        YTKACEStartSilence();
+    }
+}
+
+static void YTKACEBeginKeepAlive(void) {
+    if (!YTKACEFeatureEnabled(YTKACEKeepRunningKey) || !YTKACEDownloadsBusy()) return;
+    if (YTKACEKeepAliveTask == UIBackgroundTaskInvalid) {
+        YTKACEKeepAliveTask = [UIApplication.sharedApplication
+            beginBackgroundTaskWithName:@"YTKACE downloads" expirationHandler:^{
+                if (YTKACEKeepAliveTask == UIBackgroundTaskInvalid) return;
+                [UIApplication.sharedApplication endBackgroundTask:YTKACEKeepAliveTask];
+                YTKACEKeepAliveTask = UIBackgroundTaskInvalid;
+            }];
+    }
+    YTKACECheckKeepAlive();
+    if (YTKACEKeepAliveTimer == nil) {
+        YTKACEKeepAliveTimer = [NSTimer scheduledTimerWithTimeInterval:5.0 repeats:YES
+                                                                 block:^(__unused NSTimer *timer) {
+            YTKACECheckKeepAlive();
+        }];
+    }
+}
+
+void YTKACEInstallBackgroundDownloads(void) {
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(__unused NSNotification *note) {
+        YTKACEBeginKeepAlive();
+    }];
+    [center addObserverForName:UIApplicationWillEnterForegroundNotification object:nil
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(__unused NSNotification *note) {
+        YTKACEEndKeepAlive();
+    }];
+}

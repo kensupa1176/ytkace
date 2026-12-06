@@ -31,6 +31,10 @@ NSInteger YTKACELaunchAnimationStyle(void);
 void YTKACEBeginLaunchAnimation(void);
 void YTKACEPreviewLaunchAnimation(void);
 void YTKACEInstallPlayerActionButtons(void);
+void YTKACEInstallBackgroundDownloads(void);
+// A playlist download keeps going between videos; downloads stay awake.
+void YTKACESetPlaylistDownloadRunning(BOOL running);
+void YTKACEInstallColorThemeHooks(void);
 void YTKACEInstallStartupHooks(void);
 void YTKACEInstallPremiumLogoHooks(void);
 void YTKACEInstallBackgroundPlaybackHooks(void);

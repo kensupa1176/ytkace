@@ -33,6 +33,7 @@ YTKACE_FILES = \
 	Tweak/Features/Downloads/DownloadLog.mm \
 	Tweak/Features/Downloads/DownloadProgressView.mm \
 	Tweak/Features/Downloads/DownloadCoordinator.mm \
+	Tweak/Features/Downloads/BackgroundDownloads.mm \
 	Tweak/Features/Downloads/DownloadSponsor.mm \
 	Tweak/Features/Downloads/DownloadHooks.mm \
 	Tweak/Features/Downloads/PlaylistDownloader.mm \
@@ -43,6 +44,7 @@ YTKACE_FILES = \
 	Tweak/Features/Appearance/BackgroundImage.mm \
 	Tweak/Features/Appearance/CustomFont.mm \
 	Tweak/Features/Appearance/LaunchAnimation.mm \
+	Tweak/Features/Appearance/ColorThemes.mm \
 	Tweak/Features/Appearance/StartupHooks.mm \
 	Tweak/Features/Appearance/PremiumLogoHooks.mm \
 	Tweak/Features/Queue/QueueHooks.mm \

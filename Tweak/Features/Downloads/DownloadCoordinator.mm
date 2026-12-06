@@ -47,6 +47,11 @@
 @property(nonatomic, assign) BOOL sharesFile;
 @property(nonatomic, strong, nullable) NSURL *captionURL;
 @property(nonatomic, copy, nullable) NSString *captionLanguage;
+// Playlist downloads: a folder named for the playlist, the video's place in
+// it (1-based, 0 for none), and the moment the batch started.
+@property(nonatomic, copy, nullable) NSString *folder;
+@property(nonatomic, assign) NSInteger folderIndex;
+@property(nonatomic, strong, nullable) NSDate *orderBase;
 @end
 
 static const void *YTKACEShortsFullscreenKey = &YTKACEShortsFullscreenKey;
@@ -204,6 +209,9 @@ void YTKACESetShortsNewFullscreen(UIView *container, BOOL fullscreen) {
 @property(nonatomic, weak) UIView *externalSourceView;
 @property(nonatomic, assign) BOOL pendingSavesToPhotos;
 @property(nonatomic, assign) BOOL pendingSharesFile;
+@property(nonatomic, copy, nullable) NSString *pendingFolder;
+@property(nonatomic, assign) NSInteger pendingFolderIndex;
+@property(nonatomic, strong, nullable) NSDate *pendingOrderBase;
 @property(nonatomic, assign) BOOL batchSharing;
 @property(nonatomic, strong) NSMutableArray<NSURL *> *batchShareURLs;
 @property(nonatomic, copy, nullable) NSArray<YTKACEStreamOption *> *directOptions;
@@ -266,6 +274,11 @@ static PHAssetCollection *YTKACEFetchPhotosAlbum(NSString *name) {
 
 void YTKACESaveVideoToPhotosFile(NSURL *url,
                                  void (^completion)(BOOL, NSError *)) {
+    YTKACESaveVideoToPhotosFileWithDate(url, nil, completion);
+}
+
+void YTKACESaveVideoToPhotosFileWithDate(NSURL *url, NSDate *date,
+                                         void (^completion)(BOOL, NSError *)) {
     if (url == nil) {
         if (completion != NULL) completion(NO, nil);
         return;
@@ -298,7 +311,9 @@ void YTKACESaveVideoToPhotosFile(NSURL *url,
         };
         void (^save)(void) = ^{
             [PHPhotoLibrary.sharedPhotoLibrary performChanges:^{
-                [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:url];
+                PHAssetChangeRequest *request =
+                    [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:url];
+                if (date != nil) request.creationDate = date;
             } completionHandler:finish];
         };
         NSString *albumName = YTKACEPhotosAlbumName();
@@ -311,6 +326,7 @@ void YTKACESaveVideoToPhotosFile(NSURL *url,
                 [PHPhotoLibrary.sharedPhotoLibrary performChanges:^{
                     PHAssetChangeRequest *request =
                         [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:url];
+                    if (date != nil) request.creationDate = date;
                     PHObjectPlaceholder *placeholder = request.placeholderForCreatedAsset;
                     PHAssetCollectionChangeRequest *albumRequest = album != nil
                         ? [PHAssetCollectionChangeRequest changeRequestForAssetCollection:album]
@@ -1388,6 +1404,15 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
         if ([codec isEqualToString:@"AV1"] && !av1) continue;
         [videos addObject:option];
     }
+    if (YTKACECompatibleDownloads()) {
+        NSMutableArray<YTKACEStreamOption *> *h264 = [NSMutableArray array];
+        for (YTKACEStreamOption *option in videos) {
+            if ([[YTKACEDirectDownloader codecNameForOption:option] isEqualToString:@"H.264"]) {
+                [h264 addObject:option];
+            }
+        }
+        if (h264.count != 0) videos = h264;
+    }
     [videos sortUsingComparator:^NSComparisonResult(YTKACEStreamOption *left,
                                                     YTKACEStreamOption *right) {
         if (left.height != right.height) {
@@ -1432,6 +1457,13 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     NSMutableArray<YTKACEStreamOption *> *audios = [NSMutableArray array];
     for (YTKACEStreamOption *option in self.directOptions) {
         if (option.audioOnly) [audios addObject:option];
+    }
+    if (YTKACECompatibleDownloads()) {
+        NSMutableArray<YTKACEStreamOption *> *aac = [NSMutableArray array];
+        for (YTKACEStreamOption *option in audios) {
+            if ([option.mimeType hasPrefix:@"audio/mp4"]) [aac addObject:option];
+        }
+        if (aac.count != 0) audios = aac;
     }
     [audios sortUsingComparator:^NSComparisonResult(YTKACEStreamOption *left,
                                                     YTKACEStreamOption *right) {
@@ -1615,6 +1647,9 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     job.audioOnly = audioOnly;
     job.savesToPhotos = self.pendingSavesToPhotos;
     job.sharesFile = self.pendingSharesFile;
+    job.folder = self.pendingFolder;
+    job.folderIndex = self.pendingFolderIndex;
+    job.orderBase = self.pendingOrderBase;
     job.useDirect = YTKACEDirectDownloadsEnabled() && !self.forceSABRNext;
     self.forceSABRNext = NO;
     if (!job.useDirect && self.directOptions.count != 0 &&
@@ -1675,6 +1710,9 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     job.useDirect = old.useDirect;
     job.captionURL = old.captionURL;
     job.captionLanguage = old.captionLanguage;
+    job.folder = old.folder;
+    job.folderIndex = old.folderIndex;
+    job.orderBase = old.orderBase;
     YTKACEDownloadLog(job.identifier, @"retry of %@", identifier);
     [self launchJob:job];
 }
@@ -1771,6 +1809,19 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
                          audioOnly:(BOOL)audioOnly
                      savesToPhotos:(BOOL)savesToPhotos
                         sharesFile:(BOOL)sharesFile {
+    return [self enqueueDownloadForResponse:response quality:quality audioOnly:audioOnly
+                              savesToPhotos:savesToPhotos sharesFile:sharesFile
+                                     folder:nil folderIndex:0 orderBase:nil];
+}
+
+- (BOOL)enqueueDownloadForResponse:(id)response
+                           quality:(NSInteger)quality
+                         audioOnly:(BOOL)audioOnly
+                     savesToPhotos:(BOOL)savesToPhotos
+                        sharesFile:(BOOL)sharesFile
+                            folder:(NSString *)folder
+                       folderIndex:(NSInteger)folderIndex
+                         orderBase:(NSDate *)orderBase {
     if (response == nil) return NO;
     YTKACEStreamOption *audio =
         [YTKACEStreamResolver audioOptionsFromPlayerResponse:response].firstObject;
@@ -1796,11 +1847,17 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     self.playerResponse = response;
     self.pendingSavesToPhotos = savesToPhotos;
     self.pendingSharesFile = sharesFile;
+    self.pendingFolder = folder.length != 0 ? [self safeFilename:folder] : nil;
+    self.pendingFolderIndex = folderIndex;
+    self.pendingOrderBase = orderBase;
     [self beginSABRDownloadVideo:video audio:audio audioOnly:audioOnly
                         category:audioOnly ? @"Audio" : @"Video"];
     self.playerResponse = previousResponse;
     self.pendingSavesToPhotos = previousPhotos;
     self.pendingSharesFile = previousShare;
+    self.pendingFolder = nil;
+    self.pendingFolderIndex = 0;
+    self.pendingOrderBase = nil;
     return YES;
 }
 
@@ -2056,6 +2113,19 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     return destination;
 }
 
+// Playlist videos go in a folder named for the playlist, numbered in its
+// order: Video/<playlist>/007 <title>.mp4.
+- (NSURL *)destinationForJob:(YTKACEDownloadJob *)job extension:(NSString *)extension {
+    if (job.folder.length == 0) {
+        return [self destinationForTitle:job.title category:job.category extension:extension];
+    }
+    NSString *title = job.folderIndex > 0
+        ? [NSString stringWithFormat:@"%03ld %@", (long)job.folderIndex, job.title] : job.title;
+    return [self destinationForTitle:title
+                            category:[job.category stringByAppendingPathComponent:job.folder]
+                           extension:extension];
+}
+
 - (void)writeMetadataForJob:(YTKACEDownloadJob *)job
                 destination:(NSURL *)destination {
     NSURL *base = [destination URLByDeletingPathExtension];
@@ -2142,10 +2212,14 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
 - (void)saveCompletedURL:(NSURL *)URL
                       job:(YTKACEDownloadJob *)job
                 extension:(NSString *)extension {
-    NSURL *destination = [self destinationForTitle:job.title
-        category:job.category extension:extension];
+    NSURL *destination = [self destinationForJob:job extension:extension];
     NSError *error = nil;
     [NSFileManager.defaultManager moveItemAtURL:URL toURL:destination error:&error];
+    // Newest first then lists a playlist in its own order.
+    if (error == nil && job.orderBase != nil) {
+        [destination setResourceValue:[job.orderBase dateByAddingTimeInterval:-(double)job.folderIndex]
+                               forKey:NSURLContentModificationDateKey error:nil];
+    }
     NSURL *temporaryDirectory = URL.URLByDeletingLastPathComponent;
     [NSFileManager.defaultManager removeItemAtURL:temporaryDirectory error:nil];
     if (error != nil) {
@@ -2264,7 +2338,9 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
             success:YES message:YTKACELocalized(@"Complete")];
         __weak YTKACEDownloadCoordinator *weakSelf = self;
         const BOOL converted = ![importURL isEqual:libraryURL];
-        YTKACESaveVideoToPhotosFile(importURL, ^(BOOL success, NSError *error) {
+        NSDate *photosDate = job.orderBase != nil
+            ? [job.orderBase dateByAddingTimeInterval:(double)job.folderIndex] : nil;
+        YTKACESaveVideoToPhotosFileWithDate(importURL, photosDate, ^(BOOL success, NSError *error) {
             if (success) {
                 [NSFileManager.defaultManager removeItemAtURL:importURL error:nil];
                 if (converted) {

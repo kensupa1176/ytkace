@@ -1,6 +1,7 @@
 #import "StreamResolver.h"
 #import "DownloadLog.h"
 #import "../../Runtime/Localization.h"
+#import "../../Runtime/Preferences.h"
 
 #import <UIKit/UIKit.h>
 #import <VideoToolbox/VideoToolbox.h>
@@ -125,6 +126,10 @@ static BOOL YTKACEHighResolutionSupported(YTKACEStreamOption *option) {
         return VTIsHardwareDecodeSupported(kCMVideoCodecType_H264);
     }
     return NO;
+}
+
+BOOL YTKACECompatibleDownloads(void) {
+    return YTKACEFeatureEnabled(@"YTKACE.Preference.Downloads.CompatibleMP4");
 }
 
 static NSString *YTKACEVideoRejectReason(YTKACEStreamOption *option) {
@@ -255,10 +260,17 @@ static YTKACEStreamOption *YTKACEOptionFromFormat(id format, BOOL adaptive) {
         VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC),
         VTIsHardwareDecodeSupported('vp09'),
         VTIsHardwareDecodeSupported('av01'));
+    // Compatible MP4 keeps H.264 only, unless a video has none.
+    BOOL h264Only = YTKACECompatibleDownloads();
+    for (YTKACEStreamOption *option in options) {
+        if (h264Only && [option.mimeType.lowercaseString containsString:@"avc1"]) break;
+        if (option == options.lastObject) h264Only = NO;
+    }
     for (YTKACEStreamOption *option in options) {
         if (option.height <= 0) {
             option.height = YTKACEQualityHeight(option.qualityLabel);
         }
+        if (h264Only && ![option.mimeType.lowercaseString containsString:@"avc1"]) continue;
         NSString *reason = YTKACEVideoRejectReason(option);
         if (reason != nil) {
             if (option.height >= 1080) {

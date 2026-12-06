@@ -359,6 +359,8 @@ BOOL YTKACEPreferenceNeedsRestart(NSString *key) {
         YTKACEBackgroundImageKey,
         YTKACEFontFamilyKey,
         YTKACEFontScaleKey,
+        @"YTKACE.Preference.Appearance.ThemeColorEnabled",
+        @"YTKACE.Preference.Appearance.ThemeColor",
         @"YTKACE.Preference.Navigation.PremiumLogo",
         @"YTKACE.Preference.Navigation.LogoHidden",
         @"YTKACE.Preference.App.LayoutIdiom",
@@ -1990,11 +1992,22 @@ static NSDictionary *YTKACECaptionsDefinition(void) {
                                @"YTKACE.Preference.Playback.AirPlayHideSpeakerMarkers")
         ],
         @[
+            YTKACEToggleDetail(@"Custom Caption Style",
+                               @"Use your own caption colors and size instead of the video's.",
+                               @"YTKACE.Preference.Captions.CustomStyle"),
+            YTKACEColor(@"Text Color", @"YTKACE.Preference.Captions.TextColor", @"#FFFFFF"),
+            YTKACEColor(@"Background Color", @"YTKACE.Preference.Captions.BackgroundColor", @"#000000"),
+            YTKACEPercentSlider(@"Background Opacity", @"YTKACE.Preference.Captions.BackgroundOpacity",
+                                0.0, 100.0, 5.0, 0.0),
+            YTKACEPercentSlider(@"Caption Size", @"YTKACE.Preference.Captions.Size",
+                                50.0, 200.0, 10.0, 100.0)
+        ],
+        @[
             YTKACEToggleDetail(@"Transcript Button",
                                @"Copy or share a video's captions from the player.",
                                @"YTKACE.Preference.Playback.Transcript")
         ]
-    ], @[YTKACELocalized(@"CAPTIONS"), YTKACELocalized(@"TRANSCRIPT")]);
+    ], @[YTKACELocalized(@"CAPTIONS"), YTKACELocalized(@"CAPTION STYLE"), YTKACELocalized(@"TRANSCRIPT")]);
 }
 
 static NSDictionary *YTKACEWatchPageDefinition(void) {
@@ -2257,6 +2270,10 @@ static NSDictionary *YTKACEGeneralDefinition(void) {
                                ^(__unused UIViewController *controller) {
                 YTKACEPreviewLaunchAnimation();
             }),
+            YTKACEToggleDetail(@"Theme Color",
+                @"Recolor YouTube's reds, like badges and the progress bar. Restart YouTube after changing.",
+                @"YTKACE.Preference.Appearance.ThemeColorEnabled"),
+            YTKACEColor(@"Color", @"YTKACE.Preference.Appearance.ThemeColor", @"#7C4DFF"),
             YTKACEPickerDetail(@"Device Layout",
                 @"Force the iPhone or iPad layout instead of following the device.",
                 @"YTKACE.Preference.App.LayoutIdiom",
@@ -2452,6 +2469,12 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
             YTKACEInput(@"Photos Album",
                         @"Videos saved to Photos go into this album. Leave it empty to skip the album.",
                         @"YTKACE.Preference.Downloads.PhotosAlbum", @"YouTube"),
+            YTKACEToggleDetail(@"Keep Downloading in Background",
+                @"Downloads keep going after you leave YouTube. Uses a little more battery.",
+                @"YTKACE.Preference.Downloads.KeepRunning"),
+            YTKACEToggleDetail(@"Compatible MP4",
+                @"Save videos as H.264 and AAC so they play anywhere, like on a PC or in editing apps. Up to 1080p.",
+                @"YTKACE.Preference.Downloads.CompatibleMP4"),
             YTKACEPicker(@"Save Audio To",
                          @"YTKACE.Preference.Downloads.AudioSaveLocation",
                          @[@"YTKACE Library", @"Photos", @"Ask", @"Share Sheet"],

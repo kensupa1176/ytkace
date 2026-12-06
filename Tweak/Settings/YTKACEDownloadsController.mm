@@ -513,7 +513,33 @@ static void YTKACESaveVideoToPhotos(NSURL *url) {
 @property(nonatomic, strong) UILabel *miniTitleLabel;
 @property(nonatomic, strong) UILabel *miniSubtitleLabel;
 @property(nonatomic, strong) UIButton *miniPlayButton;
+// A playlist folder shown in place of the tab's list.
+@property(nonatomic, strong) NSURL *openFolder;
+@property(nonatomic, strong) UIButton *folderBackButton;
 @end
+
+static BOOL YTKACEURLIsFolder(NSURL *url) {
+    NSNumber *directory = nil;
+    [url getResourceValue:&directory forKey:NSURLIsDirectoryKey error:nil];
+    return directory.boolValue;
+}
+
+// The videos and audio directly in a playlist folder, in playlist order.
+static NSArray<NSURL *> *YTKACEFolderMedia(NSURL *folder) {
+    NSSet<NSString *> *extensions = [NSSet setWithArray:@[
+        @"mp4", @"m4v", @"mov", @"m4a", @"mp3", @"aac", @"webm"
+    ]];
+    NSArray<NSURL *> *items = [NSFileManager.defaultManager contentsOfDirectoryAtURL:folder
+        includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
+    NSMutableArray<NSURL *> *media = [NSMutableArray array];
+    for (NSURL *item in items ?: @[]) {
+        if ([extensions containsObject:item.pathExtension.lowercaseString]) [media addObject:item];
+    }
+    [media sortUsingComparator:^NSComparisonResult(NSURL *left, NSURL *right) {
+        return [left.lastPathComponent localizedStandardCompare:right.lastPathComponent];
+    }];
+    return media;
+}
 
 static NSString *YTKACECategoryKey(NSInteger segment) {
     NSArray<NSString *> *names = @[@"All", @"Video", @"Audio", @"Shorts"];
@@ -609,6 +635,17 @@ static void YTKACEStoreMode(NSString *field, NSInteger segment, NSInteger mode) 
                                                     weight:UIFontWeightBold];
     self.libraryTitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
     self.segmentedControl.translatesAutoresizingMaskIntoConstraints = NO;
+    self.folderBackButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.folderBackButton setImage:[UIImage systemImageNamed:@"chevron.left"]
+                           forState:UIControlStateNormal];
+    [self.folderBackButton setTitle:[@" " stringByAppendingString:YTKACELocalized(@"Back")]
+                           forState:UIControlStateNormal];
+    self.folderBackButton.titleLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold];
+    self.folderBackButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
+    self.folderBackButton.hidden = YES;
+    self.folderBackButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.folderBackButton addTarget:self action:@selector(closeFolder)
+                    forControlEvents:UIControlEventTouchUpInside];
 
     UICollectionViewFlowLayout *layout = [UICollectionViewFlowLayout new];
     layout.minimumLineSpacing = 0.0;
@@ -634,6 +671,7 @@ static void YTKACEStoreMode(NSString *field, NSInteger segment, NSInteger mode) 
     [self.view addSubview:self.libraryTitleLabel];
     [self.view addSubview:self.controlBar];
     [self.view addSubview:self.segmentedControl];
+    [self.view addSubview:self.folderBackButton];
     [self.view addSubview:self.collectionView];
     [self.view addSubview:self.emptyLabel];
     UILayoutGuide *safeArea = self.view.safeAreaLayoutGuide;
@@ -649,6 +687,10 @@ static void YTKACEStoreMode(NSString *field, NSInteger segment, NSInteger mode) 
         [self.segmentedControl.leadingAnchor constraintEqualToAnchor:safeArea.leadingAnchor constant:14.0],
         [self.segmentedControl.trailingAnchor constraintEqualToAnchor:safeArea.trailingAnchor constant:-14.0],
         [self.segmentedControl.heightAnchor constraintEqualToConstant:32.0],
+        [self.folderBackButton.topAnchor constraintEqualToAnchor:self.segmentedControl.topAnchor],
+        [self.folderBackButton.leadingAnchor constraintEqualToAnchor:self.segmentedControl.leadingAnchor],
+        [self.folderBackButton.trailingAnchor constraintEqualToAnchor:self.segmentedControl.trailingAnchor],
+        [self.folderBackButton.heightAnchor constraintEqualToConstant:32.0],
         [self.collectionView.topAnchor constraintEqualToAnchor:self.segmentedControl.bottomAnchor constant:8.0],
         [self.collectionView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [self.collectionView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
@@ -903,7 +945,63 @@ referenceSizeForHeaderInSection:(NSInteger)section {
                        animated:YES completion:nil];
 }
 
+- (void)openFolderURL:(NSURL *)folder {
+    self.openFolder = folder;
+    self.libraryTitleLabel.text = folder.lastPathComponent;
+    self.segmentedControl.hidden = YES;
+    self.folderBackButton.hidden = NO;
+    [self reloadFiles];
+    [self.collectionView setContentOffset:CGPointZero animated:NO];
+}
+
+- (void)closeFolder {
+    self.openFolder = nil;
+    self.libraryTitleLabel.text = @"YTKACE";
+    self.segmentedControl.hidden = NO;
+    self.folderBackButton.hidden = YES;
+    [self reloadFiles];
+}
+
+- (NSArray<NSURL *> *)playableFiles {
+    NSMutableArray<NSURL *> *files = [NSMutableArray array];
+    for (NSURL *url in self.files) {
+        if (!YTKACEURLIsFolder(url)) [files addObject:url];
+    }
+    return files;
+}
+
+- (void)showFolderMenu:(NSURL *)folder sourceView:(UIView *)sourceView {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:folder.lastPathComponent
+        message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    [sheet addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Open")
+        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+            [self openFolderURL:folder];
+        }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Delete Folder")
+        style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
+            UIAlertController *confirm = [UIAlertController
+                alertControllerWithTitle:YTKACELocalized(@"Delete Folder")
+                message:[NSString stringWithFormat:YTKACELocalized(@"Delete %@ and every video in it?"),
+                         folder.lastPathComponent]
+                preferredStyle:UIAlertControllerStyleAlert];
+            [confirm addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Cancel")
+                style:UIAlertActionStyleCancel handler:nil]];
+            [confirm addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Delete")
+                style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *inner) {
+                    [NSFileManager.defaultManager removeItemAtURL:folder error:nil];
+                    [self reloadFiles];
+                }]];
+            [self presentViewController:confirm animated:YES completion:nil];
+        }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Cancel")
+        style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = sourceView;
+    sheet.popoverPresentationController.sourceRect = sourceView.bounds;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
 - (NSArray<NSURL *> *)selectedDirectories {
+    if (self.openFolder != nil) return @[self.openFolder];
     NSArray<NSString *> *names = @[@"Video", @"Audio", @"Shorts"];
     NSInteger segment = MAX(0, MIN(self.segmentedControl.selectedSegmentIndex, 3));
     NSURL *downloads = [YTKACEApplicationSupportDirectory()
@@ -928,7 +1026,8 @@ referenceSizeForHeaderInSection:(NSInteger)section {
                                        includingPropertiesForKeys:@[
                                            NSURLContentModificationDateKey,
                                            NSURLFileSizeKey,
-                                           NSURLIsRegularFileKey
+                                           NSURLIsRegularFileKey,
+                                           NSURLIsDirectoryKey
                                        ] options:NSDirectoryEnumerationSkipsHiddenFiles error:nil] ?: @[]];
     }
     NSPredicate *regular = [NSPredicate predicateWithBlock:
@@ -947,7 +1046,16 @@ referenceSizeForHeaderInSection:(NSInteger)section {
                 [extensions containsObject:url.pathExtension.lowercaseString];
         }];
     NSArray<NSURL *> *filtered = [contents filteredArrayUsingPredicate:regular];
-    self.files = [filtered sortedArrayUsingComparator:
+    NSMutableArray<NSURL *> *folders = [NSMutableArray array];
+    if (self.openFolder == nil) {
+        for (NSURL *url in contents) {
+            if (YTKACEURLIsFolder(url) && YTKACEFolderMedia(url).count != 0) [folders addObject:url];
+        }
+        [folders sortUsingComparator:^NSComparisonResult(NSURL *left, NSURL *right) {
+            return [left.lastPathComponent localizedStandardCompare:right.lastPathComponent];
+        }];
+    }
+    NSArray<NSURL *> *sorted = [filtered sortedArrayUsingComparator:
         ^NSComparisonResult(NSURL *left, NSURL *right) {
             if (self.sortMode >= 2) {
                 NSComparisonResult result = [left.lastPathComponent
@@ -962,12 +1070,14 @@ referenceSizeForHeaderInSection:(NSInteger)section {
                 compare:rightDate ?: NSDate.distantPast];
             return self.sortMode == 1 ? result : (NSComparisonResult)(-result);
         }];
+    self.files = [folders arrayByAddingObjectsFromArray:sorted];
     self.emptyLabel.hidden = self.files.count != 0 || self.jobs.count != 0;
     self.collectionView.hidden = self.files.count == 0 && self.jobs.count == 0;
     [self.collectionView reloadData];
 }
 
 - (void)segmentChanged {
+    self.openFolder = nil;
     NSInteger tab = self.segmentedControl.selectedSegmentIndex;
     YTKACESetPreferenceObject(@"YTKACE.Preference.Downloads.SelectedSegment", @(tab));
     self.layoutMode = YTKACEStoredMode(@"Layout", tab, 3);
@@ -1198,6 +1308,7 @@ minimumInteritemSpacingForSectionAtIndex:(NSInteger)section {
         dequeueReusableCellWithReuseIdentifier:@"YTKACEDownloadCell"
                                   forIndexPath:indexPath];
     NSURL *url = self.files[(NSUInteger)indexPath.item];
+    BOOL folder = YTKACEURLIsFolder(url);
     NSNumber *size = nil;
     [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
     cell.layoutMode = self.layoutMode;
@@ -1226,6 +1337,23 @@ minimumInteritemSpacingForSectionAtIndex:(NSInteger)section {
                                                          action:@selector(cellHeld:)];
         press.minimumPressDuration = 0.25;
         [cell addGestureRecognizer:press];
+    }
+    if (folder) {
+        NSArray<NSURL *> *media = YTKACEFolderMedia(url);
+        NSString *count = [NSString stringWithFormat:YTKACELocalized(@"%lu videos"),
+                           (unsigned long)media.count];
+        NSURL *cover = [media.firstObject.URLByDeletingPathExtension URLByAppendingPathExtension:@"jpg"];
+        UIImage *image = cover != nil ? [UIImage imageWithContentsOfFile:cover.path] : nil;
+        cell.watchedRatio = 0.0;
+        cell.nameLabel.text = url.lastPathComponent;
+        cell.metadataLabel.text = [NSString stringWithFormat:@"%@ · %@",
+            YTKACELocalized(url.URLByDeletingLastPathComponent.lastPathComponent), count];
+        cell.thumbnailView.image = image;
+        cell.placeholderView.hidden = image != nil;
+        cell.resolutionLabel.text = YTKACELocalized(@"Playlist");
+        cell.durationLabel.text = count;
+        [cell setNeedsLayout];
+        return cell;
     }
     [cell setNeedsLayout];
     [self loadMetadataForURL:url cell:cell size:size.longLongValue];
@@ -1357,9 +1485,14 @@ static UIImage *YTKACEDecodedThumbnail(CGImageSourceRef source) {
 didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
     (void)collectionView;
     NSURL *URL = self.files[(NSUInteger)indexPath.item];
+    if (YTKACEURLIsFolder(URL)) {
+        [self openFolderURL:URL];
+        return;
+    }
+    NSArray<NSURL *> *playable = [self playableFiles];
     YTKACEDownloadPlaybackSession *session =
         YTKACEDownloadPlaybackSession.sharedSession;
-    [session loadURL:URL playlist:self.files index:indexPath.item];
+    [session loadURL:URL playlist:playable index:(NSInteger)[playable indexOfObject:URL]];
     [self openMiniPlayer];
 }
 
@@ -1430,7 +1563,11 @@ didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
             cell.cardView.transform = CGAffineTransformIdentity;
             cell.cardView.alpha = 1.0;
         } completion:nil];
-        [self showItemMenuForURL:url sourceView:cell];
+        if (YTKACEURLIsFolder(url)) {
+            [self showFolderMenu:url sourceView:cell];
+        } else {
+            [self showItemMenuForURL:url sourceView:cell];
+        }
     }];
 }
 
