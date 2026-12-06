@@ -7,6 +7,7 @@
 
 #import <CoreImage/CoreImage.h>
 #import <PhotosUI/PhotosUI.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 
 NSString * const YTKACEBackgroundImageKey = @"YTKACE.Preference.Appearance.BackgroundImage";
@@ -77,6 +78,106 @@ static UIColor *YTKACEChosenColor(NSString *colorKey, NSString *opacityKey, UICo
     return [color colorWithAlphaComponent:(CGFloat)MAX(0.0, MIN(100.0, percent)) / 100.0];
 }
 
+// Button extras, set at launch: an outline, a blur of what's behind, and a
+// gradient fill. The fill YTKACE hands out for buttons carries an alpha
+// nothing else uses (or a pattern of its own), which is how a layer is
+// recognised as a button when YouTube gives it that color.
+static BOOL YTKACEButtonOutlineOn;
+static BOOL YTKACEButtonFrostOn;
+static CGFloat YTKACEButtonFrostRadius;
+static UIColor *YTKACEButtonFill;
+static UIColor *YTKACEButtonOutline;
+static CGFloat YTKACEButtonMark[4];
+static CGPatternRef YTKACEButtonPattern;
+static IMP OriginalLayerSetBackgroundColor;
+static const void *YTKACEDecoratedAssociation = &YTKACEDecoratedAssociation;
+
+static UIImage *YTKACEGradientTile(UIColor *from, UIColor *to) {
+    // From, to and back, so tiles meet without a seam on wide buttons.
+    CGSize size = CGSizeMake(360.0, 44.0);
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat preferredFormat];
+    format.opaque = NO;
+    return [[[UIGraphicsImageRenderer alloc] initWithSize:size format:format]
+        imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        NSArray *colors = @[(__bridge id)from.CGColor, (__bridge id)to.CGColor, (__bridge id)from.CGColor];
+        CGFloat locations[3] = {0.0, 0.5, 1.0};
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+        CGGradientRef gradient = CGGradientCreateWithColors(space, (__bridge CFArrayRef)colors, locations);
+        CGContextDrawLinearGradient(context.CGContext, gradient, CGPointZero,
+                                    CGPointMake(size.width, 0.0), 0);
+        CGGradientRelease(gradient);
+        CGColorSpaceRelease(space);
+    }];
+}
+
+static void YTKACEPrepareButtonFill(void) {
+    UIColor *chosen = YTKACEChosenColor(@"YTKACE.Preference.Appearance.ButtonColor",
+                                        @"YTKACE.Preference.Appearance.ButtonOpacity", UIColor.whiteColor);
+    CGFloat red = 1.0, green = 1.0, blue = 1.0, alpha = 0.2;
+    [chosen getRed:&red green:&green blue:&blue alpha:&alpha];
+    CGFloat mark = alpha >= 0.99 ? alpha - 0.0013 : alpha + 0.0013;
+    if (YTKACEFeatureEnabled(@"YTKACE.Preference.Appearance.ButtonGradient")) {
+        UIColor *second = YTKACEChosenColor(@"YTKACE.Preference.Appearance.ButtonGradientColor",
+                                            @"YTKACE.Preference.Appearance.ButtonOpacity", UIColor.whiteColor);
+        YTKACEButtonFill = [UIColor colorWithPatternImage:YTKACEGradientTile(chosen, second)];
+        YTKACEButtonPattern = CGPatternRetain(CGColorGetPattern(YTKACEButtonFill.CGColor));
+    } else {
+        YTKACEButtonFill = [UIColor colorWithRed:red green:green blue:blue alpha:mark];
+        const CGFloat *components = CGColorGetComponents(YTKACEButtonFill.CGColor);
+        size_t count = CGColorGetNumberOfComponents(YTKACEButtonFill.CGColor);
+        for (size_t index = 0; index < 4 && index < count; index++) YTKACEButtonMark[index] = components[index];
+    }
+}
+
+static UIColor *YTKACECurrentButtonFill(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        YTKACEPrepareButtonFill();
+    });
+    return YTKACEButtonFill;
+}
+
+static BOOL YTKACEIsButtonFill(CGColorRef color) {
+    if (color == NULL) return NO;
+    if (YTKACEButtonPattern != NULL) return CGColorGetPattern(color) == YTKACEButtonPattern;
+    if (CGColorGetNumberOfComponents(color) != 4) return NO;
+    const CGFloat *components = CGColorGetComponents(color);
+    if (fabs(components[3] - YTKACEButtonMark[3]) > 0.0002) return NO;
+    for (int index = 0; index < 3; index++) {
+        if (fabs(components[index] - YTKACEButtonMark[index]) > 0.004) return NO;
+    }
+    return YES;
+}
+
+static void YTKACEDecorateButtonLayer(CALayer *layer) {
+    if (objc_getAssociatedObject(layer, YTKACEDecoratedAssociation) != nil) return;
+    objc_setAssociatedObject(layer, YTKACEDecoratedAssociation, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (YTKACEButtonOutlineOn) {
+        layer.borderColor = YTKACEButtonOutline.CGColor;
+        layer.borderWidth = 1.0;
+    }
+    Class backdropClass = NSClassFromString(@"CABackdropLayer");
+    Class filterClass = NSClassFromString(@"CAFilter");
+    if (!YTKACEButtonFrostOn || backdropClass == Nil || filterClass == Nil) return;
+    id blur = ((id (*)(id, SEL, NSString *))objc_msgSend)(
+        filterClass, NSSelectorFromString(@"filterWithType:"), @"gaussianBlur");
+    if (blur == nil) return;
+    [blur setValue:@(YTKACEButtonFrostRadius) forKey:@"inputRadius"];
+    CALayer *backdrop = [backdropClass layer];
+    [backdrop setValue:@[blur] forKey:@"filters"];
+    [backdrop setValue:@0.5 forKey:@"scale"];
+    // Oversized and clipped by the button, so it fits whatever size the
+    // button takes later.
+    backdrop.frame = CGRectMake(-1500.0, -1500.0, 3000.0, 3000.0);
+    [layer insertSublayer:backdrop atIndex:0];
+    layer.masksToBounds = YES;
+}
+
+static void YTKACELayerSetBackgroundColor(CALayer *layer, SEL selector, CGColorRef color) {
+    ((void (*)(id, SEL, CGColorRef))OriginalLayerSetBackgroundColor)(layer, selector, color);
+    if (YTKACEIsButtonFill(color)) YTKACEDecorateButtonLayer(layer);
+}
+
 static BOOL YTKACESelectorIn(SEL selector, NSArray<NSString *> *names) {
     return [names containsObject:NSStringFromSelector(selector)];
 }
@@ -85,8 +186,7 @@ static UIColor *YTKACESurfaceColor(SEL selector) {
     if (!YTKACESurfaceColorsOn) return nil;
     if (YTKACESelectorIn(selector, @[@"tonalBackground", @"tonalBackgroundInverse",
                                      @"badgeChipBackground"])) {
-        return YTKACEChosenColor(@"YTKACE.Preference.Appearance.ButtonColor",
-                                 @"YTKACE.Preference.Appearance.ButtonOpacity", UIColor.whiteColor);
+        return YTKACECurrentButtonFill();
     }
     if (YTKACESelectorIn(selector, @[@"generalBackgroundB", @"generalBackgroundC", @"raisedBackground",
                                      @"surfaceContainer", @"brandSurfaceContainer",
@@ -389,6 +489,16 @@ static UIColor *YTKACESurfacePaletteColor(id receiver, SEL selector) {
 static void YTKACEInstallSurfaceColorHooks(void) {
     YTKACESurfaceColorsOn = YTKACEFeatureEnabled(YTKACESurfaceColorsKey);
     if (!YTKACESurfaceColorsOn) return;
+    YTKACEButtonOutlineOn = YTKACEFeatureEnabled(@"YTKACE.Preference.Appearance.ButtonOutline");
+    YTKACEButtonOutline = YTKACEChosenColor(@"YTKACE.Preference.Appearance.ButtonOutlineColor",
+        @"YTKACE.Preference.Appearance.ButtonOutlineOpacity", UIColor.whiteColor);
+    YTKACEButtonFrostOn = YTKACEFeatureEnabled(@"YTKACE.Preference.Appearance.ButtonFrost");
+    double strength = [YTKACEPreferenceObject(@"YTKACE.Preference.Appearance.ButtonFrostStrength") doubleValue];
+    YTKACEButtonFrostRadius = (CGFloat)(MAX(10.0, MIN(100.0, strength)) / 100.0 * 30.0);
+    if (YTKACEButtonOutlineOn || YTKACEButtonFrostOn) {
+        YTKACEInstallInstanceHook(@"CALayer", @"setBackgroundColor:",
+                                  (IMP)YTKACELayerSetBackgroundColor, &OriginalLayerSetBackgroundColor);
+    }
     YTKACESurfaceOriginals = [NSMutableDictionary dictionary];
     for (NSString *selector in @[@"tonalBackground", @"tonalBackgroundInverse",
                                  @"badgeChipBackground", @"surfaceContainer"]) {
