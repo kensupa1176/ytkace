@@ -85,18 +85,21 @@ NSString *YTKACELiveActivityTestMessage(void) {
     return [NSString stringWithFormat:YTKACELocalized(@"iOS refused the Live Activity: %@"), result];
 }
 
-static void YTKACELiveUpdate(NSString *kind, NSString *header, NSString *title, NSString *subtitle,
+// YES when the activity is up; a request iOS refused (say, from the
+// background) is tried again on the next change.
+static BOOL YTKACELiveUpdate(NSString *kind, NSString *header, NSString *title, NSString *subtitle,
                              double progress, NSInteger done, NSInteger total, BOOL finished,
                              BOOL playing, NSDate *start, NSDate *end) {
     Class bridge = YTKACELiveBridge();
     SEL selector = NSSelectorFromString(
         @"updateKind:header:title:subtitle:progress:done:total:finished:playing:start:end:");
-    if (![bridge respondsToSelector:selector]) return;
-    ((void (*)(id, SEL, NSString *, NSString *, NSString *, NSString *, double, NSInteger, NSInteger,
-               BOOL, BOOL, NSDate *, NSDate *))objc_msgSend)(
+    if (![bridge respondsToSelector:selector]) return NO;
+    BOOL shown = ((BOOL (*)(id, SEL, NSString *, NSString *, NSString *, NSString *, double, NSInteger,
+                            NSInteger, BOOL, BOOL, NSDate *, NSDate *))objc_msgSend)(
         bridge, selector, kind, header ?: @"", title ?: @"", subtitle ?: @"", progress, done, total,
         finished, playing, start, end);
     YTKACELiveLogError(bridge);
+    return shown;
 }
 
 static void YTKACELiveEnd(NSString *kind, double after) {
@@ -144,9 +147,10 @@ static void YTKACEPushDownloadActivity(void) {
     NSString *subtitle = [stage length] != 0
         ? [NSString stringWithFormat:@"%ld%% · %@", (long)(progress * 100.0), stage]
         : [NSString stringWithFormat:@"%ld%%", (long)(progress * 100.0)];
-    YTKACELiveUpdate(@"download", header, current[@"title"], subtitle, overall, (NSInteger)done,
-                     (NSInteger)total, NO, NO, nil, nil);
-    YTKACELiveDownloadShown = YES;
+    if (YTKACELiveUpdate(@"download", header, current[@"title"], subtitle, overall, (NSInteger)done,
+                         (NSInteger)total, NO, NO, nil, nil)) {
+        YTKACELiveDownloadShown = YES;
+    }
 }
 
 // Progress moves many times a second; the activity takes at most one update
@@ -210,9 +214,8 @@ static void YTKACEPollNowPlaying(void) {
         ? [NSString stringWithFormat:@"%@ · %@", YTKACELocalized(@"Now Playing"), artist]
         : YTKACELocalized(@"Now Playing");
     NSDate *end = start != nil ? [start dateByAddingTimeInterval:duration / rate] : nil;
-    YTKACELiveUpdate(@"playing", header, title, @"", duration > 0.0 ? elapsed / duration : 0.0,
-                     0, 0, NO, playing, start, end);
-    YTKACELivePlayingShown = YES;
+    YTKACELivePlayingShown = YTKACELiveUpdate(@"playing", header, title, @"",
+        duration > 0.0 ? elapsed / duration : 0.0, 0, 0, NO, playing, start, end);
 }
 
 void YTKACEInstallLiveActivities(void) {

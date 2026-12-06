@@ -29,7 +29,7 @@ public final class YTKACELiveActivityBridge: NSObject {
     @objc(updateKind:header:title:subtitle:progress:done:total:finished:playing:start:end:)
     public static func update(kind: String, header: String, title: String, subtitle: String,
                               progress: Double, done: Int, total: Int, finished: Bool,
-                              playing: Bool, start: Date?, end: Date?) {
+                              playing: Bool, start: Date?, end: Date?) -> Bool {
         let state = YTKACEActivityAttributes.ContentState(
             header: header, title: title, subtitle: subtitle, progress: progress,
             done: done, total: total, finished: finished, playing: playing,
@@ -37,14 +37,19 @@ public final class YTKACELiveActivityBridge: NSObject {
         let content = ActivityContent(state: state, staleDate: nil)
         if let activity = current(kind) {
             Task { await activity.update(content) }
-            return
+            return true
         }
-        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+            lastError = "\(kind): Live Activities are off for this app"
+            return false
+        }
         do {
             activities[kind] = try Activity.request(
                 attributes: YTKACEActivityAttributes(kind: kind), content: content, pushType: nil)
+            return true
         } catch {
             lastError = "\(kind): \(error)"
+            return false
         }
     }
 
