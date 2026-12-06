@@ -29,6 +29,10 @@ static const void *YTKACEShortsRailTransformAssociation =
 static const void *YTKACEShortsInitialRefreshAssociation =
     &YTKACEShortsInitialRefreshAssociation;
 static NSInteger const YTKACEShortsDownloadTag = 0x59544B44;
+static NSInteger const YTKACEShortsPiPTag = 0x59544B50;
+static const void *YTKACEShortsPiPAssociation = &YTKACEShortsPiPAssociation;
+static NSString *const YTKACEShortsDownloadButtonKey = @"YTKACE.Preference.Shorts.DownloadButton";
+static NSString *const YTKACEShortsPiPButtonKey = @"YTKACE.Preference.Shorts.PiPButton";
 static double YTKACELastShortsTime;
 static double YTKACELastShortsDuration;
 static id YTKACELatestShortsPlayerResponse;
@@ -732,7 +736,25 @@ static id YTKACEShortsPlayerResponseFromObject(id object) {
 @interface YTKACEShortsDownloadTarget : NSObject
 + (instancetype)sharedTarget;
 - (void)downloadTapped:(UIButton *)sender;
+- (void)pipTapped:(UIButton *)sender;
 @end
+
+// The Short on screen: the reel player whose view holds the point.
+static UIViewController *YTKACEReelPlayerAtPoint(UIViewController *controller, CGPoint point,
+                                                 UIWindow *window, NSUInteger depth) {
+    if (controller == nil || depth > 40) return nil;
+    Class reel = NSClassFromString(@"YTReelPlayerViewController");
+    if (reel != Nil && [controller isKindOfClass:reel] && controller.isViewLoaded &&
+        controller.view.window == window &&
+        CGRectContainsPoint([controller.view convertRect:controller.view.bounds toView:window], point)) {
+        return controller;
+    }
+    for (UIViewController *child in controller.childViewControllers) {
+        UIViewController *found = YTKACEReelPlayerAtPoint(child, point, window, depth + 1);
+        if (found != nil) return found;
+    }
+    return YTKACEReelPlayerAtPoint(controller.presentedViewController, point, window, depth + 1);
+}
 
 @implementation YTKACEShortsDownloadTarget
 + (instancetype)sharedTarget {
@@ -749,7 +771,52 @@ static id YTKACEShortsPlayerResponseFromObject(id object) {
     [YTKACEDownloadCoordinator.sharedCoordinator
         showShortsDownloadMenuFromView:sender];
 }
+- (void)pipTapped:(UIButton *)sender {
+    Class reel = NSClassFromString(@"YTReelPlayerViewController");
+    id controller = nil;
+    for (UIResponder *responder = sender; responder != nil; responder = responder.nextResponder) {
+        if (reel != Nil && [responder isKindOfClass:reel]) {
+            controller = responder;
+            break;
+        }
+    }
+    UIWindow *window = sender.window;
+    if (controller == nil && window != nil) {
+        CGPoint point = [sender convertPoint:CGPointMake(CGRectGetMidX(sender.bounds),
+                                                         CGRectGetMidY(sender.bounds)) toView:window];
+        controller = YTKACEReelPlayerAtPoint(window.rootViewController, point, window, 0);
+    }
+    SEL playerSelector = NSSelectorFromString(@"player");
+    id player = [controller respondsToSelector:playerSelector]
+        ? ((id (*)(id, SEL))objc_msgSend)(controller, playerSelector) : nil;
+    YTKACEToggleShortsPiP(player);
+}
 @end
+
+static UIButton *YTKACEShortsPiPButton(UIView *host) {
+    UIButton *pip = objc_getAssociatedObject(host, YTKACEShortsPiPAssociation);
+    if (pip != nil && pip.superview == host) return pip;
+    pip = [UIButton buttonWithType:UIButtonTypeSystem];
+    pip.tag = YTKACEShortsPiPTag;
+    pip.accessibilityIdentifier = @"YTKACE Shorts PiP";
+    pip.accessibilityLabel = YTKACELocalized(@"Picture in Picture");
+    pip.tintColor = UIColor.whiteColor;
+    [pip setImage:[UIImage systemImageNamed:@"pip.enter"] forState:UIControlStateNormal];
+    [pip setPreferredSymbolConfiguration:
+            [UIImageSymbolConfiguration configurationWithPointSize:17.0 weight:UIImageSymbolWeightMedium]
+                         forImageInState:UIControlStateNormal];
+    pip.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.32];
+    pip.layer.cornerRadius = 18.0;
+    pip.layer.shadowColor = UIColor.blackColor.CGColor;
+    pip.layer.shadowOpacity = 0.55;
+    pip.layer.shadowRadius = 4.0;
+    pip.layer.shadowOffset = CGSizeMake(0.0, 2.0);
+    [pip addTarget:YTKACEShortsDownloadTarget.sharedTarget action:@selector(pipTapped:)
+        forControlEvents:UIControlEventTouchUpInside];
+    [host addSubview:pip];
+    objc_setAssociatedObject(host, YTKACEShortsPiPAssociation, pip, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return pip;
+}
 
 static double YTKACEShortsDouble(id receiver, NSArray<NSString *> *names) {
     for (NSString *name in names) {
@@ -1130,6 +1197,8 @@ static void YTKACEConfigureReelView(UIView *receiver, BOOL showDownload) {
         download.layer.shadowOpacity = 0.55;
         download.layer.shadowRadius = 4.0;
         download.layer.shadowOffset = CGSizeMake(0.0, 2.0);
+        download.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.32];
+        download.layer.cornerRadius = 18.0;
         download.translatesAutoresizingMaskIntoConstraints = NO;
         [download addTarget:YTKACEShortsDownloadTarget.sharedTarget
                      action:@selector(downloadTapped:)
@@ -1149,10 +1218,18 @@ static void YTKACEConfigureReelView(UIView *receiver, BOOL showDownload) {
         BOOL anchored = [objc_getAssociatedObject(download,
             YTKACEShortsDownloadAnchoredAssociation) boolValue];
         BOOL legacyHost = [NSStringFromClass(downloadHost.class) containsString:@"ReelWatchPlaybackOverlayView"];
-        download.hidden = !YTKACEDownloadsEnabled() ||
-            (railMode && !anchored && (legacyHost || !YTKACEShortsNewFullscreenActive()));
+        BOOL unplaced = railMode && !anchored && (legacyHost || !YTKACEShortsNewFullscreenActive());
+        download.hidden = !YTKACEFeatureEnabled(YTKACEShortsDownloadButtonKey) || unplaced;
         YTKACEPositionShortsDownload(downloadHost, action, download);
         [downloadHost bringSubviewToFront:download];
+        // PiP sits next to download: under it in the corner, above it over the side buttons.
+        UIButton *pip = YTKACEShortsPiPButton(downloadHost);
+        pip.hidden = !YTKACEFeatureEnabled(YTKACEShortsPiPButtonKey) ||
+            !YTKACEFeatureEnabled(YTKACEPiPKey) || unplaced;
+        CGRect anchor = download.frame;
+        CGFloat step = CGRectGetHeight(anchor) + 10.0;
+        pip.frame = CGRectOffset(anchor, 0.0, railMode ? -step : step);
+        [downloadHost bringSubviewToFront:pip];
         NSMutableArray<UIView *> *stack =
             [NSMutableArray arrayWithObject:downloadHost];
         NSUInteger duplicates = 0;
@@ -1160,8 +1237,8 @@ static void YTKACEConfigureReelView(UIView *receiver, BOOL showDownload) {
             UIView *candidate = stack.lastObject;
             [stack removeLastObject];
             for (UIView *subview in candidate.subviews) {
-                if (subview.tag == YTKACEShortsDownloadTag &&
-                    subview != download) {
+                if ((subview.tag == YTKACEShortsDownloadTag && subview != download) ||
+                    (subview.tag == YTKACEShortsPiPTag && subview != pip)) {
                     duplicates++;
                     [subview removeFromSuperview];
                 } else {
@@ -1171,7 +1248,8 @@ static void YTKACEConfigureReelView(UIView *receiver, BOOL showDownload) {
         }
         (void)duplicates;
     }
-    if (showDownload && download != nil && download.hidden && YTKACEDownloadsEnabled() && action == nil &&
+    if (showDownload && download != nil && download.hidden &&
+        YTKACEFeatureEnabled(YTKACEShortsDownloadButtonKey) && action == nil &&
         downloadHost != nil) {
         NSUInteger retries = [objc_getAssociatedObject(downloadHost, YTKACEShortsRetryAssociation) unsignedIntegerValue];
         if (retries < 4) {

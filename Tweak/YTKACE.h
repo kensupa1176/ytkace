@@ -40,6 +40,7 @@ void YTKACEStopPlaylistDownload(void);
 // Pause, resume and stop, from the Live Activity's buttons.
 void YTKACEInstallDownloadControls(void);
 void YTKACEInstallClassicMiniplayer(void);
+void YTKACEToggleShortsPiP(id _Nullable player);
 // Takes the download Live Activity down after everything was stopped.
 void YTKACELiveActivityDownloadsStopped(void);
 void YTKACEInstallColorThemeHooks(void);

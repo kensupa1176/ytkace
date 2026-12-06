@@ -1183,7 +1183,8 @@ void YTKACESaveVideoToPhotosFileWithDate(NSURL *url, NSDate *date,
 
 - (void)presentShortsDownloadMenuFromView:(UIView *)sourceView
                                   response:(id)response {
-    if (!YTKACEDownloadsEnabled() || response == nil) {
+    // Shorts have their own download switch.
+    if (response == nil) {
         [self showAlertWithTitle:YTKACEBrandName message:YTKACELocalized(@"No active Short was found.")];
         return;
     }

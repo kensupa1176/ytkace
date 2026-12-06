@@ -103,6 +103,8 @@ void YTKACERegisterDefaults(void) {
         @"YTKACE.Preference.Shorts.LiveHidden": @NO,
         @"YTKACE.Preference.Shorts.PostsHidden": @NO,
         @"YTKACE.Preference.Shorts.DownloadPosition": @0,
+        @"YTKACE.Preference.Shorts.DownloadButton": @YES,
+        @"YTKACE.Preference.Shorts.PiPButton": @YES,
         @"YTKACE.Preference.Overlay.ProductsHidden": @NO,
         @"YTKACE.Preference.Player.HoldSpeedSwipe": @NO,
         @"YTKACE.Preference.Shorts.AutoScrollWaitForComments": @NO,

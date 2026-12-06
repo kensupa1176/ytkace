@@ -68,7 +68,7 @@ static BOOL YTKACEShortsBlocksPiP(id controller) {
     if (YTKACELibraryOwnsPiP()) return YES;
     if (YTKACEPiPButtonOnlyBlocks()) return YES;
     if (YTKACEMiniplayerBlocksPiP()) return YES;
-    if (!YTKACEFeatureEnabled(YTKACEShortsPiPKey)) return NO;
+    if (!YTKACEFeatureEnabled(YTKACEShortsPiPKey) || YTKACEPiPUserStartActive()) return NO;
     SEL parentSel = NSSelectorFromString(@"parentResponder");
     id current = YTKACEShortsPiPOwner(controller);
     for (NSUInteger depth = 0; current != nil && depth < 10; depth++) {

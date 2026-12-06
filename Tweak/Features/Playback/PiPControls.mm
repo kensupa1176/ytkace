@@ -23,6 +23,7 @@ BOOL YTKACEPiPUserStartActive(void);
 
 @interface YTKACEPiPCoordinator : NSObject <AVPictureInPictureControllerDelegate>
 + (instancetype)sharedCoordinator;
+- (BOOL)startNativePiPForPlayer:(id)player;
 @property(nonatomic, weak) UIView *overlay;
 @property(nonatomic, strong) AVPictureInPictureController *controller;
 @property(nonatomic, strong) AVPlayer *player;
@@ -281,7 +282,11 @@ double YTKACECurrentPlaybackRate(void);
 // YouTube's own PiP, like YouPiP: instant, and keeps speed, audio track
 // and quality because it's the same playback.
 - (BOOL)startNativePiP {
-    id local = YTKACEPiPIvar([self activeYouTubePlayer], "_playbackController");
+    return [self startNativePiPForPlayer:[self activeYouTubePlayer]];
+}
+
+- (BOOL)startNativePiPForPlayer:(id)player {
+    id local = YTKACEPiPIvar(player, "_playbackController");
     id pipController = YTKACEPiPIvar(local, "_playerPIPController");
     id ml = YTKACEPiPIvar(pipController, "_pipController");
     if (pipController == nil || ml == nil) {
@@ -559,6 +564,23 @@ static BOOL YTKACEPiPIsPlaybackPaused(id receiver, SEL selector, AVPictureInPict
 static IMP OriginalPiPDidStop;
 static IMP OriginalPiPDeactivate;
 static BOOL YTKACEPiPStopping;
+
+// A Short's PiP button: YouTube's own PiP for that Short's player.
+void YTKACEToggleShortsPiP(id player) {
+    if (!YTKACEFeatureEnabled(YTKACEPiPKey)) return;
+    YTKACEPiPCoordinator *coordinator = YTKACEPiPCoordinator.sharedCoordinator;
+    YTKACEPiPUserStartUntil = CFAbsoluteTimeGetCurrent() + 4.0;
+    if (coordinator.nativeController.isPictureInPictureActive) {
+        [coordinator.nativeController stopPictureInPicture];
+        return;
+    }
+    if (player == nil || ![AVPictureInPictureController isPictureInPictureSupported] ||
+        ![coordinator startNativePiPForPlayer:player]) {
+        YTKACEDebugLog(@"pip", @"shorts pip unavailable player=%@",
+            player != nil ? NSStringFromClass([player class]) : @"nil");
+        YTKACEShowNotice(YTKACELocalized(@"PiP isn't available for this Short."));
+    }
+}
 
 BOOL YTKACEPiPUserStartActive(void) {
     if (CFAbsoluteTimeGetCurrent() < YTKACEPiPUserStartUntil) return YES;
