@@ -1360,3 +1360,5 @@ Licensed under CC BY-NC-SA 4.0.";
 "Stop All" = "Stop All";
 "Cancel This Download" = "Cancel This Download";
 "Stop every download and the playlist. They won't be offered for resume." = "Stop every download and the playlist. They won't be offered for resume.";
+"Classic Miniplayer" = "Classic Miniplayer";
+"A closed video sits in a bar above the tabs instead of a big floating window. Takes effect after restarting YouTube." = "A closed video sits in a bar above the tabs instead of a big floating window. Takes effect after restarting YouTube.";

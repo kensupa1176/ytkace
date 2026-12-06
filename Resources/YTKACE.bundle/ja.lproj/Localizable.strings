@@ -1343,3 +1343,5 @@ CC BY-NC-SA 4.0 でライセンスされています。";
 "Stop All" = "すべて停止";
 "Cancel This Download" = "このダウンロードをキャンセル";
 "Stop every download and the playlist. They won't be offered for resume." = "すべてのダウンロードと再生リストの続きを止めます。再開の候補にも残りません。";
+"Classic Miniplayer" = "従来のミニプレーヤー";
+"A closed video sits in a bar above the tabs instead of a big floating window. Takes effect after restarting YouTube." = "動画を閉じたとき、大きく浮いた小窓ではなく、タブの上のバーに収まります。YouTube を再起動すると反映されます。";
