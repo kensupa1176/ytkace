@@ -1,6 +1,7 @@
 #import "YTKACESettingsSearch.h"
 #import "YTKACESettingsPages.h"
 #import "../Runtime/Localization.h"
+#import "../Runtime/Preferences.h"
 #import "../UI/Assets.h"
 
 #import <objc/message.h>
@@ -114,11 +115,112 @@ void YTKACEOpenSettingsRecord(NSDictionary *record, UIViewController *presenter)
     });
 }
 
+static NSString *const YTKACESearchHistoryKey = @"YTKACE.Preference.Search.History";
+static NSUInteger const YTKACESearchHistoryLimit = 15;
+
+NSArray<NSString *> *YTKACESettingsSearchHistory(void) {
+    id stored = YTKACEPreferenceObject(YTKACESearchHistoryKey);
+    NSMutableArray<NSString *> *history = [NSMutableArray array];
+    for (id query in [stored isKindOfClass:NSArray.class] ? stored : @[]) {
+        if ([query isKindOfClass:NSString.class] && [query length] != 0) [history addObject:query];
+    }
+    return history;
+}
+
+void YTKACERememberSettingsSearch(NSString *query) {
+    NSString *clean = [query stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (clean.length == 0) return;
+    NSMutableArray<NSString *> *history = [YTKACESettingsSearchHistory() mutableCopy];
+    NSString *latest = history.firstObject;
+    // "ア" then "アニメ" is one search typed in steps, not two.
+    if (latest != nil && ([clean hasPrefix:latest] || [latest hasPrefix:clean])) {
+        [history removeObjectAtIndex:0];
+    }
+    [history removeObject:clean];
+    [history insertObject:clean atIndex:0];
+    while (history.count > YTKACESearchHistoryLimit) [history removeLastObject];
+    YTKACESetPreferenceObject(YTKACESearchHistoryKey, history);
+}
+
+@interface YTKACESearchHistoryTable : UITableView <UITableViewDataSource, UITableViewDelegate>
+@property(nonatomic, copy) void (^selectHandler)(NSString *query);
+@property(nonatomic, copy) NSArray<NSString *> *queries;
+@end
+
+@implementation YTKACESearchHistoryTable
+
+- (NSInteger)numberOfSectionsInTableView:(__unused UITableView *)tableView {
+    return self.queries.count == 0 ? 0 : 2;
+}
+
+- (NSInteger)tableView:(__unused UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return section == 0 ? (NSInteger)self.queries.count : 1;
+}
+
+- (NSString *)tableView:(__unused UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    return section == 0 ? YTKACELocalized(@"RECENT SEARCHES") : nil;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"YTKACESearchHistory"];
+    if (cell == nil) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                      reuseIdentifier:@"YTKACESearchHistory"];
+    }
+    if (indexPath.section == 0) {
+        cell.textLabel.text = self.queries[(NSUInteger)indexPath.row];
+        cell.textLabel.textColor = UIColor.labelColor;
+        cell.textLabel.textAlignment = NSTextAlignmentNatural;
+        cell.imageView.image = [UIImage systemImageNamed:@"clock.arrow.circlepath"];
+        cell.imageView.tintColor = UIColor.secondaryLabelColor;
+    } else {
+        cell.textLabel.text = YTKACELocalized(@"Clear Search History");
+        cell.textLabel.textColor = UIColor.systemRedColor;
+        cell.textLabel.textAlignment = NSTextAlignmentCenter;
+        cell.imageView.image = nil;
+    }
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == 1) {
+        YTKACESetPreferenceObject(YTKACESearchHistoryKey, nil);
+        YTKACEReloadSearchHistoryView(self);
+        self.hidden = YES;
+        return;
+    }
+    NSString *query = self.queries[(NSUInteger)indexPath.row];
+    if (self.selectHandler != nil) self.selectHandler(query);
+}
+
+@end
+
+UITableView *YTKACEMakeSearchHistoryView(void (^select)(NSString *query)) {
+    YTKACESearchHistoryTable *table =
+        [[YTKACESearchHistoryTable alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
+    table.dataSource = table;
+    table.delegate = table;
+    table.selectHandler = select;
+    table.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    YTKACEReloadSearchHistoryView(table);
+    return table;
+}
+
+void YTKACEReloadSearchHistoryView(UITableView *view) {
+    if (![view isKindOfClass:YTKACESearchHistoryTable.class]) return;
+    YTKACESearchHistoryTable *table = (YTKACESearchHistoryTable *)view;
+    table.queries = YTKACESettingsSearchHistory();
+    [table reloadData];
+}
+
 @interface YTKACESearchOverlayController : UIViewController <UISearchBarDelegate>
 @property(nonatomic, weak) UIViewController *hostController;
 @property(nonatomic, strong) UISearchBar *searchBar;
 @property(nonatomic, strong) UIViewController *results;
 @property(nonatomic, strong) UILabel *emptyLabel;
+@property(nonatomic, strong) UITableView *historyView;
 @end
 
 @implementation YTKACESearchOverlayController
@@ -157,8 +259,23 @@ void YTKACEOpenSettingsRecord(NSDictionary *record, UIViewController *presenter)
     self.emptyLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:self.emptyLabel];
 
+    __weak YTKACESearchOverlayController *weakSelf = self;
+    self.historyView = YTKACEMakeSearchHistoryView(^(NSString *query) {
+        YTKACESearchOverlayController *strongSelf = weakSelf;
+        strongSelf.searchBar.text = query;
+        [strongSelf searchBar:strongSelf.searchBar textDidChange:query];
+        YTKACERememberSettingsSearch(query);
+        [strongSelf.searchBar resignFirstResponder];
+    });
+    self.historyView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.historyView];
+
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
+        [self.historyView.topAnchor constraintEqualToAnchor:self.searchBar.bottomAnchor],
+        [self.historyView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [self.historyView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [self.historyView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
         [self.searchBar.topAnchor constraintEqualToAnchor:safe.topAnchor],
         [self.searchBar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [self.searchBar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
@@ -170,6 +287,26 @@ void YTKACEOpenSettingsRecord(NSDictionary *record, UIViewController *presenter)
         [self.emptyLabel.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:20.0],
         [self.emptyLabel.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-20.0]
     ]];
+    [self updateHistory];
+}
+
+- (NSString *)currentQuery {
+    return [self.searchBar.text ?: @"" stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceCharacterSet];
+}
+
+- (void)updateHistory {
+    BOOL show = [self currentQuery].length == 0 && YTKACESettingsSearchHistory().count != 0;
+    if (show) YTKACEReloadSearchHistoryView(self.historyView);
+    self.historyView.hidden = !show;
+}
+
+// Kept once typing pauses on a search that finds something.
+- (void)rememberQuery {
+    NSString *query = [self currentQuery];
+    if (query.length != 0 && YTKACEFilterSettings(query).count != 0) {
+        YTKACERememberSettingsSearch(query);
+    }
 }
 
 - (void)viewDidAppear:(BOOL)animated {
@@ -178,6 +315,7 @@ void YTKACEOpenSettingsRecord(NSDictionary *record, UIViewController *presenter)
 }
 
 - (void)dismissOverlay {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(rememberQuery) object:nil];
     [self.searchBar resignFirstResponder];
     [self willMoveToParentViewController:nil];
     [self.view removeFromSuperview];
@@ -195,6 +333,9 @@ void YTKACEOpenSettingsRecord(NSDictionary *record, UIViewController *presenter)
     NSArray *sections = query.length != 0 ? YTKACESearchResultSections(query, &titles) : @[];
     YTKACEUpdateSettingsResultsController(self.results, sections, titles);
     self.emptyLabel.hidden = query.length == 0 || sections.count != 0;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(rememberQuery) object:nil];
+    if (query.length != 0) [self performSelector:@selector(rememberQuery) withObject:nil afterDelay:1.5];
+    [self updateHistory];
 }
 
 - (void)searchBarCancelButtonClicked:(UISearchBar *)searchBar {
@@ -203,6 +344,7 @@ void YTKACEOpenSettingsRecord(NSDictionary *record, UIViewController *presenter)
 }
 
 - (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
+    [self rememberQuery];
     [searchBar resignFirstResponder];
 }
 

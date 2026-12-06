@@ -1272,3 +1272,5 @@ CC BY-NC-SA 4.0 でライセンスされています。";
 "Drag a button to the right, left, top, or the hidden tray." = "ボタンをドラッグして、右・左・上・非表示トレイに移動できます。";
 "Text Backing" = "文字の下地の濃さ";
 "Show your own picture behind YouTube's pages. Text Backing applies after restarting YouTube." = "YouTubeの画面の背景に好きな画像を表示します。「文字の下地の濃さ」はYouTubeの再起動後に反映されます。";
+"RECENT SEARCHES" = "最近の検索";
+"Clear Search History" = "検索履歴を消去";

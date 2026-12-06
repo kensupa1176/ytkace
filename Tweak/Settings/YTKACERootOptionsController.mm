@@ -231,6 +231,7 @@ UIViewController *YTKACEMakeDownloadLogController(void) {
 @property(nonatomic, strong) UIView *searchPill;
 @property(nonatomic, strong) NSArray<NSDictionary *> *searchResults;
 @property(nonatomic, strong) UIViewController *searchChild;
+@property(nonatomic, strong) UITableView *historyView;
 @end
 
 @implementation YTKACERootOptionsController
@@ -353,8 +354,54 @@ UIViewController *YTKACEMakeDownloadLogController(void) {
 }
 
 - (void)layoutSearchResults {
+    self.historyView.frame = self.tableView.frame;
     if (self.searchChild == nil) return;
     self.searchChild.view.frame = self.tableView.frame;
+}
+
+- (NSString *)currentQuery {
+    return [self.searchField.text ?: @"" stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceCharacterSet];
+}
+
+// Recent searches show while the empty search field is being typed in.
+- (void)updateSearchHistory {
+    BOOL show = self.searchField.isFirstResponder && [self currentQuery].length == 0 &&
+        YTKACESettingsSearchHistory().count != 0;
+    if (show && self.historyView == nil) {
+        __weak YTKACERootOptionsController *weakSelf = self;
+        self.historyView = YTKACEMakeSearchHistoryView(^(NSString *query) {
+            YTKACERootOptionsController *strongSelf = weakSelf;
+            strongSelf.searchField.text = query;
+            [strongSelf searchTextChanged:strongSelf.searchField];
+            YTKACERememberSettingsSearch(query);
+            [strongSelf.searchField resignFirstResponder];
+        });
+        [self.view addSubview:self.historyView];
+    }
+    if (show) {
+        YTKACEReloadSearchHistoryView(self.historyView);
+        self.historyView.backgroundColor = self.tableView.backgroundColor ?:
+            YTKACEInterfaceBackgroundColor(self.traitCollection);
+        [self.view bringSubviewToFront:self.historyView];
+    }
+    self.historyView.hidden = !show;
+    self.historyView.frame = self.tableView.frame;
+}
+
+- (void)rememberQuery {
+    NSString *query = [self currentQuery];
+    if (query.length != 0 && YTKACEFilterSettings(query).count != 0) {
+        YTKACERememberSettingsSearch(query);
+    }
+}
+
+- (void)textFieldDidBeginEditing:(__unused UITextField *)textField {
+    [self updateSearchHistory];
+}
+
+- (void)textFieldDidEndEditing:(__unused UITextField *)textField {
+    [self updateSearchHistory];
 }
 
 - (UIView *)makeSettingsHeader {
@@ -454,6 +501,7 @@ UIViewController *YTKACEMakeDownloadLogController(void) {
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    [self rememberQuery];
     [textField resignFirstResponder];
     return YES;
 }
@@ -462,12 +510,17 @@ UIViewController *YTKACEMakeDownloadLogController(void) {
        shouldReceiveTouch:(UITouch *)touch {
     (void)recognizer;
     if (!self.searchField.isFirstResponder) return NO;
+    if (self.historyView != nil && !self.historyView.hidden &&
+        [touch.view isDescendantOfView:self.historyView]) return NO;
     return ![touch.view isDescendantOfView:self.searchPill];
 }
 
 - (void)searchTextChanged:(UITextField *)field {
     NSString *query = [field.text stringByTrimmingCharactersInSet:
         NSCharacterSet.whitespaceCharacterSet];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(rememberQuery) object:nil];
+    if (query.length != 0) [self performSelector:@selector(rememberQuery) withObject:nil afterDelay:1.5];
+    [self updateSearchHistory];
     if (query.length == 0) {
         self.searchResults = nil;
         [self.searchChild willMoveToParentViewController:nil];
