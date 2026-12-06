@@ -1355,3 +1355,8 @@ Licensed under CC BY-NC-SA 4.0.";
 "About %ld min left" = "About %ld min left";
 "About %ld h %ld min left" = "About %ld h %ld min left";
 "%@ · Done around %@" = "%@ · Done around %@";
+"Paused" = "Paused";
+"Pause" = "Pause";
+"Stop All" = "Stop All";
+"Cancel This Download" = "Cancel This Download";
+"Stop every download and the playlist. They won't be offered for resume." = "Stop every download and the playlist. They won't be offered for resume.";

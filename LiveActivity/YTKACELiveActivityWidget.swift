@@ -1,4 +1,5 @@
 import ActivityKit
+import AppIntents
 import SwiftUI
 import WidgetKit
 
@@ -13,7 +14,8 @@ struct YTKACELiveActivityBundle: WidgetBundle {
 
 private func symbol(_ kind: String, _ state: YTKACEActivityAttributes.ContentState) -> String {
     if kind == "download" {
-        return state.finished ? "checkmark.circle.fill" : "arrow.down.circle.fill"
+        if state.finished { return "checkmark.circle.fill" }
+        return state.paused == true ? "pause.circle.fill" : "arrow.down.circle.fill"
     }
     return state.playing ? "play.circle.fill" : "pause.circle.fill"
 }
@@ -33,6 +35,43 @@ struct YTKACEBar: View {
             }
         }
         .frame(height: height)
+    }
+}
+
+private let japanese = Locale.preferredLanguages.first?.hasPrefix("ja") ?? false
+
+private func text(_ english: String, _ japaneseText: String) -> String {
+    japanese ? japaneseText : english
+}
+
+// Pause or resume, and stop everything.
+struct YTKACEDownloadButtons: View {
+    let state: YTKACEActivityAttributes.ContentState
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if state.paused == true {
+                Button(intent: YTKACEResumeDownloadsIntent()) {
+                    Label(text("Resume", "再開"), systemImage: "play.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .tint(accent)
+            } else {
+                Button(intent: YTKACEPauseDownloadsIntent()) {
+                    Label(text("Pause", "一時停止"), systemImage: "pause.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .tint(.white)
+            }
+            Button(intent: YTKACEStopDownloadsIntent()) {
+                Label(text("Stop", "停止"), systemImage: "stop.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .tint(.red)
+        }
+        .buttonStyle(.bordered)
+        .font(.caption.weight(.semibold))
+        .labelStyle(.titleAndIcon)
     }
 }
 
@@ -98,6 +137,10 @@ struct YTKACELockScreenView: View {
                     .font(.headline)
                     .lineLimit(1)
                 YTKACEProgressRow(kind: kind, state: state)
+                if kind == "download", !state.finished {
+                    YTKACEDownloadButtons(state: state)
+                        .padding(.top, 2)
+                }
             }
         }
         .padding(14)
@@ -137,7 +180,12 @@ struct YTKACELiveActivity: Widget {
                     }
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    YTKACEProgressRow(kind: kind, state: state)
+                    VStack(spacing: 6) {
+                        YTKACEProgressRow(kind: kind, state: state)
+                        if kind == "download", !state.finished {
+                            YTKACEDownloadButtons(state: state)
+                        }
+                    }
                 }
             } compactLeading: {
                 Image(systemName: symbol(kind, state))

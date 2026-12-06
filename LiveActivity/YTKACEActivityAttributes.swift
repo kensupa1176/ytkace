@@ -12,6 +12,7 @@ struct YTKACEActivityAttributes: ActivityAttributes {
         var progress: Double
         // The video being downloaded, when progress is a whole playlist's.
         var item: Double? = nil
+        var paused: Bool? = nil
         var done: Int
         var total: Int
         var finished: Bool

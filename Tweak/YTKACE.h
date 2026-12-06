@@ -34,6 +34,13 @@ void YTKACEInstallPlayerActionButtons(void);
 void YTKACEInstallBackgroundDownloads(void);
 // A playlist download keeps going between videos; downloads stay awake.
 void YTKACESetPlaylistDownloadRunning(BOOL running);
+BOOL YTKACEPlaylistDownloadIsRunning(void);
+// Ends the playlist queue for good: no next video, nothing left to resume.
+void YTKACEStopPlaylistDownload(void);
+// Pause, resume and stop, from the Live Activity's buttons.
+void YTKACEInstallDownloadControls(void);
+// Takes the download Live Activity down after everything was stopped.
+void YTKACELiveActivityDownloadsStopped(void);
 void YTKACEInstallColorThemeHooks(void);
 void YTKACEInstallLiveActivities(void);
 // A playlist download's name and place, for the Live Activity.

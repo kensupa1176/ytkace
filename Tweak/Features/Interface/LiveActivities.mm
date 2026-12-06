@@ -3,6 +3,7 @@
 #import "../../Runtime/Localization.h"
 #import "../Downloads/DownloadProgressView.h"
 #import "../Downloads/DownloadLog.h"
+#import "../Downloads/DownloadControl.h"
 
 #import <MediaPlayer/MediaPlayer.h>
 #import <QuartzCore/QuartzCore.h>
@@ -88,16 +89,17 @@ NSString *YTKACELiveActivityTestMessage(void) {
 // YES when the activity is up; a request iOS refused (say, from the
 // background) is tried again on the next change.
 static BOOL YTKACELiveUpdate(NSString *kind, NSString *header, NSString *title, NSString *subtitle,
-                             double progress, double item, NSInteger done, NSInteger total,
-                             BOOL finished, BOOL playing, NSDate *start, NSDate *end) {
+                             double progress, double item, BOOL paused, NSInteger done,
+                             NSInteger total, BOOL finished, BOOL playing, NSDate *start,
+                             NSDate *end) {
     Class bridge = YTKACELiveBridge();
     SEL selector = NSSelectorFromString(
-        @"updateKind:header:title:subtitle:progress:item:done:total:finished:playing:start:end:");
+        @"updateKind:header:title:subtitle:progress:item:paused:done:total:finished:playing:start:end:");
     if (![bridge respondsToSelector:selector]) return NO;
     BOOL shown = ((BOOL (*)(id, SEL, NSString *, NSString *, NSString *, NSString *, double, double,
-                            NSInteger, NSInteger, BOOL, BOOL, NSDate *, NSDate *))objc_msgSend)(
-        bridge, selector, kind, header ?: @"", title ?: @"", subtitle ?: @"", progress, item, done,
-        total, finished, playing, start, end);
+                            BOOL, NSInteger, NSInteger, BOOL, BOOL, NSDate *, NSDate *))objc_msgSend)(
+        bridge, selector, kind, header ?: @"", title ?: @"", subtitle ?: @"", progress, item, paused,
+        done, total, finished, playing, start, end);
     YTKACELiveLogError(bridge);
     return shown;
 }
@@ -153,7 +155,8 @@ static void YTKACEPushDownloadActivity(void) {
     if (!YTKACEFeatureEnabled(YTKACELiveDownloadsKey)) return;
     NSDictionary *current = nil;
     for (NSDictionary *job in YTKACEDownloadProgressView.sharedView.jobSnapshot) {
-        if (![job[@"failed"] boolValue] && [job[@"progress"] doubleValue] < 1.0) {
+        if (![job[@"failed"] boolValue] && [job[@"progress"] doubleValue] < 1.0 &&
+            ![job[@"stage"] isEqual:YTKACELocalized(@"Cancelled")]) {
             current = job;
             break;
         }
@@ -167,7 +170,7 @@ static void YTKACEPushDownloadActivity(void) {
         NSString *title = total > 1
             ? [NSString stringWithFormat:YTKACELocalized(@"%lu videos downloaded"), (unsigned long)total]
             : YTKACELocalized(@"Download complete");
-        YTKACELiveUpdate(@"download", name, title, @"", 1.0, -1.0, (NSInteger)total, (NSInteger)total,
+        YTKACELiveUpdate(@"download", name, title, @"", 1.0, -1.0, NO, (NSInteger)total, (NSInteger)total,
                          YES, NO, nil, nil);
         YTKACELiveEnd(@"download", 8.0);
         YTKACELiveBatchTotal = 0;
@@ -184,13 +187,14 @@ static void YTKACEPushDownloadActivity(void) {
         ? [NSString stringWithFormat:@"%@ · %@", YTKACELocalized(@"Downloading"), name]
         : YTKACELocalized(@"Downloading");
     NSString *stage = current[@"stage"];
-    NSString *eta = YTKACELiveEstimate(batch, current[@"identifier"], done, total, progress);
-    NSString *detail = eta ?: ([stage length] != 0 ? stage : nil);
+    BOOL paused = YTKACEDownloadsPaused();
+    NSString *eta = paused ? nil : YTKACELiveEstimate(batch, current[@"identifier"], done, total, progress);
+    NSString *detail = paused ? YTKACELocalized(@"Paused") : (eta ?: ([stage length] != 0 ? stage : nil));
     NSString *subtitle = detail != nil
         ? [NSString stringWithFormat:@"%ld%% · %@", (long)(overall * 100.0), detail]
         : [NSString stringWithFormat:@"%ld%%", (long)(overall * 100.0)];
     if (YTKACELiveUpdate(@"download", header, current[@"title"], subtitle, overall,
-                         batch ? progress : -1.0, (NSInteger)done,
+                         batch ? progress : -1.0, paused, (NSInteger)done,
                          (NSInteger)total, NO, NO, nil, nil)) {
         YTKACELiveDownloadShown = YES;
     }
@@ -260,10 +264,35 @@ static void YTKACEPollNowPlaying(void) {
         : YTKACELocalized(@"Now Playing");
     NSDate *end = start != nil ? [start dateByAddingTimeInterval:duration / rate] : nil;
     YTKACELivePlayingShown = YTKACELiveUpdate(@"playing", header, title, @"",
-        duration > 0.0 ? elapsed / duration : 0.0, -1.0, 0, 0, NO, playing, start, end);
+        duration > 0.0 ? elapsed / duration : 0.0, -1.0, NO, 0, 0, NO, playing, start, end);
 }
 
+void YTKACELiveActivityDownloadsStopped(void) {
+    YTKACELiveEnd(@"download", 0.0);
+    YTKACELiveDownloadShown = NO;
+    YTKACELiveBatchActive = NO;
+    YTKACELiveBatchTotal = 0;
+    YTKACELiveEtaStart = 0.0;
+    YTKACELiveEtaJob = nil;
+}
+
+// Time spent paused doesn't count toward the estimate.
+static NSTimeInterval YTKACELivePauseStart;
+
 void YTKACEInstallLiveActivities(void) {
+    [NSNotificationCenter.defaultCenter addObserverForName:YTKACEDownloadsPauseDidChangeNotification
+                                                    object:nil
+                                                     queue:NSOperationQueue.mainQueue
+                                                usingBlock:^(__unused NSNotification *note) {
+        NSTimeInterval now = NSDate.timeIntervalSinceReferenceDate;
+        if (YTKACEDownloadsPaused()) {
+            YTKACELivePauseStart = now;
+        } else if (YTKACELivePauseStart > 0.0) {
+            if (YTKACELiveEtaStart > 0.0) YTKACELiveEtaStart += now - YTKACELivePauseStart;
+            YTKACELivePauseStart = 0.0;
+        }
+        YTKACEScheduleDownloadActivity();
+    }];
     [NSNotificationCenter.defaultCenter addObserverForName:YTKACEDownloadJobsDidChangeNotification
                                                     object:nil
                                                      queue:NSOperationQueue.mainQueue

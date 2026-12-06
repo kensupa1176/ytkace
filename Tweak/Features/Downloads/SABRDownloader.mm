@@ -2,6 +2,7 @@
 #import "DownloadLog.h"
 #import "StreamResolver.h"
 #import "DirectDownloader.h"
+#import "DownloadControl.h"
 #import "../../Runtime/Preferences.h"
 #import "../../YTKACE.h"
 
@@ -1065,7 +1066,7 @@ NSUInteger YTKACEPurgeDownloadScratch(BOOL includeActive) {
     task.taskDescription = [NSString stringWithFormat:@"%ld",
         (long)logicalRequestNumber];
     task.priority = NSURLSessionTaskPriorityHigh;
-    [task resume];
+    YTKACEStartDownloadTask(task);
 }
 
 - (void)refreshNativeSession:(NSString *)reason {

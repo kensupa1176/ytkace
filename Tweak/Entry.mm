@@ -50,6 +50,7 @@ static void YTKACEInstallModules(void) {
     YTKACEInstallPlayerActionButtons();
     YTKACEInstallBackgroundDownloads();
     YTKACEInstallLiveActivities();
+    YTKACEInstallDownloadControls();
     YTKACEInstallDownloadResume();
     YTKACEInstallGlobalDownloadMiniPlayer();
     YTKACEInstallDoubleTapHooks();

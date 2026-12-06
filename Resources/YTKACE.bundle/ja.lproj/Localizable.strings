@@ -1338,3 +1338,8 @@ CC BY-NC-SA 4.0 でライセンスされています。";
 "About %ld min left" = "あと約%ld分";
 "About %ld h %ld min left" = "あと約%ld時間%ld分";
 "%@ · Done around %@" = "%@ · %@ごろ完了";
+"Paused" = "一時停止中";
+"Pause" = "一時停止";
+"Stop All" = "すべて停止";
+"Cancel This Download" = "このダウンロードをキャンセル";
+"Stop every download and the playlist. They won't be offered for resume." = "すべてのダウンロードと再生リストの続きを止めます。再開の候補にも残りません。";

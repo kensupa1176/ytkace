@@ -1,6 +1,7 @@
 #import "DirectDownloader.h"
 #import "StreamResolver.h"
 #import "DownloadLog.h"
+#import "DownloadControl.h"
 #import "../../Runtime/Preferences.h"
 
 #import <objc/message.h>
@@ -72,9 +73,8 @@ static NSData *YTKACEDirectFetch(NSURLRequest *request, YTKACEDirectTask *task,
             dispatch_semaphore_signal(done);
         }];
     task.currentTask = dataTask;
-    [dataTask resume];
-    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW,
-            (int64_t)(90 * NSEC_PER_SEC))) != 0) {
+    YTKACEStartDownloadTask(dataTask);
+    if (!YTKACEWaitForDownloadRequest(done, 90.0)) {
         [dataTask cancel];
         failure = YTKACEDirectError(2, @"request timed out");
     }
@@ -137,9 +137,8 @@ static NSData *YTKACEDirectFetchChunk(NSURLRequest *request, YTKACEDirectTask *t
     NSURLSessionDataTask *dataTask = [NSURLSession.sharedSession dataTaskWithRequest:request];
     dataTask.delegate = receiver;
     task.currentTask = dataTask;
-    [dataTask resume];
-    if (dispatch_semaphore_wait(receiver.done, dispatch_time(DISPATCH_TIME_NOW,
-            (int64_t)(90 * NSEC_PER_SEC))) != 0) {
+    YTKACEStartDownloadTask(dataTask);
+    if (!YTKACEWaitForDownloadRequest(receiver.done, 90.0)) {
         [dataTask cancel];
         receiver.error = YTKACEDirectError(2, @"request timed out");
     }

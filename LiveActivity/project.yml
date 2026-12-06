@@ -1,0 +1,25 @@
+name: YTKACELiveActivity
+options:
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  YTKACELiveActivity:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: YTKACEActivityAttributes.swift
+      - path: YTKACELiveActivityWidget.swift
+      - path: YTKACEDownloadIntents.swift
+    settings:
+      base:
+        INFOPLIST_FILE: Info.plist
+        GENERATE_INFOPLIST_FILE: "NO"
+        PRODUCT_BUNDLE_IDENTIFIER: com.google.ios.youtube.YTKACELiveActivity
+        PRODUCT_NAME: YTKACELiveActivity
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGN_IDENTITY: ""
+        SKIP_INSTALL: "YES"

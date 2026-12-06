@@ -26,6 +26,8 @@ FOUNDATION_EXPORT void YTKACEPresentVideoListDownloadMenu(
 - (void)showDownloadMenuForResponse:(id)response
                         sourceView:(nullable UIView *)sourceView;
 - (NSUInteger)activeJobCount;
+// The same as tapping cancel on each download.
+- (void)cancelAllJobs;
 - (BOOL)enqueueDownloadForResponse:(id)response
                            quality:(NSInteger)quality
                          audioOnly:(BOOL)audioOnly

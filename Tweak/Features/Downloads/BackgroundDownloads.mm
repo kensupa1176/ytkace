@@ -25,6 +25,10 @@ void YTKACESetPlaylistDownloadRunning(BOOL running) {
     YTKACEPlaylistDownloading = running;
 }
 
+BOOL YTKACEPlaylistDownloadIsRunning(void) {
+    return YTKACEPlaylistDownloading;
+}
+
 static BOOL YTKACEDownloadsBusy(void) {
     return YTKACEPlaylistDownloading ||
         YTKACEDownloadCoordinator.sharedCoordinator.activeJobCount != 0;

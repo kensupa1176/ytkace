@@ -5,6 +5,7 @@
 #import "../../UI/Notice.h"
 #import "DownloadCoordinator.h"
 #import "DownloadLog.h"
+#import "DownloadControl.h"
 #import "SABRDownloader.h"
 
 #import <UIKit/UIKit.h>
@@ -291,6 +292,13 @@ static UIView *YTKACESheetAnchorForView(UIView *source) {
 
 static void YTKACEWaitForIdleDownloads(NSUInteger attempt,
                                        dispatch_block_t next) {
+    if (YTKACEDownloadsPaused()) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                YTKACEWaitForIdleDownloads(attempt, next);
+            });
+        return;
+    }
     NSUInteger active = [YTKACEDownloadCoordinator.sharedCoordinator activeJobCount];
     if (active == 0 || attempt > 1200) {
         if (attempt > 1200) {
@@ -311,6 +319,16 @@ static void YTKACESavePendingBatch(NSArray<NSDictionary *> *queue, NSUInteger in
                                    NSInteger quality, BOOL audioOnly, BOOL savesToPhotos,
                                    NSString *folder, NSDate *orderBase);
 
+// Goes up when everything is stopped; a queue started before then ends.
+static NSUInteger YTKACEPlaylistGeneration;
+
+void YTKACEStopPlaylistDownload(void) {
+    YTKACEPlaylistGeneration += 1;
+    YTKACESetPlaylistDownloadRunning(NO);
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"YTKACE.Pending.PlaylistBatch"];
+    YTKACELiveActivityBatch(nil, 0, 0, NO);
+}
+
 static void YTKACERunPlaylistQueue(NSArray<NSDictionary *> *queue,
                                    NSUInteger index,
                                    NSInteger quality,
@@ -320,7 +338,13 @@ static void YTKACERunPlaylistQueue(NSArray<NSDictionary *> *queue,
                                    NSString *folder,
                                    NSDate *orderBase,
                                    NSUInteger started,
-                                   NSUInteger failed) {
+                                   NSUInteger failed,
+                                   NSUInteger generation) {
+    if (generation != YTKACEPlaylistGeneration) {
+        YTKACEDownloadLog(@"playlist", @"queue stopped at %lu/%lu",
+            (unsigned long)index, (unsigned long)queue.count);
+        return;
+    }
     if (index >= queue.count) {
         YTKACESetPlaylistDownloadRunning(NO);
         [NSUserDefaults.standardUserDefaults removeObjectForKey:@"YTKACE.Pending.PlaylistBatch"];
@@ -353,6 +377,7 @@ static void YTKACERunPlaylistQueue(NSArray<NSDictionary *> *queue,
     NSString *videoID = item[@"videoId"];
     YTKACEResolvePlayerResponse(videoID, ^(id playerResponse, NSError *error) {
         BOOL queued = NO;
+        if (generation != YTKACEPlaylistGeneration) return;
         if (playerResponse != nil) {
             queued = [YTKACEDownloadCoordinator.sharedCoordinator
                 enqueueDownloadForResponse:playerResponse
@@ -370,7 +395,7 @@ static void YTKACERunPlaylistQueue(NSArray<NSDictionary *> *queue,
         YTKACEWaitForIdleDownloads(0, ^{
             YTKACERunPlaylistQueue(queue, index + 1, quality, audioOnly,
                 savesToPhotos, sharesFile, folder, orderBase, started + (queued ? 1 : 0),
-                failed + (queued ? 0 : 1));
+                failed + (queued ? 0 : 1), generation);
         });
     });
 }
@@ -414,9 +439,11 @@ static void YTKACEStartPlaylistDownload(NSArray<NSDictionary *> *items,
                 [YTKACEDownloadCoordinator.sharedCoordinator beginBatchSharing];
             }
             YTKACESetPlaylistDownloadRunning(YES);
+            NSUInteger generation = YTKACEPlaylistGeneration;
             YTKACEWaitForIdleDownloads(0, ^{
                 YTKACERunPlaylistQueue(queue, 0, quality, audioOnly,
-                                       savesToPhotos, sharesFile, folder, orderBase, 0, 0);
+                                       savesToPhotos, sharesFile, folder, orderBase, 0, 0,
+                                       generation);
             });
         }];
 }
@@ -495,10 +522,11 @@ static void YTKACEResumePendingDownloads(NSDictionary *batch, NSArray<NSDictiona
         NSDate *orderBase = [batch[@"base"] isKindOfClass:NSDate.class] ? batch[@"base"] : NSDate.date;
         YTKACEBatchFolder = folder;
         YTKACESetPlaylistDownloadRunning(YES);
+        NSUInteger generation = YTKACEPlaylistGeneration;
         YTKACEWaitForIdleDownloads(0, ^{
             YTKACERunPlaylistQueue(queue, index, [batch[@"quality"] integerValue],
                                    [batch[@"audioOnly"] boolValue], [batch[@"photos"] boolValue],
-                                   NO, folder, orderBase, 0, 0);
+                                   NO, folder, orderBase, 0, 0, generation);
             YTKACEResumeSingles(singles, 0);
         });
         return;

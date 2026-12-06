@@ -4,6 +4,7 @@
 #import "DownloadLog.h"
 #import "DownloadSponsor.h"
 #import "DownloadProgressView.h"
+#import "DownloadControl.h"
 #import "FFmpegMuxer.h"
 #import "SABRDownloader.h"
 #import "DirectDownloader.h"
@@ -1797,6 +1798,12 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     return self.activeJobs.count;
 }
 
+- (void)cancelAllJobs {
+    YTKACEDownloadCancelHandler cancel = YTKACEDownloadProgressView.sharedView.cancelHandler;
+    if (cancel == nil) return;
+    for (NSString *identifier in self.activeJobs.allKeys) cancel(identifier);
+}
+
 - (void)resolvePlaylistDestinationFromView:(UIView *)sourceView
                                  audioOnly:(BOOL)audioOnly
                                       then:(void (^)(BOOL, BOOL))handler {
@@ -2483,7 +2490,7 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     }
 
     [self showCompactNotice:YTKACELocalized(@"Download started")];
-    [task resume];
+    YTKACEStartDownloadTask(task);
 }
 
 - (void)URLSession:(NSURLSession *)session
