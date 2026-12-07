@@ -1,0 +1,325 @@
+#import "ClipUploader.h"
+#import "DownloadControl.h"
+#import "DownloadLog.h"
+#import "DownloadProgressView.h"
+#import "../../YTKACE.h"
+#import "../../Runtime/Localization.h"
+#import "../../UI/Notice.h"
+
+#import <AVFoundation/AVFoundation.h>
+#import <UIKit/UIKit.h>
+
+// Uploads go the way YouTube's own app uploads: the file to Scotty
+// (upload.youtube.com), then upload/createvideo with the title, description
+// and privacy, signed in as the account YouTube is using.
+
+static NSString *const YTKACEClipPrivacyKey = @"YTKACE.Preference.Clips.Privacy";
+static NSString *const YTKACEClipTitleKey = @"YTKACE.Preference.Clips.TitleTemplate";
+static NSString *const YTKACEClipDescriptionKey = @"YTKACE.Preference.Clips.DescriptionTemplate";
+static NSString *const YTKACEClipShortsTagKey = @"YTKACE.Preference.Clips.ShortsTag";
+
+static NSInteger YTKACEClipUploadCount;
+
+NSTimeInterval YTKACEParseClipTime(NSString *text) {
+    NSString *clean = [[text stringByReplacingOccurrencesOfString:@"：" withString:@":"]
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    if (clean.length == 0) return -1.0;
+    NSArray<NSString *> *parts = [clean componentsSeparatedByString:@":"];
+    if (parts.count > 3) return -1.0;
+    NSTimeInterval total = 0.0;
+    for (NSString *part in parts) {
+        NSScanner *scanner = [NSScanner scannerWithString:part];
+        double value = 0.0;
+        if (part.length == 0 || ![scanner scanDouble:&value] || !scanner.isAtEnd || value < 0.0) return -1.0;
+        total = total * 60.0 + value;
+    }
+    return total;
+}
+
+NSString *YTKACEClipTimeText(NSTimeInterval seconds) {
+    long total = lround(MAX(0.0, seconds));
+    if (total >= 3600) return [NSString stringWithFormat:@"%ld:%02ld:%02ld", total / 3600, total / 60 % 60, total % 60];
+    return [NSString stringWithFormat:@"%ld:%02ld", total / 60, total % 60];
+}
+
+static NSError *YTKACEClipError(NSString *message) {
+    return [NSError errorWithDomain:@"YTKACEClip" code:1
+                           userInfo:@{NSLocalizedDescriptionKey: message ?: @"failed"}];
+}
+
+void YTKACETrimMedia(NSURL *source, NSTimeInterval start, NSTimeInterval end, NSString *extension,
+                     void (^progress)(double fraction),
+                     void (^completion)(NSURL *trimmed, NSError *error)) {
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:source options:nil];
+    BOOL audio = [extension.lowercaseString isEqualToString:@"m4a"];
+    // Passthrough keeps the quality and is quick; the cut lands on the
+    // nearest frames the file allows.
+    AVAssetExportSession *session = [AVAssetExportSession exportSessionWithAsset:asset
+        presetName:AVAssetExportPresetPassthrough];
+    NSURL *output = [source.URLByDeletingLastPathComponent URLByAppendingPathComponent:
+        [@"clip." stringByAppendingString:extension]];
+    [NSFileManager.defaultManager removeItemAtURL:output error:nil];
+    if (session == nil) {
+        completion(nil, YTKACEClipError(@"This file can't be cut."));
+        return;
+    }
+    session.outputURL = output;
+    session.outputFileType = audio ? AVFileTypeAppleM4A : AVFileTypeMPEG4;
+    session.shouldOptimizeForNetworkUse = YES;
+    double duration = CMTimeGetSeconds(asset.duration);
+    double stop = isfinite(duration) && duration > 0.0 ? MIN(end, duration) : end;
+    session.timeRange = CMTimeRangeFromTimeToTime(CMTimeMakeWithSeconds(start, 600),
+                                                  CMTimeMakeWithSeconds(stop, 600));
+    NSTimer *timer = nil;
+    if (progress != nil) {
+        __weak AVAssetExportSession *weakSession = session;
+        timer = [NSTimer timerWithTimeInterval:0.3 repeats:YES block:^(__unused NSTimer *t) {
+            progress(weakSession.progress);
+        }];
+        [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+    }
+    [session exportAsynchronouslyWithCompletionHandler:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [timer invalidate];
+            if (session.status == AVAssetExportSessionStatusCompleted) {
+                [NSFileManager.defaultManager removeItemAtURL:source error:nil];
+                completion(output, nil);
+            } else {
+                completion(nil, session.error ?: YTKACEClipError(@"export failed"));
+            }
+        });
+    }];
+}
+
+BOOL YTKACEClipUploadsActive(void) {
+    return YTKACEClipUploadCount > 0;
+}
+
+static NSString *YTKACEFillTemplate(NSString *template, NSDictionary *info) {
+    NSString *videoID = info[@"videoID"] ?: @"";
+    NSDateFormatter *formatter = [NSDateFormatter new];
+    formatter.dateFormat = @"yyyy/MM/dd";
+    NSDictionary<NSString *, NSString *> *values = @{
+        @"{title}": info[@"title"] ?: @"",
+        @"{channel}": info[@"author"] ?: @"",
+        @"{url}": videoID.length != 0 ? [@"https://youtu.be/" stringByAppendingString:videoID] : @"",
+        @"{start}": YTKACEClipTimeText([info[@"start"] doubleValue]),
+        @"{end}": YTKACEClipTimeText([info[@"end"] doubleValue]),
+        @"{date}": [formatter stringFromDate:NSDate.date]
+    };
+    NSString *text = template ?: @"";
+    for (NSString *token in values) {
+        text = [text stringByReplacingOccurrencesOfString:token withString:values[token]];
+    }
+    // The settings field is one line; <br> or \n starts a new one.
+    text = [text stringByReplacingOccurrencesOfString:@"<br>" withString:@"\n"];
+    return [text stringByReplacingOccurrencesOfString:@"\\n" withString:@"\n"];
+}
+
+static id YTKACEFindKey(id node, NSString *key, NSUInteger depth) {
+    if (depth > 12) return nil;
+    if ([node isKindOfClass:NSDictionary.class]) {
+        id value = ((NSDictionary *)node)[key];
+        if (value != nil) return value;
+        for (id child in ((NSDictionary *)node).allValues) {
+            id found = YTKACEFindKey(child, key, depth + 1);
+            if (found != nil) return found;
+        }
+    } else if ([node isKindOfClass:NSArray.class]) {
+        for (id child in (NSArray *)node) {
+            id found = YTKACEFindKey(child, key, depth + 1);
+            if (found != nil) return found;
+        }
+    }
+    return nil;
+}
+
+@interface YTKACEClipUploadDelegate : NSObject <NSURLSessionTaskDelegate, NSURLSessionDataDelegate>
+@property(nonatomic, copy) NSString *identifier;
+@property(nonatomic, strong) NSMutableData *body;
+@property(nonatomic, copy) void (^done)(NSData *body, NSHTTPURLResponse *response, NSError *error);
+@end
+
+@implementation YTKACEClipUploadDelegate
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+   didSendBodyData:(int64_t)bytesSent totalBytesSent:(int64_t)totalBytesSent
+totalBytesExpectedToSend:(int64_t)totalBytesExpectedToSend {
+    (void)session; (void)task; (void)bytesSent;
+    if (totalBytesExpectedToSend <= 0) return;
+    [YTKACEDownloadProgressView.sharedView updateJob:self.identifier
+        stage:YTKACELocalized(@"Uploading to YouTube")
+        progress:(double)totalBytesSent / (double)totalBytesExpectedToSend
+        downloadedBytes:totalBytesSent totalBytes:totalBytesExpectedToSend];
+}
+
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask
+    didReceiveData:(NSData *)data {
+    (void)session; (void)dataTask;
+    if (self.body == nil) self.body = [NSMutableData data];
+    [self.body appendData:data];
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+didCompleteWithError:(NSError *)error {
+    [session finishTasksAndInvalidate];
+    NSHTTPURLResponse *response = [task.response isKindOfClass:NSHTTPURLResponse.class]
+        ? (NSHTTPURLResponse *)task.response : nil;
+    if (self.done != nil) self.done(self.body, response, error);
+    self.done = nil;
+}
+@end
+
+static NSMutableURLRequest *YTKACEUploadRequest(NSString *url, NSString *auth, NSString *pageID) {
+    NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"21.47.6";
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
+    request.HTTPMethod = @"POST";
+    request.timeoutInterval = 60.0;
+    [request setValue:auth forHTTPHeaderField:@"Authorization"];
+    [request setValue:[NSString stringWithFormat:
+        @"com.google.ios.youtube/%@ (iPhone16,2; U; CPU iOS 18_6 like Mac OS X; en_US)", version]
+        forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"5" forHTTPHeaderField:@"X-Youtube-Client-Name"];
+    [request setValue:version forHTTPHeaderField:@"X-Youtube-Client-Version"];
+    if (pageID.length != 0) [request setValue:pageID forHTTPHeaderField:@"X-Goog-PageId"];
+    return request;
+}
+
+static void YTKACEFinishUpload(NSString *identifier, NSURL *file, BOOL deleteWhenDone,
+                               NSString *videoID, NSString *failure) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        YTKACEClipUploadCount = MAX(0, YTKACEClipUploadCount - 1);
+        if (deleteWhenDone) [NSFileManager.defaultManager removeItemAtURL:file error:nil];
+        if (videoID.length != 0) {
+            NSString *link = [@"https://youtu.be/" stringByAppendingString:videoID];
+            UIPasteboard.generalPasteboard.string = link;
+            YTKACEDownloadLog(identifier, @"uploaded video=%@", videoID);
+            [YTKACEDownloadProgressView.sharedView finishJob:identifier success:YES
+                message:YTKACELocalized(@"Complete")];
+            YTKACEShowNotice(YTKACELocalized(@"Posted to YouTube. The link is copied."));
+        } else {
+            YTKACEDownloadLog(identifier, @"upload failed %@", failure ?: @"");
+            [YTKACEDownloadProgressView.sharedView finishJob:identifier success:NO
+                message:failure ?: YTKACELocalized(@"Failed")];
+            YTKACEShowNotice([NSString stringWithFormat:@"%@\n%@",
+                YTKACELocalized(@"Couldn't post to YouTube."), failure ?: @""]);
+        }
+    });
+}
+
+static void YTKACECreateVideo(NSString *identifier, NSURL *file, BOOL deleteWhenDone, NSDictionary *info,
+                              NSString *auth, NSString *pageID, NSString *uploadID, NSString *resourceID) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *title = YTKACEFillTemplate([defaults stringForKey:YTKACEClipTitleKey], info);
+    if ([defaults boolForKey:YTKACEClipShortsTagKey] && ![title containsString:@"#Shorts"]) {
+        title = [title stringByAppendingString:@" #Shorts"];
+    }
+    if (title.length > 100) title = [title substringToIndex:100];
+    if (title.length == 0) title = info[@"title"] ?: @"Clip";
+    NSString *description = YTKACEFillTemplate([defaults stringForKey:YTKACEClipDescriptionKey], info);
+    NSInteger privacy = [defaults integerForKey:YTKACEClipPrivacyKey];
+    NSString *privacyName = privacy == 2 ? @"PUBLIC" : (privacy == 1 ? @"UNLISTED" : @"PRIVATE");
+    NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"21.47.6";
+    NSMutableDictionary *context = [@{@"client": @{
+        @"clientName": @"IOS", @"clientVersion": version, @"deviceMake": @"Apple",
+        @"deviceModel": @"iPhone16,2", @"osName": @"iPhone", @"osVersion": @"18.6",
+        @"hl": NSLocale.preferredLanguages.firstObject.length >= 2
+            ? [NSLocale.preferredLanguages.firstObject substringToIndex:2] : @"ja",
+        @"gl": @"JP"}} mutableCopy];
+    if (pageID.length != 0) context[@"user"] = @{@"onBehalfOfUser": pageID};
+    NSDictionary *body = @{
+        @"context": context,
+        @"frontendUploadId": uploadID,
+        @"resourceId": @{@"scottyResourceId": @{@"id": resourceID}},
+        @"initialMetadata": @{
+            @"title": @{@"newTitle": title},
+            @"description": @{@"newDescription": description, @"shouldSegment": @YES},
+            @"privacy": @{@"newPrivacy": privacyName},
+            @"draftState": @{@"isDraft": @NO}
+        }
+    };
+    NSMutableURLRequest *request = YTKACEUploadRequest(
+        @"https://youtubei.googleapis.com/youtubei/v1/upload/createvideo?prettyPrint=false", auth, pageID);
+    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    request.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+    [[NSURLSession.sharedSession dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class]
+            ? ((NSHTTPURLResponse *)response).statusCode : 0;
+        id json = data != nil ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        id videoID = YTKACEFindKey(json, @"videoId", 0);
+        YTKACEDownloadLog(identifier, @"createvideo status=%ld privacy=%@ body=%@", (long)status, privacyName,
+            data != nil ? [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(0, MIN(data.length, 600))]
+                                                 encoding:NSUTF8StringEncoding] : error.localizedDescription);
+        YTKACEFinishUpload(identifier, file, deleteWhenDone,
+            [videoID isKindOfClass:NSString.class] ? videoID : nil,
+            [NSString stringWithFormat:@"createvideo %ld", (long)status]);
+    }] resume];
+}
+
+void YTKACEUploadClip(NSURL *file, NSDictionary *info, BOOL deleteWhenDone) {
+    NSString *identifier = [@"upload-" stringByAppendingString:NSUUID.UUID.UUIDString];
+    YTKACEClipUploadCount += 1;
+    [YTKACEDownloadProgressView.sharedView beginJob:identifier
+        title:[NSString stringWithFormat:@"%@ %@", YTKACELocalized(@"Posting"), info[@"title"] ?: @""]
+        thumbnailURL:info[@"thumbnailURL"]];
+    [YTKACEDownloadProgressView.sharedView updateJob:identifier stage:YTKACELocalized(@"Uploading to YouTube")
+        progress:0.0 downloadedBytes:0 totalBytes:0];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *auth = YTKACEAccountAuthorization();
+        NSString *pageID = YTKACEAccountPageID();
+        if (auth.length == 0) {
+            YTKACEFinishUpload(identifier, file, deleteWhenDone, nil,
+                YTKACELocalized(@"Sign in to YouTube and play any video first."));
+            return;
+        }
+        NSNumber *size = [NSFileManager.defaultManager attributesOfItemAtPath:file.path error:nil][NSFileSize];
+        NSString *uploadID = [NSString stringWithFormat:@"innertube_ios:%@:0", NSUUID.UUID.UUIDString];
+        NSString *mime = [file.pathExtension.lowercaseString isEqualToString:@"m4a"] ? @"audio/mp4" : @"video/mp4";
+        NSMutableURLRequest *start = YTKACEUploadRequest(@"https://upload.youtube.com/upload/youtubei", auth, pageID);
+        [start setValue:@"resumable" forHTTPHeaderField:@"X-Goog-Upload-Protocol"];
+        [start setValue:@"start" forHTTPHeaderField:@"X-Goog-Upload-Command"];
+        [start setValue:size.stringValue ?: @"0" forHTTPHeaderField:@"X-Goog-Upload-Header-Content-Length"];
+        [start setValue:mime forHTTPHeaderField:@"X-Goog-Upload-Header-Content-Type"];
+        [start setValue:file.lastPathComponent forHTTPHeaderField:@"X-Goog-Upload-File-Name"];
+        [start setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+        start.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{@"frontendUploadId": uploadID} options:0 error:nil];
+        [[NSURLSession.sharedSession dataTaskWithRequest:start
+            completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            NSHTTPURLResponse *http = [response isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)response : nil;
+            NSString *uploadURL = [http valueForHTTPHeaderField:@"X-Goog-Upload-URL"];
+            YTKACEDownloadLog(identifier, @"scotty start status=%ld url=%d error=%@", (long)http.statusCode,
+                uploadURL.length != 0, error.localizedDescription ?: @"none");
+            if (uploadURL.length == 0) {
+                YTKACEFinishUpload(identifier, file, deleteWhenDone, nil,
+                    [NSString stringWithFormat:@"upload start %ld", (long)http.statusCode]);
+                return;
+            }
+            NSMutableURLRequest *put = YTKACEUploadRequest(uploadURL, auth, pageID);
+            put.timeoutInterval = 300.0;
+            [put setValue:@"upload, finalize" forHTTPHeaderField:@"X-Goog-Upload-Command"];
+            [put setValue:@"0" forHTTPHeaderField:@"X-Goog-Upload-Offset"];
+            [put setValue:mime forHTTPHeaderField:@"Content-Type"];
+            YTKACEClipUploadDelegate *delegate = [YTKACEClipUploadDelegate new];
+            delegate.identifier = identifier;
+            delegate.done = ^(NSData *body, NSHTTPURLResponse *result, NSError *failure) {
+                id json = body != nil ? [NSJSONSerialization JSONObjectWithData:body options:0 error:nil] : nil;
+                id resource = YTKACEFindKey(json, @"scottyResourceId", 0);
+                if ([resource isKindOfClass:NSDictionary.class]) resource = resource[@"id"];
+                YTKACEDownloadLog(identifier, @"scotty upload status=%ld resource=%d error=%@",
+                    (long)result.statusCode, [resource isKindOfClass:NSString.class],
+                    failure.localizedDescription ?: @"none");
+                if (![resource isKindOfClass:NSString.class] || [resource length] == 0) {
+                    YTKACEFinishUpload(identifier, file, deleteWhenDone, nil,
+                        [NSString stringWithFormat:@"upload %ld", (long)result.statusCode]);
+                    return;
+                }
+                [YTKACEDownloadProgressView.sharedView updateJob:identifier
+                    stage:YTKACELocalized(@"Creating the video") progress:1.0 downloadedBytes:0 totalBytes:0];
+                YTKACECreateVideo(identifier, file, deleteWhenDone, info, auth, pageID, uploadID, resource);
+            };
+            NSURLSession *session = [NSURLSession sessionWithConfiguration:
+                NSURLSessionConfiguration.defaultSessionConfiguration delegate:delegate delegateQueue:nil];
+            YTKACEStartDownloadTask([session uploadTaskWithRequest:put fromFile:file]);
+        }] resume];
+    });
+}

@@ -2,6 +2,7 @@
 #import "../../Runtime/Preferences.h"
 #import "DownloadCoordinator.h"
 #import "DownloadLog.h"
+#import "ClipUploader.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <MediaPlayer/MediaPlayer.h>
@@ -30,7 +31,7 @@ BOOL YTKACEPlaylistDownloadIsRunning(void) {
 }
 
 static BOOL YTKACEDownloadsBusy(void) {
-    return YTKACEPlaylistDownloading ||
+    return YTKACEPlaylistDownloading || YTKACEClipUploadsActive() ||
         YTKACEDownloadCoordinator.sharedCoordinator.activeJobCount != 0;
 }
 

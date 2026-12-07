@@ -795,6 +795,14 @@ static NSString *YTKACEPlaylistAuthHeader(void) {
     return nil;
 }
 
+NSString *YTKACEAccountAuthorization(void) {
+    return YTKACEPlaylistAuthHeader();
+}
+
+NSString *YTKACEAccountPageID(void) {
+    return YTKACEPlayerOnBehalfOfUser();
+}
+
 static NSArray<NSDictionary *> *YTKACEFetchPlaylistPages(NSString *playlistID, NSString *authHeader, NSUInteger *pagesOut) {
     NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];

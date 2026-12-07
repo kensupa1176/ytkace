@@ -27,6 +27,7 @@ YTKACE_FILES = \
 	Tweak/Features/Downloads/SABRDownloader.mm \
 	Tweak/Features/Downloads/DirectDownloader.mm \
 	Tweak/Features/Downloads/DownloadControl.mm \
+	Tweak/Features/Downloads/ClipUploader.mm \
 	Tweak/Features/Downloads/FFmpegMuxer.mm \
 	Tweak/Features/Downloads/YTKACEBackupManager.mm \
 	Tweak/Features/Downloads/YTKACEMediaImporter.mm \
