@@ -1376,3 +1376,5 @@ CC BY-NC-SA 4.0 でライセンスされています。";
 "{url} is the original video's link. <br> starts a new line." = "{url} は元動画のリンクです。<br> で改行します。";
 "Add #Shorts" = "#Shorts を付ける";
 "Adds #Shorts to the title. YouTube makes a Short only from vertical or square clips up to 3 minutes." = "タイトルに #Shorts を付けます。ショートになるのは、縦長か正方形で3分以内の動画だけです。";
+"Compact Miniplayer" = "ミニプレーヤーを小さく固定";
+"The miniplayer stays at its small size in the bottom right corner instead of growing or moving around. Takes effect after restarting YouTube." = "ミニプレーヤーを大きくせず、画面の右下に固定します。YouTube を再起動すると反映されます。";

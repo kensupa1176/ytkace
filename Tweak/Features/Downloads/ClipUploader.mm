@@ -95,7 +95,7 @@ BOOL YTKACEClipUploadsActive(void) {
     return YTKACEClipUploadCount > 0;
 }
 
-static NSString *YTKACEFillTemplate(NSString *template, NSDictionary *info) {
+static NSString *YTKACEFillTemplate(NSString *pattern, NSDictionary *info) {
     NSString *videoID = info[@"videoID"] ?: @"";
     NSDateFormatter *formatter = [NSDateFormatter new];
     formatter.dateFormat = @"yyyy/MM/dd";
@@ -107,7 +107,7 @@ static NSString *YTKACEFillTemplate(NSString *template, NSDictionary *info) {
         @"{end}": YTKACEClipTimeText([info[@"end"] doubleValue]),
         @"{date}": [formatter stringFromDate:NSDate.date]
     };
-    NSString *text = template ?: @"";
+    NSString *text = pattern ?: @"";
     for (NSString *token in values) {
         text = [text stringByReplacingOccurrencesOfString:token withString:values[token]];
     }
@@ -284,7 +284,7 @@ void YTKACEUploadClip(NSURL *file, NSDictionary *info, BOOL deleteWhenDone) {
         [start setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
         start.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{@"frontendUploadId": uploadID} options:0 error:nil];
         [[NSURLSession.sharedSession dataTaskWithRequest:start
-            completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            completionHandler:^(__unused NSData *data, NSURLResponse *response, NSError *error) {
             NSHTTPURLResponse *http = [response isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)response : nil;
             NSString *uploadURL = [http valueForHTTPHeaderField:@"X-Goog-Upload-URL"];
             YTKACEDownloadLog(identifier, @"scotty start status=%ld url=%d error=%@", (long)http.statusCode,

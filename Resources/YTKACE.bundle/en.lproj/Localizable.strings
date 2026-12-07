@@ -1393,3 +1393,5 @@ Licensed under CC BY-NC-SA 4.0.";
 "{url} is the original video's link. <br> starts a new line." = "{url} is the original video's link. <br> starts a new line.";
 "Add #Shorts" = "Add #Shorts";
 "Adds #Shorts to the title. YouTube makes a Short only from vertical or square clips up to 3 minutes." = "Adds #Shorts to the title. YouTube makes a Short only from vertical or square clips up to 3 minutes.";
+"Compact Miniplayer" = "Compact Miniplayer";
+"The miniplayer stays at its small size in the bottom right corner instead of growing or moving around. Takes effect after restarting YouTube." = "The miniplayer stays at its small size in the bottom right corner instead of growing or moving around. Takes effect after restarting YouTube.";
