@@ -14,10 +14,15 @@ on:
         default: ""
         type: string
       runner:
-        description: macOS runner for packaging (macos-15-intel when the arm64 ones are busy)
+        description: macOS runner, used only when the extensions have to be built
         required: false
-        default: "macos-latest"
+        default: "macos-15-intel"
         type: string
+      rebuild_extensions:
+        description: Build the Live Activity and Safari extensions even if Prebuilt matches
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -30,7 +35,27 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       targets: ${{ steps.targets.outputs.targets }}
+      runner: ${{ steps.runner.outputs.runner }}
     steps:
+      - uses: actions/checkout@v6
+
+      # The extensions need Xcode, so a Mac; everything else runs on Linux.
+      # Prebuilt/ holds the extensions built from the sources it records.
+      - name: Pick the runner
+        id: runner
+        env:
+          REQUESTED: ${{ inputs.runner }}
+          REBUILD: ${{ inputs.rebuild_extensions }}
+        run: |
+          sources="$(bash Scripts/extension-sources.sh)"
+          recorded="$(cat Prebuilt/sources.sha256 2>/dev/null || true)"
+          if [ "$REBUILD" != "true" ] && [ "$sources" = "$recorded" ]; then
+            echo "runner=ubuntu-latest" >> "$GITHUB_OUTPUT"
+          else
+            echo "Extensions changed ($recorded -> $sources); building them on ${REQUESTED:-macos-15-intel}"
+            echo "runner=${REQUESTED:-macos-15-intel}" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Collect IPA bases
         id: targets
         env:
@@ -50,7 +75,7 @@ jobs:
 
   package:
     needs: [build, plan]
-    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    runs-on: ${{ needs.plan.outputs.runner }}
     strategy:
       fail-fast: false
       matrix:
@@ -66,7 +91,14 @@ jobs:
       - uses: levibostian/action-hide-sensitive-inputs@v1
 
       - name: Setup
-        run: brew install ldid dpkg
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            brew install ldid dpkg
+          else
+            sudo curl --fail --location --silent --show-error --output /usr/local/bin/ldid \
+              https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_linux_x86_64
+            sudo chmod +x /usr/local/bin/ldid
+          fi
 
       - name: YouTube
         env:
@@ -91,7 +123,7 @@ jobs:
         run: |
           mkdir deb-root
           dpkg-deb -x packages/*.deb deb-root
-          export LDID="$(brew --prefix)/bin/ldid"
+          export LDID="$(command -v ldid)"
           tweak_version="$(awk '/^Version:/ {print $2}' control)"
           youtube_version="$(python3 - <<'PY'
           import plistlib
@@ -108,17 +140,32 @@ jobs:
           else
             output="YTPRO_${tweak_version}_YouTube_${youtube_version}.ipa"
           fi
-          # Open in YTKACE Safari extension, off until turned on in Settings.
-          bash Scripts/build-safari-extension.sh safari-extension iphoneos
-          # Live Activities are optional: a build problem leaves them out.
-          bash Scripts/build-live-activity.sh live-activity ||
-            echo "::warning::Live Activity build failed; the IPA ships without it"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            # Open in YTKACE Safari extension, off until turned on in Settings.
+            bash Scripts/build-safari-extension.sh safari-extension iphoneos
+            # Live Activities are optional: a build problem leaves them out.
+            bash Scripts/build-live-activity.sh live-activity ||
+              echo "::warning::Live Activity build failed; the IPA ships without it"
+          else
+            cp -R Prebuilt/safari-extension safari-extension
+            cp -R Prebuilt/live-activity live-activity
+          fi
           LIVE_ACTIVITY_DIR=live-activity \
           SAFARI_EXTENSION_APPEX=safari-extension/OpenInYTKACE.appex \
             bash Scripts/sideload-repack.sh YouTube.ipa deb-root/var/jb/Library/MobileSubstrate/DynamicLibraries/YTKACE.dylib "$output"
           bash Tools/verify-artifacts.sh deb-root/var/jb/Library/MobileSubstrate/DynamicLibraries/YTKACE.dylib "$output"
           unzip -l "$output" | grep -q 'PlugIns/OpenInYTKACE.appex/OpenInYTKACE$'
           echo "ipa=$output" >> "$GITHUB_OUTPUT"
+
+      # Fresh extensions, to put in Prebuilt/ with Scripts/extension-sources.sh's hash.
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'macOS'
+        with:
+          name: YTKACE-extensions-${{ matrix.target.label }}
+          path: |
+            live-activity/YTKACELiveActivity.appex
+            live-activity/YTKACELiveActivity.dylib
+            safari-extension/OpenInYTKACE.appex
 
       - uses: actions/upload-artifact@v7
         with:
