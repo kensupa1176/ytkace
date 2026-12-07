@@ -314,3 +314,70 @@ void YTKACEInstallCustomFontHooks(void) {
     YTKACEInstallFontHook(@"preferredFontForTextStyle:compatibleWithTraitCollection:",
                           (IMP)YTKACETraitTextStyleFont, &OriginalTraitTextStyleFont);
 }
+
+// The font list shows every choice in its own face, so the one set now
+// doesn't make them all look alike.
+static UIFont *YTKACEPreviewFont(NSString *family, CGFloat size) {
+    if (family.length == 0) {
+        // Core Text's system font: the UIFont hooks never see it.
+        return (__bridge_transfer UIFont *)CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, size, NULL);
+    }
+    NSArray<NSString *> *faces = [UIFont fontNamesForFamilyName:family];
+    NSString *face = faces.firstObject;
+    for (NSString *name in faces) {
+        if ([name containsString:@"W3"] || [name containsString:@"Regular"] || [name hasSuffix:@"-W4"]) {
+            face = name;
+            break;
+        }
+    }
+    UIFont *font = face != nil ? [UIFont fontWithName:face size:size] : nil;
+    return font ?: (__bridge_transfer UIFont *)CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, size, NULL);
+}
+
+@interface YTKACEFontChoiceController : UITableViewController
+@property(nonatomic, copy) NSArray<NSString *> *titles;
+@property(nonatomic, copy) NSArray<NSString *> *values;
+@property(nonatomic, copy) dispatch_block_t changed;
+@end
+
+@implementation YTKACEFontChoiceController
+
+- (NSInteger)tableView:(__unused UITableView *)tableView numberOfRowsInSection:(__unused NSInteger)section {
+    return (NSInteger)self.titles.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"font"] ?:
+        [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"font"];
+    NSString *family = self.values[(NSUInteger)indexPath.row];
+    cell.textLabel.text = YTKACELocalized(self.titles[(NSUInteger)indexPath.row]);
+    cell.textLabel.font = YTKACEPreviewFont(family, 19.0);
+    cell.detailTextLabel.text = @"あいうえお アイウエオ 永 Aa 123";
+    cell.detailTextLabel.font = YTKACEPreviewFont(family, 15.0);
+    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+    id chosen = YTKACEPreferenceObject(YTKACEFontFamilyKey);
+    NSString *current = [chosen isKindOfClass:NSString.class] ? chosen : @"";
+    cell.accessoryType = [current isEqualToString:family]
+        ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    YTKACESetPreferenceObject(YTKACEFontFamilyKey, self.values[(NSUInteger)indexPath.row]);
+    [tableView reloadData];
+    if (self.changed != nil) self.changed();
+}
+
+@end
+
+UIViewController *YTKACEMakeFontChoiceController(NSString *title, NSArray<NSString *> *titles,
+                                                 NSArray<NSString *> *values, dispatch_block_t changed) {
+    YTKACEFontChoiceController *controller =
+        [[YTKACEFontChoiceController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    controller.title = title;
+    controller.titles = titles;
+    controller.values = values;
+    controller.changed = changed;
+    return controller;
+}

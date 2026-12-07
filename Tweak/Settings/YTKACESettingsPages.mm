@@ -1145,6 +1145,12 @@ willDisplayHeaderView:(UIView *)view
     if ([type isEqualToString:@"controller"]) {
         YTKACEControllerBuilder builder = item[@"builder"];
         controller = builder();
+    } else if ([type isEqualToString:@"picker"] && [item[@"key"] isEqualToString:YTKACEFontFamilyKey]) {
+        __weak typeof(self) weakSelf = self;
+        controller = YTKACEMakeFontChoiceController(item[@"title"], item[@"titles"], item[@"values"], ^{
+            [weakSelf.tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
+            if (weakSelf != nil) YTKACEShowRestartNotice(weakSelf);
+        });
     } else if ([type isEqualToString:@"picker"]) {
         UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
         YTKACEPresentChoiceMenu(self, cell, item[@"title"], item[@"titles"],

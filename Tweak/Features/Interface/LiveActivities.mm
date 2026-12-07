@@ -4,6 +4,7 @@
 #import "../Downloads/DownloadProgressView.h"
 #import "../Downloads/DownloadLog.h"
 #import "../Downloads/DownloadControl.h"
+#import "../Downloads/YTKACEDownloadPlayerController.h"
 
 #import <MediaPlayer/MediaPlayer.h>
 #import <QuartzCore/QuartzCore.h>
@@ -89,17 +90,18 @@ NSString *YTKACELiveActivityTestMessage(void) {
 // YES when the activity is up; a request iOS refused (say, from the
 // background) is tried again on the next change.
 static BOOL YTKACELiveUpdate(NSString *kind, NSString *header, NSString *title, NSString *subtitle,
-                             double progress, double item, BOOL paused, NSInteger done,
-                             NSInteger total, BOOL finished, BOOL playing, NSDate *start,
-                             NSDate *end) {
+                             double progress, double item, BOOL paused, NSInteger skip, double speed,
+                             NSInteger done, NSInteger total, BOOL finished, BOOL playing,
+                             NSDate *start, NSDate *end) {
     Class bridge = YTKACELiveBridge();
     SEL selector = NSSelectorFromString(
-        @"updateKind:header:title:subtitle:progress:item:paused:done:total:finished:playing:start:end:");
+        @"updateKind:header:title:subtitle:progress:item:paused:skip:speed:done:total:finished:playing:start:end:");
     if (![bridge respondsToSelector:selector]) return NO;
     BOOL shown = ((BOOL (*)(id, SEL, NSString *, NSString *, NSString *, NSString *, double, double,
-                            BOOL, NSInteger, NSInteger, BOOL, BOOL, NSDate *, NSDate *))objc_msgSend)(
+                            BOOL, NSInteger, double, NSInteger, NSInteger, BOOL, BOOL, NSDate *,
+                            NSDate *))objc_msgSend)(
         bridge, selector, kind, header ?: @"", title ?: @"", subtitle ?: @"", progress, item, paused,
-        done, total, finished, playing, start, end);
+        skip, speed, done, total, finished, playing, start, end);
     YTKACELiveLogError(bridge);
     return shown;
 }
@@ -170,7 +172,7 @@ static void YTKACEPushDownloadActivity(void) {
         NSString *title = total > 1
             ? [NSString stringWithFormat:YTKACELocalized(@"%lu videos downloaded"), (unsigned long)total]
             : YTKACELocalized(@"Download complete");
-        YTKACELiveUpdate(@"download", name, title, @"", 1.0, -1.0, NO, (NSInteger)total, (NSInteger)total,
+        YTKACELiveUpdate(@"download", name, title, @"", 1.0, -1.0, NO, 0, 0.0, (NSInteger)total, (NSInteger)total,
                          YES, NO, nil, nil);
         YTKACELiveEnd(@"download", 8.0);
         YTKACELiveBatchTotal = 0;
@@ -194,7 +196,7 @@ static void YTKACEPushDownloadActivity(void) {
         ? [NSString stringWithFormat:@"%ld%% · %@", (long)(overall * 100.0), detail]
         : [NSString stringWithFormat:@"%ld%%", (long)(overall * 100.0)];
     if (YTKACELiveUpdate(@"download", header, current[@"title"], subtitle, overall,
-                         batch ? progress : -1.0, paused, (NSInteger)done,
+                         batch ? progress : -1.0, paused, 0, 0.0, (NSInteger)done,
                          (NSInteger)total, NO, NO, nil, nil)) {
         YTKACELiveDownloadShown = YES;
     }
@@ -228,6 +230,99 @@ void YTKACELiveActivityBatch(NSString *name, NSUInteger done, NSUInteger total, 
     });
 }
 
+id YTKACESponsorActiveController(void);
+void YTKACESetYouTubePlaybackRate(double rate);
+double YTKACECurrentPlaybackRate(void);
+
+static double YTKACELivePlayingSpeed;
+static NSInteger YTKACELivePlayingSkip;
+
+static NSInteger YTKACELiveSkipSeconds(void) {
+    double seconds = [NSUserDefaults.standardUserDefaults
+        doubleForKey:@"YTKACE.Preference.Playback.DoubleTapSeconds"];
+    return seconds >= 1.0 ? (NSInteger)llround(seconds) : 10;
+}
+
+// The library player when it's what the Lock Screen shows, else YouTube's.
+static YTKACEDownloadPlaybackSession *YTKACELiveLibrarySession(void) {
+    YTKACEDownloadPlaybackSession *session = YTKACEDownloadPlaybackSession.existingSession;
+    if (session.currentURL == nil) return nil;
+    NSString *title = MPNowPlayingInfoCenter.defaultCenter.nowPlayingInfo[MPMediaItemPropertyTitle];
+    return [title isEqual:session.currentURL.lastPathComponent.stringByDeletingPathExtension] ? session : nil;
+}
+
+static double YTKACELiveCurrentSpeed(void) {
+    YTKACEDownloadPlaybackSession *session = YTKACELiveLibrarySession();
+    double speed = session != nil ? session.playbackRate : YTKACECurrentPlaybackRate();
+    return speed >= 0.25 ? speed : 1.0;
+}
+
+static void YTKACEPollNowPlaying(void);
+
+static void YTKACELivePlaybackAction(NSString *action) {
+    YTKACEDownloadPlaybackSession *session = YTKACELiveLibrarySession();
+    id controller = YTKACESponsorActiveController();
+    if ([action isEqualToString:@"back"] || [action isEqualToString:@"forward"]) {
+        double step = (double)YTKACELiveSkipSeconds() * ([action isEqualToString:@"back"] ? -1.0 : 1.0);
+        if (session != nil) {
+            [session seekBy:step];
+        } else {
+            SEL timeSelector = NSSelectorFromString(@"currentVideoMediaTime");
+            if (![controller respondsToSelector:timeSelector]) return;
+            double target = MAX(0.0, ((double (*)(id, SEL))objc_msgSend)(controller, timeSelector) + step);
+            SEL detailed = NSSelectorFromString(@"didSeekToTime:toleranceBefore:toleranceAfter:");
+            SEL simple = NSSelectorFromString(@"seekToTime:");
+            if ([controller respondsToSelector:detailed]) {
+                ((void (*)(id, SEL, double, double, double))objc_msgSend)(controller, detailed, target, 0.0, 0.0);
+            } else if ([controller respondsToSelector:simple]) {
+                ((void (*)(id, SEL, double))objc_msgSend)(controller, simple, target);
+            }
+        }
+    } else if ([action isEqualToString:@"toggle"]) {
+        if (session != nil) {
+            [session togglePlayback];
+        } else {
+            NSDictionary *info = MPNowPlayingInfoCenter.defaultCenter.nowPlayingInfo;
+            BOOL playing = [info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue] > 0.0;
+            SEL selector = NSSelectorFromString(playing ? @"pause" : @"play");
+            if ([controller respondsToSelector:selector]) {
+                ((void (*)(id, SEL))objc_msgSend)(controller, selector);
+            }
+        }
+    } else if ([action isEqualToString:@"speed"]) {
+        NSArray<NSNumber *> *speeds = @[@1.0, @1.25, @1.5, @1.75, @2.0, @0.5, @0.75];
+        double current = YTKACELiveCurrentSpeed();
+        NSUInteger index = 0;
+        for (NSUInteger i = 0; i < speeds.count; i++) {
+            if (fabs(speeds[i].doubleValue - current) < 0.01) index = i;
+        }
+        double next = speeds[(index + 1) % speeds.count].doubleValue;
+        if (session != nil) {
+            session.playbackRate = (float)next;
+        } else {
+            YTKACESetYouTubePlaybackRate(next);
+        }
+    }
+    YTKACEDownloadLog(@"live-activity", @"playback %@ library=%d", action, session != nil);
+    // Show the change without waiting for the next poll.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        YTKACELivePlayingSpeed = -1.0;
+        YTKACEPollNowPlaying();
+    });
+}
+
+static void YTKACELivePlaybackReceived(__unused CFNotificationCenterRef center, __unused void *observer,
+                                       CFNotificationName name, __unused const void *object,
+                                       __unused CFDictionaryRef userInfo) {
+    NSString *action = [(__bridge NSString *)name pathExtension];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        YTKACELivePlaybackAction(action);
+    });
+}
+
+static char YTKACELivePlaybackObserver;
+
 static void YTKACEPollNowPlaying(void) {
     if (!YTKACEFeatureEnabled(YTKACELivePlayingKey)) {
         if (YTKACELivePlayingShown) YTKACELiveEnd(@"playing", 0.0);
@@ -253,8 +348,13 @@ static void YTKACEPollNowPlaying(void) {
         ? [NSDate dateWithTimeIntervalSinceNow:-elapsed / rate] : nil;
     BOOL moved = (start == nil) != (YTKACELivePlayingStart == nil) ||
         (start != nil && fabs([start timeIntervalSinceDate:YTKACELivePlayingStart]) > 3.0);
+    double speed = YTKACELiveCurrentSpeed();
+    NSInteger skip = YTKACELiveSkipSeconds();
     if (YTKACELivePlayingShown && [title isEqualToString:YTKACELivePlayingTitle] &&
-        playing == YTKACELivePlayingState && !moved) return;
+        playing == YTKACELivePlayingState && !moved &&
+        fabs(speed - YTKACELivePlayingSpeed) < 0.01 && skip == YTKACELivePlayingSkip) return;
+    YTKACELivePlayingSpeed = speed;
+    YTKACELivePlayingSkip = skip;
     YTKACELivePlayingTitle = [title copy];
     YTKACELivePlayingState = playing;
     YTKACELivePlayingStart = start;
@@ -264,7 +364,7 @@ static void YTKACEPollNowPlaying(void) {
         : YTKACELocalized(@"Now Playing");
     NSDate *end = start != nil ? [start dateByAddingTimeInterval:duration / rate] : nil;
     YTKACELivePlayingShown = YTKACELiveUpdate(@"playing", header, title, @"",
-        duration > 0.0 ? elapsed / duration : 0.0, -1.0, NO, 0, 0, NO, playing, start, end);
+        duration > 0.0 ? elapsed / duration : 0.0, -1.0, NO, skip, speed, 0, 0, NO, playing, start, end);
 }
 
 void YTKACELiveActivityDownloadsStopped(void) {
@@ -280,6 +380,14 @@ void YTKACELiveActivityDownloadsStopped(void) {
 static NSTimeInterval YTKACELivePauseStart;
 
 void YTKACEInstallLiveActivities(void) {
+    NSString *prefix = [NSString stringWithFormat:@"%@.ytkace.playback.",
+                        NSBundle.mainBundle.bundleIdentifier ?: @"com.google.ios.youtube"];
+    for (NSString *action in @[@"back", @"forward", @"toggle", @"speed"]) {
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
+            &YTKACELivePlaybackObserver, YTKACELivePlaybackReceived,
+            (__bridge CFStringRef)[prefix stringByAppendingString:action], NULL,
+            CFNotificationSuspensionBehaviorDeliverImmediately);
+    }
     [NSNotificationCenter.defaultCenter addObserverForName:YTKACEDownloadsPauseDidChangeNotification
                                                     object:nil
                                                      queue:NSOperationQueue.mainQueue

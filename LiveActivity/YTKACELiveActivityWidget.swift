@@ -75,6 +75,44 @@ struct YTKACEDownloadButtons: View {
     }
 }
 
+private func skipSymbol(_ base: String, _ seconds: Int) -> String {
+    [5, 10, 15, 30, 45, 60, 75, 90].contains(seconds) ? "\(base).\(seconds)" : base
+}
+
+private func speedText(_ speed: Double) -> String {
+    let text = String(format: "%.2f", speed)
+        .replacingOccurrences(of: #"\.?0+$"#, with: "", options: .regularExpression)
+    return text + "x"
+}
+
+// Skip back, play or pause, skip forward and the speed, for what's playing.
+struct YTKACEPlaybackButtons: View {
+    let state: YTKACEActivityAttributes.ContentState
+
+    var body: some View {
+        let skip = state.skip ?? 10
+        HStack(spacing: 8) {
+            Button(intent: YTKACESkipBackIntent()) {
+                Image(systemName: skipSymbol("gobackward", skip)).frame(maxWidth: .infinity)
+            }
+            Button(intent: YTKACEPlayPauseIntent()) {
+                Image(systemName: state.playing ? "pause.fill" : "play.fill").frame(maxWidth: .infinity)
+            }
+            Button(intent: YTKACESkipForwardIntent()) {
+                Image(systemName: skipSymbol("goforward", skip)).frame(maxWidth: .infinity)
+            }
+            Button(intent: YTKACESpeedIntent()) {
+                Text(speedText(state.speed ?? 1.0))
+                    .font(.subheadline.weight(.bold).monospacedDigit())
+                    .frame(maxWidth: .infinity)
+            }
+        }
+        .buttonStyle(.bordered)
+        .tint(.white)
+        .font(.body.weight(.semibold))
+    }
+}
+
 struct YTKACEProgressRow: View {
     let kind: String
     let state: YTKACEActivityAttributes.ContentState
@@ -141,6 +179,10 @@ struct YTKACELockScreenView: View {
                     YTKACEDownloadButtons(state: state)
                         .padding(.top, 2)
                 }
+                if kind == "playing" {
+                    YTKACEPlaybackButtons(state: state)
+                        .padding(.top, 2)
+                }
             }
         }
         .padding(14)
@@ -184,6 +226,9 @@ struct YTKACELiveActivity: Widget {
                         YTKACEProgressRow(kind: kind, state: state)
                         if kind == "download", !state.finished {
                             YTKACEDownloadButtons(state: state)
+                        }
+                        if kind == "playing" {
+                            YTKACEPlaybackButtons(state: state)
                         }
                     }
                 }

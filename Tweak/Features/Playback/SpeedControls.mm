@@ -479,6 +479,15 @@ double YTKACECurrentPlaybackRate(void) {
     return [YTKACESpeedCoordinator sharedCoordinator].currentRate;
 }
 
+id YTKACESponsorActiveController(void);
+
+// For controls outside the player, like the Live Activity.
+void YTKACESetYouTubePlaybackRate(double rate) {
+    ((void (*)(id, SEL, double))objc_msgSend)([YTKACESpeedCoordinator sharedCoordinator],
+        NSSelectorFromString(@"setRate:"), rate);
+    YTKACEDeliverRate(YTKACESponsorActiveController(), @"setPlaybackRate:", rate);
+}
+
 static IMP YTKACEMaximumOriginal(id receiver, SEL selector) {
     NSString *key = [NSString stringWithFormat:@"%@|%@",
         NSStringFromClass([receiver class]), NSStringFromSelector(selector)];
