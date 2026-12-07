@@ -380,6 +380,9 @@ void YTKACELiveActivityDownloadsStopped(void) {
 static NSTimeInterval YTKACELivePauseStart;
 
 void YTKACEInstallLiveActivities(void) {
+    // iOS runs the Live Activity's buttons in this process and looks their
+    // code up in the bridge, so it's loaded from the start.
+    YTKACELiveBridge();
     NSString *prefix = [NSString stringWithFormat:@"%@.ytkace.playback.",
                         NSBundle.mainBundle.bundleIdentifier ?: @"com.google.ios.youtube"];
     for (NSString *action in @[@"back", @"forward", @"toggle", @"speed"]) {

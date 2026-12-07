@@ -1,13 +1,14 @@
 import AppIntents
 import Foundation
 
-// The Live Activity's buttons run these in the widget extension. YTKACE in
-// YouTube listens for the Darwin notification, named after the app (the
-// extension's id with its last part dropped) so two copies don't control
-// each other.
+// The Live Activity's buttons. As Live Activity intents they run in
+// YouTube's process (the bridge dylib carries them there); YTKACE listens for
+// the Darwin notification, named after the app so two copies don't control
+// each other. Run from the extension, the app's id is the extension's without
+// its last part.
 private func postControl(_ group: String, _ action: String) {
     var parts = (Bundle.main.bundleIdentifier ?? "").split(separator: ".")
-    if parts.count > 1 { parts.removeLast() }
+    if Bundle.main.bundlePath.hasSuffix(".appex"), parts.count > 1 { parts.removeLast() }
     let name = parts.joined(separator: ".") + ".ytkace." + group + "." + action
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
                                          CFNotificationName(name as CFString), nil, nil, true)
@@ -17,7 +18,7 @@ private func postDownloadControl(_ action: String) {
     postControl("downloads", action)
 }
 
-struct YTKACESkipBackIntent: AppIntent {
+struct YTKACESkipBackIntent: LiveActivityIntent {
     static let title: LocalizedStringResource = "Skip Back"
 
     func perform() async throws -> some IntentResult {
@@ -26,7 +27,7 @@ struct YTKACESkipBackIntent: AppIntent {
     }
 }
 
-struct YTKACESkipForwardIntent: AppIntent {
+struct YTKACESkipForwardIntent: LiveActivityIntent {
     static let title: LocalizedStringResource = "Skip Forward"
 
     func perform() async throws -> some IntentResult {
@@ -35,7 +36,7 @@ struct YTKACESkipForwardIntent: AppIntent {
     }
 }
 
-struct YTKACEPlayPauseIntent: AppIntent {
+struct YTKACEPlayPauseIntent: LiveActivityIntent {
     static let title: LocalizedStringResource = "Play or Pause"
 
     func perform() async throws -> some IntentResult {
@@ -44,7 +45,7 @@ struct YTKACEPlayPauseIntent: AppIntent {
     }
 }
 
-struct YTKACESpeedIntent: AppIntent {
+struct YTKACESpeedIntent: LiveActivityIntent {
     static let title: LocalizedStringResource = "Change Speed"
 
     func perform() async throws -> some IntentResult {
@@ -53,7 +54,7 @@ struct YTKACESpeedIntent: AppIntent {
     }
 }
 
-struct YTKACEPauseDownloadsIntent: AppIntent {
+struct YTKACEPauseDownloadsIntent: LiveActivityIntent {
     static let title: LocalizedStringResource = "Pause Downloads"
 
     func perform() async throws -> some IntentResult {
@@ -62,7 +63,7 @@ struct YTKACEPauseDownloadsIntent: AppIntent {
     }
 }
 
-struct YTKACEResumeDownloadsIntent: AppIntent {
+struct YTKACEResumeDownloadsIntent: LiveActivityIntent {
     static let title: LocalizedStringResource = "Resume Downloads"
 
     func perform() async throws -> some IntentResult {
@@ -71,7 +72,7 @@ struct YTKACEResumeDownloadsIntent: AppIntent {
     }
 }
 
-struct YTKACEStopDownloadsIntent: AppIntent {
+struct YTKACEStopDownloadsIntent: LiveActivityIntent {
     static let title: LocalizedStringResource = "Stop Downloads"
 
     func perform() async throws -> some IntentResult {

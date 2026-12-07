@@ -83,6 +83,29 @@ if [[ -n "${LIVE_ACTIVITY_DIR:-}" && -f "$LIVE_ACTIVITY_DIR/YTKACELiveActivity.d
   rm -rf "$EXTENSION"
   cp -R "$LIVE_ACTIVITY_DIR/YTKACELiveActivity.appex" "$EXTENSION"
   cp "$LIVE_ACTIVITY_DIR/YTKACELiveActivity.dylib" "$APP/Frameworks/YTKACELiveActivity.dylib"
+  # The buttons are Live Activity intents, which iOS runs in the app: the app
+  # lists them too (merged into its own App Intents metadata if it has any),
+  # and the bridge dylib carries their code.
+  if [[ -f "$EXTENSION/Metadata.appintents/extract.actionsdata" ]]; then
+    python3 - "$EXTENSION/Metadata.appintents" "$APP/Metadata.appintents" <<'PY'
+import json
+import os
+import shutil
+import sys
+source, target = sys.argv[1], sys.argv[2]
+if not os.path.isdir(target):
+    shutil.copytree(source, target)
+    sys.exit(0)
+path = os.path.join(target, "extract.actionsdata")
+with open(os.path.join(source, "extract.actionsdata"), encoding="utf-8") as handle:
+    ours = json.load(handle)
+with open(path, encoding="utf-8") as handle:
+    theirs = json.load(handle)
+theirs.setdefault("actions", {}).update(ours.get("actions", {}))
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(theirs, handle)
+PY
+  fi
   python3 - "$APP/Info.plist" "$EXTENSION/Info.plist" <<'PY'
 import plistlib
 import sys

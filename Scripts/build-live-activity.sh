@@ -68,6 +68,7 @@ xcrun -sdk iphoneos swiftc -target "$TARGET" -sdk "$SDK_PATH" \
   -parse-as-library -emit-library -O -module-name YTKACELiveActivity \
   -Xlinker -install_name -Xlinker @rpath/YTKACELiveActivity.dylib \
   "$SRC/YTKACEActivityAttributes.swift" "$SRC/YTKACELiveActivityBridge.swift" \
+  "$SRC/YTKACEDownloadIntents.swift" \
   -o "$OUT/YTKACELiveActivity.dylib"
 
 echo "$OUT"
