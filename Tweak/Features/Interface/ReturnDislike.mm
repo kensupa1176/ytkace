@@ -23,6 +23,7 @@ static IMP OriginalRollingSize;
 static IMP OriginalRollingLayout;
 static const CGFloat YTKACEDislikeGap = 4.0;
 static NSCache<NSString *, NSNumber *> *YTKACEDislikeCounts;
+static NSCache<NSString *, NSNumber *> *YTKACELikeCounts;
 static NSMutableDictionary<NSString *, NSHashTable<UIView *> *> *YTKACEDislikeWaiting;
 
 static id YTKACEDislikeGet(id object, NSString *name) {
@@ -559,6 +560,62 @@ static void YTKACEDislikeMetaShow(UIView *dislikeView, NSString *videoID) {
     YTKACEDebugLog(@"ryd", @"meta line not found");
 }
 
+// The bar that shows icons only (YouTube moved the like count to the line
+// under the title there): the counts go under the like and dislike icons.
+static const NSInteger YTKACEIconCountTag = 0x52594943;
+static const void *YTKACEIconCountVideoAssociation = &YTKACEIconCountVideoAssociation;
+
+static void YTKACEIconCountSet(UIView *button, NSString *videoID, NSNumber *count) {
+    if (button == nil) return;
+    UILabel *label = (UILabel *)[button viewWithTag:YTKACEIconCountTag];
+    if (label == nil) {
+        label = [UILabel new];
+        label.tag = YTKACEIconCountTag;
+        label.font = [UIFont systemFontOfSize:10.0 weight:UIFontWeightSemibold];
+        label.textColor = UIColor.secondaryLabelColor;
+        label.textAlignment = NSTextAlignmentCenter;
+        label.userInteractionEnabled = NO;
+        [button addSubview:label];
+    }
+    objc_setAssociatedObject(label, YTKACEIconCountVideoAssociation, videoID, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    label.text = count != nil ? YTKACEDislikeText(count.longLongValue) : @"";
+    // Under the icon, which sits in the middle; it stays there if the button resizes.
+    void (^place)(void) = ^{
+        CGRect bounds = button.bounds;
+        label.frame = CGRectMake(CGRectGetMidX(bounds) - 32.0, CGRectGetMidY(bounds) + 12.0, 64.0, 12.0);
+    };
+    label.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin |
+        UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
+    if (CGRectIsEmpty(button.bounds)) dispatch_async(dispatch_get_main_queue(), place);
+    else place();
+}
+
+static UIView *YTKACEIconBarButton(UIView *member, NSString *identifier) {
+    if ([member.accessibilityIdentifier isEqualToString:identifier]) return member;
+    for (UIView *sibling in member.superview.subviews) {
+        if ([sibling.accessibilityIdentifier isEqualToString:identifier]) return sibling;
+    }
+    return nil;
+}
+
+static void YTKACEIconBarShow(UIView *member, NSString *videoID) {
+    if (videoID.length == 0) return;
+    YTKACEIconCountSet(YTKACEIconBarButton(member, @"id.video.like.button"), videoID,
+                       [YTKACELikeCounts objectForKey:videoID]);
+    YTKACEIconCountSet(YTKACEIconBarButton(member, @"id.video.dislike.button"), videoID,
+                       [YTKACEDislikeCounts objectForKey:videoID]);
+}
+
+// A count left from the last video goes blank until this one's arrives.
+static void YTKACEIconBarForget(UIView *member, NSString *videoID) {
+    for (NSString *identifier in @[@"id.video.like.button", @"id.video.dislike.button"]) {
+        UILabel *label = (UILabel *)[YTKACEIconBarButton(member, identifier) viewWithTag:YTKACEIconCountTag];
+        if (label != nil && ![objc_getAssociatedObject(label, YTKACEIconCountVideoAssociation) isEqual:videoID]) {
+            label.text = @"";
+        }
+    }
+}
+
 static void YTKACEDislikeShow(UIView *dislikeView, NSNumber *count) {
     if (YTKACEWatchDislikeViews == nil) YTKACEWatchDislikeViews = [NSHashTable weakObjectsHashTable];
     [YTKACEWatchDislikeViews addObject:dislikeView];
@@ -567,6 +624,7 @@ static void YTKACEDislikeShow(UIView *dislikeView, NSNumber *count) {
     if (dislikeNode == nil || likeNumber == nil) {
         if (dislikeNode != nil && likeNumber == nil) {
             YTKACEDislikeMetaShow(dislikeView, objc_getAssociatedObject(dislikeView, YTKACEDislikeVideoAssociation));
+            YTKACEIconBarShow(dislikeView, objc_getAssociatedObject(dislikeView, YTKACEDislikeVideoAssociation));
             return;
         }
         YTKACEDebugLog(@"ryd", @"show missing node=%d like=%d", dislikeNode != nil, likeNumber != nil);
@@ -826,6 +884,8 @@ static void YTKACEDislikeFetch(NSString *videoID) {
         completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         id json = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
         id dislikes = [json isKindOfClass:NSDictionary.class] ? json[@"dislikes"] : nil;
+        id likes = [json isKindOfClass:NSDictionary.class] ? json[@"likes"] : nil;
+        if ([likes isKindOfClass:NSNumber.class]) [YTKACELikeCounts setObject:likes forKey:videoID];
         YTKACEDebugLog(@"ryd", @"fetch video=%@ status=%ld dislikes=%@ error=%@", videoID,
                        (long)[(NSHTTPURLResponse *)response statusCode], dislikes, error.localizedDescription ?: @"-");
         if (![dislikes isKindOfClass:NSNumber.class]) return;
@@ -875,7 +935,10 @@ void YTKACEReturnDislikeConsiderView(UIView *view) {
     }
     NSString *videoID = YTKACEDislikeVideoID(view);
     if (videoID.length == 0) return;
-    if (!shorts) YTKACECurrentWatchVideo = [videoID copy];
+    if (!shorts) {
+        YTKACECurrentWatchVideo = [videoID copy];
+        YTKACEIconBarForget(view, videoID);
+    }
     objc_setAssociatedObject(view, YTKACEDislikeVideoAssociation, videoID, OBJC_ASSOCIATION_COPY_NONATOMIC);
     // Shorts: make room right away so the button doesn't pop in after the fetch.
     if (shorts) YTKACEShortsDislikeShow(view, nil);
@@ -883,6 +946,8 @@ void YTKACEReturnDislikeConsiderView(UIView *view) {
     dispatch_once(&once, ^{
         YTKACEDislikeCounts = [NSCache new];
         YTKACEDislikeCounts.countLimit = 200;
+        YTKACELikeCounts = [NSCache new];
+        YTKACELikeCounts.countLimit = 200;
         YTKACEDislikeWaiting = [NSMutableDictionary dictionary];
     });
     NSNumber *cached = [YTKACEDislikeCounts objectForKey:videoID];

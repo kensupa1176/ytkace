@@ -120,8 +120,8 @@ static NSString *YTKACELiveEtaJob;
 // Time left from the pace so far: a playlist from when it started (or
 // resumed), a single download from when it began. Held back until there's
 // enough to go on.
-static NSString *YTKACELiveEstimate(BOOL batch, NSString *job, NSUInteger done,
-                                    NSUInteger total, double progress) {
+static NSTimeInterval YTKACELiveSecondsLeft(BOOL batch, NSString *job, NSUInteger done,
+                                            NSUInteger total, double progress) {
     NSTimeInterval now = NSDate.timeIntervalSinceReferenceDate;
     if (batch ? YTKACELiveEtaStart == 0.0 : ![job isEqual:YTKACELiveEtaJob]) {
         YTKACELiveEtaStart = now;
@@ -132,8 +132,14 @@ static NSString *YTKACELiveEstimate(BOOL batch, NSString *job, NSUInteger done,
     double fraction = span > 0.0
         ? ((batch ? (double)(done - MIN(YTKACELiveEtaStartDone, done)) : 0.0) + progress) / span : 0.0;
     NSTimeInterval elapsed = now - YTKACELiveEtaStart;
-    if (fraction < 0.03 || elapsed < 5.0) return nil;
-    NSTimeInterval left = MAX(0.0, elapsed / fraction - elapsed);
+    if (fraction < 0.03 || elapsed < 5.0) return -1.0;
+    return MAX(0.0, elapsed / fraction - elapsed);
+}
+
+static NSString *YTKACELiveEstimate(BOOL batch, NSString *job, NSUInteger done,
+                                    NSUInteger total, double progress) {
+    NSTimeInterval left = YTKACELiveSecondsLeft(batch, job, done, total, progress);
+    if (left < 0.0) return nil;
     NSString *remaining;
     if (left < 60.0) {
         remaining = YTKACELocalized(@"Less than a minute left");
@@ -200,6 +206,32 @@ static void YTKACEPushDownloadActivity(void) {
                          (NSInteger)total, NO, NO, nil, nil)) {
         YTKACELiveDownloadShown = YES;
     }
+}
+
+NSDictionary *YTKACEDownloadOverview(void) {
+    NSDictionary *current = nil;
+    for (NSDictionary *job in YTKACEDownloadProgressView.sharedView.jobSnapshot) {
+        if (![job[@"failed"] boolValue] && [job[@"progress"] doubleValue] < 1.0 &&
+            ![job[@"stage"] isEqual:YTKACELocalized(@"Cancelled")]) {
+            current = job;
+            break;
+        }
+    }
+    BOOL batch = YTKACELiveBatchActive && YTKACELiveBatchTotal > 1;
+    double progress = current != nil ? MAX(0.0, MIN(1.0, [current[@"progress"] doubleValue])) : 0.0;
+    NSUInteger total = batch ? YTKACELiveBatchTotal : (current != nil ? 1 : 0);
+    NSUInteger done = batch ? MIN(YTKACELiveBatchDone, total) : 0;
+    double overall = batch ? ((double)done + progress) / (double)MAX(total, (NSUInteger)1) : progress;
+    BOOL paused = YTKACEDownloadsPaused();
+    NSTimeInterval left = current != nil && !paused
+        ? YTKACELiveSecondsLeft(batch, current[@"identifier"], done, total, progress) : -1.0;
+    NSMutableDictionary *overview = [@{
+        @"batch": @(batch), @"done": @(done), @"total": @(total), @"progress": @(progress),
+        @"overall": @(overall), @"paused": @(paused), @"left": @(left),
+        @"name": YTKACELiveBatchName ?: @""
+    } mutableCopy];
+    if (current != nil) overview[@"current"] = current;
+    return overview;
 }
 
 // Progress moves many times a second; the activity takes at most one update
@@ -383,6 +415,19 @@ void YTKACEInstallLiveActivities(void) {
     // iOS runs the Live Activity's buttons in this process and looks their
     // code up in the bridge, so it's loaded from the start.
     YTKACELiveBridge();
+    // Activities left by a YouTube that was closed while suspended go now;
+    // closing it while it runs takes them down on the way out.
+    YTKACELiveEnd(@"download", 0.0);
+    YTKACELiveEnd(@"playing", 0.0);
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillTerminateNotification
+                                                    object:nil
+                                                     queue:nil
+                                                usingBlock:^(__unused NSNotification *note) {
+        YTKACELiveEnd(@"download", 0.0);
+        YTKACELiveEnd(@"playing", 0.0);
+        // Ending goes over to iOS on another thread; give it a moment.
+        [NSThread sleepForTimeInterval:0.8];
+    }];
     NSString *prefix = [NSString stringWithFormat:@"%@.ytkace.playback.",
                         NSBundle.mainBundle.bundleIdentifier ?: @"com.google.ios.youtube"];
     for (NSString *action in @[@"back", @"forward", @"toggle", @"speed"]) {

@@ -321,6 +321,13 @@ static void YTKACESavePendingBatch(NSArray<NSDictionary *> *queue, NSUInteger in
 
 // Goes up when everything is stopped; a queue started before then ends.
 static NSUInteger YTKACEPlaylistGeneration;
+static NSArray<NSDictionary *> *YTKACEActiveQueue;
+static NSUInteger YTKACEActiveQueueIndex;
+
+NSArray<NSDictionary *> *YTKACECurrentPlaylistQueue(NSUInteger *index) {
+    if (index != NULL) *index = YTKACEActiveQueueIndex;
+    return YTKACEPlaylistDownloadIsRunning() ? YTKACEActiveQueue : nil;
+}
 
 void YTKACEStopPlaylistDownload(void) {
     YTKACEPlaylistGeneration += 1;
@@ -345,6 +352,8 @@ static void YTKACERunPlaylistQueue(NSArray<NSDictionary *> *queue,
             (unsigned long)index, (unsigned long)queue.count);
         return;
     }
+    YTKACEActiveQueue = queue;
+    YTKACEActiveQueueIndex = index;
     if (index >= queue.count) {
         YTKACESetPlaylistDownloadRunning(NO);
         [NSUserDefaults.standardUserDefaults removeObjectForKey:@"YTKACE.Pending.PlaylistBatch"];

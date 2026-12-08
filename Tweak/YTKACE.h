@@ -46,6 +46,13 @@ void YTKACEToggleShortsPiP(id _Nullable player);
 // The signed-in account, for YouTube requests YTKACE makes itself.
 NSString *_Nullable YTKACEAccountAuthorization(void);
 NSString *_Nullable YTKACEAccountPageID(void);
+// The download in progress and the queue: current (job), batch, done, total,
+// progress, overall, paused, left (seconds, -1 when unknown), name.
+NSDictionary *YTKACEDownloadOverview(void);
+// The playlist being downloaded and the index of the video it is on.
+NSArray<NSDictionary *> *_Nullable YTKACECurrentPlaylistQueue(NSUInteger *_Nullable index);
+void YTKACEInstallDownloadDetails(void);
+void YTKACEPresentDownloadDetails(void);
 // Takes the download Live Activity down after everything was stopped.
 void YTKACELiveActivityDownloadsStopped(void);
 void YTKACEInstallColorThemeHooks(void);

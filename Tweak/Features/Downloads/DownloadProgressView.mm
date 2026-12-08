@@ -596,15 +596,9 @@ NSNotificationName const YTKACEDownloadJobsDidChangeNotification = @"YTKACEDownl
         ![touch.view isDescendantOfView:self.pauseButton];
 }
 
+// A tap opens the download details, which list every download.
 - (void)cycleTapped {
-    if (self.activeIdentifiers.count < 2) return;
-    NSUInteger index = [self.activeIdentifiers indexOfObject:self.visibleIdentifier];
-    NSUInteger nextIndex = index == NSNotFound ? 0 :
-        (index + 1) % self.activeIdentifiers.count;
-    self.visibleIdentifier = self.activeIdentifiers[nextIndex];
-    [self renderItem:self.items[self.visibleIdentifier]];
-    UISelectionFeedbackGenerator *feedback = [UISelectionFeedbackGenerator new];
-    [feedback selectionChanged];
+    YTKACEPresentDownloadDetails();
 }
 
 - (void)cancelTapped {
