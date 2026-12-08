@@ -1395,3 +1395,8 @@ Licensed under CC BY-NC-SA 4.0.";
 "Adds #Shorts to the title. YouTube makes a Short only from vertical or square clips up to 3 minutes." = "Adds #Shorts to the title. YouTube makes a Short only from vertical or square clips up to 3 minutes.";
 "Compact Miniplayer" = "Compact Miniplayer";
 "The miniplayer stays at its small size in the bottom right corner instead of growing or moving around. Takes effect after restarting YouTube." = "The miniplayer stays at its small size in the bottom right corner instead of growing or moving around. Takes effect after restarting YouTube.";
+"Miniplayer Style" = "Miniplayer Style";
+"How a closed video sits above the tabs." = "How a closed video sits above the tabs.";
+"YouTube's Own" = "YouTube's Own";
+"Small, Bottom Right" = "Small, Bottom Right";
+"Bar with Title" = "Bar with Title";
