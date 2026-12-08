@@ -10,6 +10,8 @@ NS_ASSUME_NONNULL_BEGIN
 void YTKACERouteSpeedMenuItem(id _Nullable renderers, id _Nullable actions, UIView *_Nullable view, id _Nullable responder);
 
 FOUNDATION_EXPORT NSString * const YTKACEVersion;
+// The build's time (Japan) and commit, to tell builds apart.
+FOUNDATION_EXPORT NSString * const YTKACEBuild;
 
 void YTKACEInstallAdsHooks(void);
 NSArray *YTKACEFilterAdSections(NSArray *sections);

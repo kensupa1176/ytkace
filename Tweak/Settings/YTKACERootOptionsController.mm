@@ -444,7 +444,8 @@ UIViewController *YTKACEMakeDownloadLogController(void) {
 
     UILabel *version = [[UILabel alloc] initWithFrame:CGRectMake(56.0, 89.0, width - 112.0, 20.0)];
     version.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    version.text = [NSString stringWithFormat:@"v%@", YTKACEVersion];
+    version.text = [NSString stringWithFormat:@"v%@ (%@)", YTKACEVersion,
+        [YTKACEBuild stringByReplacingOccurrencesOfString:@"_" withString:@" "]];
     version.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
     version.textAlignment = NSTextAlignmentCenter;
     version.textColor = UIColor.secondaryLabelColor;

@@ -12,6 +12,10 @@
 #endif
 
 NSString * const YTKACEVersion = @YTKACE_VERSION_STRING;
+#ifndef YTKACE_BUILD_STRING
+#define YTKACE_BUILD_STRING "dev"
+#endif
+NSString * const YTKACEBuild = @YTKACE_BUILD_STRING;
 
 static void YTKACEInstallModules(void) {
     YTKACEInstallSideloadCompatibilityHooks();

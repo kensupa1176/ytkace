@@ -132,6 +132,9 @@ YTKACE_FILES = \
 YTKACE_CFLAGS = -fobjc-arc -Wall -Wextra -Werror=return-type
 YTKACE_CFLAGS += -DYTKACE_COMBINED_SABR=1
 YTKACE_CFLAGS += -DYTKACE_VERSION_STRING=\"$(shell awk '/^Version:/ {print $$2}' $(THEOS_PROJECT_DIR)/control)\"
+# When and from what it was built, shown next to the version (no spaces:
+# the flags go through the shell unquoted).
+YTKACE_CFLAGS += -DYTKACE_BUILD_STRING=\"$(shell TZ=Asia/Tokyo date +%m/%d_%H:%M)_$(shell git -C $(THEOS_PROJECT_DIR) rev-parse --short HEAD 2>/dev/null)\"
 YTKACE_CFLAGS += -Wno-module-import-in-extern-c
 YTKACE_CFLAGS += -I$(THEOS_PROJECT_DIR)/Vendor/FFmpeg/include
 YTKACE_CFLAGS += -I$(THEOS_PROJECT_DIR)/Vendor/DuoKit
