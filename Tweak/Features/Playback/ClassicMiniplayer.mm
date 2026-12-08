@@ -242,8 +242,16 @@ static UIView *YTKACEMiniBarLayerHitTest(UIView *receiver, SEL selector, CGPoint
 
 - (void)attachController:(UIViewController *)controller {
     UIView *miniplayer = YTKACEMiniplayerValue(controller, @"watchFloatingMiniplayerView");
+    if (miniplayer == nil || miniplayer.window == nil) return;
+    // The bar is as wide as the screen, so it goes in the first container
+    // that is, under the branch holding the miniplayer.
+    UIView *branch = miniplayer;
     UIView *host = miniplayer.superview;
-    if (miniplayer == nil || host == nil) return;
+    while (host != nil && CGRectGetWidth(host.bounds) < CGRectGetWidth(miniplayer.window.bounds) * 0.9) {
+        branch = host;
+        host = host.superview;
+    }
+    if (host == nil) return;
     self.controller = controller;
     self.miniplayer = miniplayer;
     if (self.bar == nil) {
@@ -254,7 +262,7 @@ static UIView *YTKACEMiniBarLayerHitTest(UIView *receiver, SEL selector, CGPoint
         [self.bar addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(expandTapped)]];
     }
     if (self.bar.superview != host) {
-        [host insertSubview:self.bar belowSubview:miniplayer];
+        [host insertSubview:self.bar belowSubview:branch];
         // The bar sits beside the miniplayer in its layer, which may only
         // hand touches to the miniplayer.
         Class hostClass = host.class;
@@ -263,8 +271,8 @@ static UIView *YTKACEMiniBarLayerHitTest(UIView *receiver, SEL selector, CGPoint
             YTKACEInstallInstanceHook(NSStringFromClass(hostClass), @"hitTest:withEvent:",
                                       (IMP)YTKACEMiniBarLayerHitTest, &YTKACEOrigLayerHitTest);
         }
-    } else if ([host.subviews indexOfObject:self.bar] > [host.subviews indexOfObject:miniplayer]) {
-        [host insertSubview:self.bar belowSubview:miniplayer];
+    } else if ([host.subviews indexOfObject:self.bar] > [host.subviews indexOfObject:branch]) {
+        [host insertSubview:self.bar belowSubview:branch];
     }
     if (self.link == nil) {
         self.link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick)];
@@ -283,6 +291,8 @@ static UIView *YTKACEMiniBarLayerHitTest(UIView *receiver, SEL selector, CGPoint
         if (miniplayer == nil || !wanted) {
             [self.link invalidate];
             self.link = nil;
+        } else {
+            self.link.preferredFramesPerSecond = 6;
         }
         return;
     }
@@ -290,6 +300,8 @@ static UIView *YTKACEMiniBarLayerHitTest(UIView *receiver, SEL selector, CGPoint
     BOOL small = CGRectGetWidth(video) < CGRectGetWidth(host.bounds) * 0.5;
     CGFloat alpha = miniplayer.hidden ? 0.0 : miniplayer.alpha;
     self.bar.alpha = small ? alpha : 0.0;
+    // Every frame while it shows; a few times a second while it waits.
+    self.link.preferredFramesPerSecond = self.bar.alpha > 0.0 ? 0 : 6;
     if (!small) return;
     CGFloat rightEdge = CGRectGetMaxX(host.bounds) - host.safeAreaInsets.right - YTKACEBarMargin;
     CGRect frame = CGRectMake(CGRectGetMinX(video) - YTKACEBarPadding, CGRectGetMinY(video) - YTKACEBarPadding,
@@ -376,6 +388,17 @@ static UIView *YTKACEMiniBarLayerHitTest(UIView *receiver, SEL selector, CGPoint
 }
 
 static IMP YTKACEOrigMiniplayerDidLayout;
+static IMP YTKACEOrigActivateMiniBar;
+
+static void YTKACEActivateMiniBar(UIViewController *receiver, SEL selector, BOOL activate, BOOL fetch) {
+    ((void (*)(id, SEL, BOOL, BOOL))YTKACEOrigActivateMiniBar)(receiver, selector, activate, fetch);
+    if (YTKACEMiniplayerStyle() != YTKACEMiniplayerBar) return;
+    __weak UIViewController *weakReceiver = receiver;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *controller = weakReceiver;
+        if (controller != nil) [YTKACEMiniBarManager.sharedManager attachController:controller];
+    });
+}
 
 static void YTKACEMiniplayerDidLayout(UIViewController *receiver, SEL selector) {
     if (YTKACEOrigMiniplayerDidLayout != NULL) {
@@ -408,4 +431,6 @@ void YTKACEInstallClassicMiniplayer(void) {
         (IMP)YTKACEWatchLayerToMax, &YTKACEOrigWatchLayerToMax);
     YTKACEInstallInstanceHook(@"YTWatchFloatingMiniplayerViewController", @"viewDidLayoutSubviews",
         (IMP)YTKACEMiniplayerDidLayout, &YTKACEOrigMiniplayerDidLayout);
+    YTKACEInstallInstanceHook(@"YTWatchFloatingMiniplayerViewController", @"activateMiniBar:shouldFetchPlayer:",
+        (IMP)YTKACEActivateMiniBar, &YTKACEOrigActivateMiniBar);
 }
