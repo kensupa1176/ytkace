@@ -789,6 +789,9 @@ static UIViewController *YTKACEReelPlayerAtPoint(UIViewController *controller, C
     SEL playerSelector = NSSelectorFromString(@"player");
     id player = [controller respondsToSelector:playerSelector]
         ? ((id (*)(id, SEL))objc_msgSend)(controller, playerSelector) : nil;
+    YTKACEDownloadLog(@"shorts-pip", @"tapped controller=%@ player=%@",
+        controller != nil ? NSStringFromClass([controller class]) : @"nil",
+        player != nil ? NSStringFromClass([player class]) : @"nil");
     YTKACEToggleShortsPiP(player);
 }
 @end
@@ -815,6 +818,7 @@ static UIButton *YTKACEShortsPiPButton(UIView *host) {
         forControlEvents:UIControlEventTouchUpInside];
     [host addSubview:pip];
     objc_setAssociatedObject(host, YTKACEShortsPiPAssociation, pip, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    YTKACEDownloadLog(@"shorts-pip", @"button made host=%@", NSStringFromClass(host.class));
     return pip;
 }
 

@@ -290,7 +290,7 @@ double YTKACECurrentPlaybackRate(void);
     id pipController = YTKACEPiPIvar(local, "_playerPIPController");
     id ml = YTKACEPiPIvar(pipController, "_pipController");
     if (pipController == nil || ml == nil) {
-        YTKACEDebugLog(@"pip", @"native unavailable local=%@ pip=%@ ml=%@",
+        YTKACEDownloadLog(@"pip", @"native unavailable local=%@ pip=%@ ml=%@",
             local != nil ? NSStringFromClass([local class]) : @"nil",
             pipController != nil ? NSStringFromClass([pipController class]) : @"nil",
             ml != nil ? NSStringFromClass([ml class]) : @"nil");
@@ -308,7 +308,7 @@ double YTKACECurrentPlaybackRate(void);
     if (![avpip isKindOfClass:AVPictureInPictureController.class]) {
         BOOL asked = YTKACEPiPCall(ml, @"activatePiPController");
         avpip = YTKACEPiPIvar(ml, "_pictureInPictureController");
-        YTKACEDebugLog(@"pip", @"native controller missing, activate=%d now=%@ canEnable=%d allowed=%d",
+        YTKACEDownloadLog(@"pip", @"native controller missing, activate=%d now=%@ canEnable=%d allowed=%d",
             asked, avpip != nil ? NSStringFromClass([avpip class]) : @"nil",
             YTKACEPiPBool(pipController, @"canEnablePictureInPicture"),
             YTKACEPiPBool(pipController, @"isPictureInPictureAllowed"));
@@ -320,6 +320,9 @@ double YTKACECurrentPlaybackRate(void);
 }
 
 - (void)startNative:(AVPictureInPictureController *)avpip attempts:(NSInteger)attempts {
+    if (avpip != nil && !avpip.isPictureInPictureActive && attempts <= 0) {
+        YTKACEDownloadLog(@"pip", @"native start gave up possible=%d", avpip.isPictureInPicturePossible);
+    }
     if (avpip == nil || avpip.isPictureInPictureActive || attempts <= 0) return;
     // A controller YouTube just made can say it's ready and still ignore the
     // first start, so keep asking until it opens.
@@ -567,7 +570,10 @@ static BOOL YTKACEPiPStopping;
 
 // A Short's PiP button: YouTube's own PiP for that Short's player.
 void YTKACEToggleShortsPiP(id player) {
-    if (!YTKACEFeatureEnabled(YTKACEPiPKey)) return;
+    if (!YTKACEFeatureEnabled(YTKACEPiPKey)) {
+        YTKACEDownloadLog(@"shorts-pip", @"PiP is off in settings");
+        return;
+    }
     YTKACEPiPCoordinator *coordinator = YTKACEPiPCoordinator.sharedCoordinator;
     YTKACEPiPUserStartUntil = CFAbsoluteTimeGetCurrent() + 4.0;
     if (coordinator.nativeController.isPictureInPictureActive) {
@@ -576,8 +582,9 @@ void YTKACEToggleShortsPiP(id player) {
     }
     if (player == nil || ![AVPictureInPictureController isPictureInPictureSupported] ||
         ![coordinator startNativePiPForPlayer:player]) {
-        YTKACEDebugLog(@"pip", @"shorts pip unavailable player=%@",
-            player != nil ? NSStringFromClass([player class]) : @"nil");
+        YTKACEDownloadLog(@"shorts-pip", @"unavailable player=%@ supported=%d",
+            player != nil ? NSStringFromClass([player class]) : @"nil",
+            [AVPictureInPictureController isPictureInPictureSupported]);
         YTKACEShowNotice(YTKACELocalized(@"PiP isn't available for this Short."));
     }
 }
