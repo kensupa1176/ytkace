@@ -2,6 +2,7 @@
 #import "DownloadLog.h"
 #import "../../Runtime/Preferences.h"
 
+#import <CoreText/CoreText.h>
 #include <zlib.h>
 
 static NSString * const YTKACEBackupErrorDomain = @"YTKACEBackup";
@@ -448,6 +449,17 @@ static NSArray<NSDictionary *> *YTKACEBackupEntries(BOOL includeDownloads, NSErr
     NSMutableArray<NSDictionary *> *entries = [NSMutableArray arrayWithObject:@{
         @"url": settingsURL, @"name": @"SettingsBackup.plist"
     }];
+    // Files the settings point at: the background picture and imported fonts.
+    NSURL *background = [root URLByAppendingPathComponent:@"Background.jpg"];
+    if ([manager fileExistsAtPath:background.path]) {
+        [entries addObject:@{@"url": background, @"name": @"Assets/Background.jpg"}];
+    }
+    NSURL *fonts = [root URLByAppendingPathComponent:@"Fonts" isDirectory:YES];
+    for (NSURL *font in [manager contentsOfDirectoryAtURL:fonts includingPropertiesForKeys:nil
+                                                  options:NSDirectoryEnumerationSkipsHiddenFiles error:nil]) {
+        [entries addObject:@{@"url": font,
+                             @"name": [@"Assets/Fonts" stringByAppendingPathComponent:font.lastPathComponent]}];
+    }
     if (!includeDownloads) return entries;
     NSURL *downloads = [root URLByAppendingPathComponent:@"Downloads" isDirectory:YES];
     NSDirectoryEnumerator<NSURL *> *items = [manager enumeratorAtURL:downloads
@@ -562,7 +574,7 @@ static BOOL YTKACEExtractStoredZip(NSURL *URL, NSURL *destination, NSError **err
         }
         NSString *clean = name.stringByStandardizingPath;
         BOOL allowed = [clean isEqualToString:@"SettingsBackup.plist"] ||
-            [clean hasPrefix:@"Downloads/"];
+            [clean hasPrefix:@"Downloads/"] || [clean hasPrefix:@"Assets/"];
         if (!allowed || [clean isEqualToString:@".."] ||
             [clean hasPrefix:@"/"] || [clean containsString:@"../"]) {
             if (error != NULL) *error = YTKACEBackupError(10, @"The backup contains an unsafe path");
@@ -656,6 +668,38 @@ static void YTKACERestoreDownloads(NSURL *source, NSURL *destination) {
     }
 }
 
+// The background picture and the imported fonts go back where YTKACE keeps
+// them; the fonts are registered so they can be used without a restart.
+static void YTKACERestoreAssets(NSURL *assets) {
+    NSFileManager *manager = NSFileManager.defaultManager;
+    NSURL *root = YTKACEApplicationSupportDirectory();
+    NSURL *background = [assets URLByAppendingPathComponent:@"Background.jpg"];
+    BOOL restoredBackground = NO;
+    if ([manager fileExistsAtPath:background.path]) {
+        NSURL *target = [root URLByAppendingPathComponent:@"Background.jpg"];
+        [manager removeItemAtURL:target error:nil];
+        restoredBackground = [manager copyItemAtURL:background toURL:target error:nil];
+    }
+    NSURL *fonts = [assets URLByAppendingPathComponent:@"Fonts" isDirectory:YES];
+    NSURL *fontsTarget = [root URLByAppendingPathComponent:@"Fonts" isDirectory:YES];
+    NSUInteger restoredFonts = 0;
+    for (NSURL *font in [manager contentsOfDirectoryAtURL:fonts includingPropertiesForKeys:nil
+                                                  options:NSDirectoryEnumerationSkipsHiddenFiles error:nil]) {
+        [manager createDirectoryAtURL:fontsTarget withIntermediateDirectories:YES attributes:nil error:nil];
+        NSURL *target = [fontsTarget URLByAppendingPathComponent:font.lastPathComponent];
+        if ([manager fileExistsAtPath:target.path]) {
+            CTFontManagerUnregisterFontsForURL((__bridge CFURLRef)target, kCTFontManagerScopeProcess, NULL);
+            [manager removeItemAtURL:target error:nil];
+        }
+        if ([manager copyItemAtURL:font toURL:target error:nil]) {
+            CTFontManagerRegisterFontsForURL((__bridge CFURLRef)target, kCTFontManagerScopeProcess, NULL);
+            restoredFonts++;
+        }
+    }
+    YTKACEDownloadLog(@"backup", @"restored background=%d fonts=%lu", restoredBackground,
+                      (unsigned long)restoredFonts);
+}
+
 @implementation YTKACEBackupManager
 
 + (void)createBackupWithCompletion:(YTKACEBackupCreationCompletion)completion {
@@ -724,6 +768,7 @@ static void YTKACERestoreDownloads(NSURL *source, NSURL *destination) {
             NSDictionary *settings = [NSDictionary dictionaryWithContentsOfURL:
                 [temporary URLByAppendingPathComponent:@"SettingsBackup.plist"]];
             YTKACEApplyBackupSettings(settings);
+            YTKACERestoreAssets([temporary URLByAppendingPathComponent:@"Assets" isDirectory:YES]);
         }
         [manager removeItemAtURL:temporary error:nil];
         dispatch_async(dispatch_get_main_queue(), ^{
