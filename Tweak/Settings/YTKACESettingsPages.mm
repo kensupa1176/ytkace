@@ -1396,7 +1396,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     if (_backupRunning) return;
     __weak YTKACEOptionsController *weakSelf = self;
     YTKACEPresentChoiceMenu(self, self.view, YTKACELocalized(@"Create Backup"),
-        @[YTKACELocalized(@"Everything"), YTKACELocalized(@"Settings Only")],
+        @[YTKACELocalized(@"Everything: settings and downloaded videos"),
+          YTKACELocalized(@"Settings only: no downloaded videos")],
         @[@"Everything", @"Settings"],
         @"YTKACEBackupType", 0, ^(NSUInteger index) {
             dispatch_async(dispatch_get_main_queue(), ^{

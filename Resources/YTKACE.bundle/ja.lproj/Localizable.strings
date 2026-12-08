@@ -1383,3 +1383,5 @@ CC BY-NC-SA 4.0 でライセンスされています。";
 "YouTube's Own" = "YouTube 標準";
 "Small, Bottom Right" = "小さく右下";
 "Bar with Title" = "横長バー（タイトル付き・昔の形）";
+"Everything: settings and downloaded videos" = "すべて（設定＋ダウンロードした動画）";
+"Settings only: no downloaded videos" = "設定だけ（動画は入れない・すぐ終わる）";
