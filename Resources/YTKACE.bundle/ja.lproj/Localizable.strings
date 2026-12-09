@@ -1407,3 +1407,5 @@ CC BY-NC-SA 4.0 でライセンスされています。";
 "%@ (%ldh %ldm)" = "%@（あと%ld時間%ld分）";
 "%@ (%ld min)" = "%@（あと%ld分）";
 "and %lu more" = "ほか %lu本";
+"Diagnostic Log" = "動作ログを見る";
+"What YTPRO recorded. Copy it and send it when something doesn't work." = "YTPRO の動作の記録です。うまく動かないとき、コピーして送ってください。";

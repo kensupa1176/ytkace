@@ -2520,6 +2520,11 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
             YTKACEToggleDetail(@"Now Playing Live Activity",
                 @"Show the playing video on the Lock Screen and in the Dynamic Island.",
                 @"YTKACE.Preference.LiveActivity.NowPlaying"),
+            YTKACEActionDetail(@"Diagnostic Log",
+                               @"What YTPRO recorded. Copy it and send it when something doesn't work.",
+                               ^(UIViewController *controller) {
+                [controller.navigationController pushViewController:YTKACEMakeDownloadLogController() animated:YES];
+            }),
             YTKACEActionDetail(@"Test Live Activity", @"Shows a sample and tells you if iOS refused it.",
                                ^(UIViewController *controller) {
                 UIAlertController *alert = [UIAlertController

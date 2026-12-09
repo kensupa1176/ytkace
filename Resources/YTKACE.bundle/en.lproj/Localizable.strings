@@ -1418,3 +1418,5 @@ Licensed under CC BY-NC-SA 4.0.";
 "%@ (%ldh %ldm)" = "%@ (%ldh %ldm)";
 "%@ (%ld min)" = "%@ (%ld min)";
 "and %lu more" = "and %lu more";
+"Diagnostic Log" = "Diagnostic Log";
+"What YTPRO recorded. Copy it and send it when something doesn't work." = "What YTPRO recorded. Copy it and send it when something doesn't work.";
