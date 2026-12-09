@@ -281,6 +281,26 @@ static void YTKACEInstallFontHook(NSString *selector, IMP replacement, IMP *orig
     YTKACEInstallClassHook(@"UIFont", selector, replacement, original);
 }
 
+// A font picked from the ones installed on the iPhone is an app's to use only
+// after it asks, which a new install with restored settings hasn't. Asking
+// makes it usable from the next launch; if the iPhone doesn't have it (a
+// font file that wasn't in the backup), say how to bring it back.
+static void YTKACERequestMissingFont(NSString *family) {
+    UIFontDescriptor *descriptor = [UIFontDescriptor fontDescriptorWithFontAttributes:@{
+        UIFontDescriptorFamilyAttribute: family}];
+    CTFontManagerRequestFonts((__bridge CFArrayRef)@[descriptor], ^(CFArrayRef unresolved) {
+        BOOL found = (unresolved == NULL || CFArrayGetCount(unresolved) == 0) &&
+            [UIFont fontNamesForFamilyName:family].count != 0;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            YTKACEShowNotice([NSString stringWithFormat:found
+                ? YTKACELocalized(@"The font %@ can be used now. Open YouTube again to see it.")
+                : YTKACELocalized(@"The font %@ isn't on this iPhone. Add it again in Appearance with Import Font File."),
+                family]);
+        });
+    });
+}
+
 void YTKACEInstallCustomFontHooks(void) {
     for (NSURL *URL in YTKACEFontFiles()) {
         CTFontManagerRegisterFontsForURL((__bridge CFURLRef)URL,
@@ -289,7 +309,10 @@ void YTKACEInstallCustomFontHooks(void) {
     id family = YTKACEPreferenceObject(YTKACEFontFamilyKey);
     if (![family isKindOfClass:NSString.class] || [family length] == 0) return;
     NSArray<NSDictionary *> *faces = YTKACELoadFontFaces(family);
-    if (faces.count == 0) return;
+    if (faces.count == 0) {
+        YTKACERequestMissingFont(family);
+        return;
+    }
     double scale = [YTKACEPreferenceObject(YTKACEFontScaleKey) doubleValue];
     YTKACEFontScale = scale >= 50.0 && scale <= 200.0 ? (CGFloat)(scale / 100.0) : 1.0;
     YTKACEFontFaces = faces;

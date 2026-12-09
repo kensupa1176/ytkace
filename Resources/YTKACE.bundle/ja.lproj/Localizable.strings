@@ -1409,3 +1409,5 @@ CC BY-NC-SA 4.0 でライセンスされています。";
 "and %lu more" = "ほか %lu本";
 "Diagnostic Log" = "動作ログを見る";
 "What YTPRO recorded. Copy it and send it when something doesn't work." = "YTPRO の動作の記録です。うまく動かないとき、コピーして送ってください。";
+"The font %@ can be used now. Open YouTube again to see it." = "フォント「%@」を使えるようにしました。YouTube を開き直すと反映されます。";
+"The font %@ isn't on this iPhone. Add it again in Appearance with Import Font File." = "フォント「%@」がこの YTPRO にありません。設定 → 見た目 →「フォントファイルを追加」で追加し直してください。";

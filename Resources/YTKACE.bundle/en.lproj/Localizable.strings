@@ -1420,3 +1420,5 @@ Licensed under CC BY-NC-SA 4.0.";
 "and %lu more" = "and %lu more";
 "Diagnostic Log" = "Diagnostic Log";
 "What YTPRO recorded. Copy it and send it when something doesn't work." = "What YTPRO recorded. Copy it and send it when something doesn't work.";
+"The font %@ can be used now. Open YouTube again to see it." = "The font %@ can be used now. Open YouTube again to see it.";
+"The font %@ isn't on this iPhone. Add it again in Appearance with Import Font File." = "The font %@ isn't on this iPhone. Add it again in Appearance with Import Font File.";
