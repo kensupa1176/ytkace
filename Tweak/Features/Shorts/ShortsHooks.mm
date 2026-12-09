@@ -772,25 +772,34 @@ static UIViewController *YTKACEReelPlayerAtPoint(UIViewController *controller, C
         showShortsDownloadMenuFromView:sender];
 }
 - (void)pipTapped:(UIButton *)sender {
-    Class reel = NSClassFromString(@"YTReelPlayerViewController");
-    id controller = nil;
-    for (UIResponder *responder = sender; responder != nil; responder = responder.nextResponder) {
-        if (reel != Nil && [responder isKindOfClass:reel]) {
-            controller = responder;
-            break;
+    // The Short's player belongs to the controller of the reel the button
+    // sits on (YTReelContainerViewController's player); take the first one
+    // up the chain that has a player view controller.
+    id owner = nil;
+    id player = nil;
+    for (UIResponder *responder = sender; responder != nil && player == nil; responder = responder.nextResponder) {
+        for (NSString *name in @[@"player", @"playerViewController"]) {
+            SEL selector = NSSelectorFromString(name);
+            if (![responder respondsToSelector:selector]) continue;
+            id candidate = ((id (*)(id, SEL))objc_msgSend)(responder, selector);
+            if ([NSStringFromClass([candidate class]) containsString:@"PlayerViewController"]) {
+                owner = responder;
+                player = candidate;
+                break;
+            }
         }
     }
     UIWindow *window = sender.window;
-    if (controller == nil && window != nil) {
+    if (player == nil && window != nil) {
         CGPoint point = [sender convertPoint:CGPointMake(CGRectGetMidX(sender.bounds),
                                                          CGRectGetMidY(sender.bounds)) toView:window];
-        controller = YTKACEReelPlayerAtPoint(window.rootViewController, point, window, 0);
+        owner = YTKACEReelPlayerAtPoint(window.rootViewController, point, window, 0);
+        SEL playerSelector = NSSelectorFromString(@"player");
+        player = [owner respondsToSelector:playerSelector]
+            ? ((id (*)(id, SEL))objc_msgSend)(owner, playerSelector) : nil;
     }
-    SEL playerSelector = NSSelectorFromString(@"player");
-    id player = [controller respondsToSelector:playerSelector]
-        ? ((id (*)(id, SEL))objc_msgSend)(controller, playerSelector) : nil;
     YTKACEDownloadLog(@"shorts-pip", @"tapped controller=%@ player=%@",
-        controller != nil ? NSStringFromClass([controller class]) : @"nil",
+        owner != nil ? NSStringFromClass([owner class]) : @"nil",
         player != nil ? NSStringFromClass([player class]) : @"nil");
     YTKACEToggleShortsPiP(player);
 }
