@@ -15,6 +15,19 @@ FOUNDATION_EXPORT void YTKACEFFmpegCancelConversion(NSString *identifier);
              audioURL:(NSURL *)audioURL
             outputURL:(NSURL *)outputURL
            completion:(YTKACEFFmpegCompletion)completion;
+// Download a Range: keep start to end (seconds of the video's own time), cut
+// exactly without re-encoding, starting the file at zero.
++ (void)remuxAudioURL:(NSURL *)audioURL
+            outputURL:(NSURL *)outputURL
+            startTime:(NSTimeInterval)startTime
+              endTime:(NSTimeInterval)endTime
+           completion:(YTKACEFFmpegCompletion)completion;
++ (void)remuxVideoURL:(NSURL *)videoURL
+             audioURL:(NSURL *)audioURL
+            outputURL:(NSURL *)outputURL
+            startTime:(NSTimeInterval)startTime
+              endTime:(NSTimeInterval)endTime
+           completion:(YTKACEFFmpegCompletion)completion;
 + (void)normalizeMediaURL:(NSURL *)mediaURL
                 outputURL:(NSURL *)outputURL
                completion:(YTKACEFFmpegCompletion)completion;

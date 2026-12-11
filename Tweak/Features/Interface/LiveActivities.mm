@@ -283,10 +283,47 @@ static YTKACEDownloadPlaybackSession *YTKACELiveLibrarySession(void) {
     return [title isEqual:session.currentURL.lastPathComponent.stringByDeletingPathExtension] ? session : nil;
 }
 
+// A speed just set from the activity. YouTube's player reports the new rate
+// a moment later, and showing what it reports meanwhile put the old speed back
+// on the activity, so the chosen one is shown for a few seconds.
+static double YTKACELivePendingSpeed;
+static NSTimeInterval YTKACELivePendingUntil;
+// What the speed was before tapping it took it back to 1x.
+static double YTKACELiveSpeedBeforeReset;
+
 static double YTKACELiveCurrentSpeed(void) {
     YTKACEDownloadPlaybackSession *session = YTKACELiveLibrarySession();
     double speed = session != nil ? session.playbackRate : YTKACECurrentPlaybackRate();
-    return speed >= 0.25 ? speed : 1.0;
+    if (speed < 0.25) speed = 1.0;
+    if (YTKACELivePendingSpeed > 0.0) {
+        if (NSDate.timeIntervalSinceReferenceDate < YTKACELivePendingUntil) return YTKACELivePendingSpeed;
+        YTKACELivePendingSpeed = 0.0;
+    }
+    return speed;
+}
+
+// − and + step through the speeds YouTube's menu has; tapping the speed goes
+// to 1x, and from 1x back to the speed before.
+static double YTKACELiveNextSpeed(double current, NSString *action) {
+    NSArray<NSNumber *> *speeds = @[@0.25, @0.5, @0.75, @1.0, @1.25, @1.5, @1.75, @2.0,
+                                    @2.5, @3.0, @3.5, @4.0, @4.5, @5.0];
+    if ([action isEqualToString:@"faster"]) {
+        for (NSNumber *speed in speeds) {
+            if (speed.doubleValue > current + 0.01) return speed.doubleValue;
+        }
+        return speeds.lastObject.doubleValue;
+    }
+    if ([action isEqualToString:@"slower"]) {
+        for (NSNumber *speed in speeds.reverseObjectEnumerator) {
+            if (speed.doubleValue < current - 0.01) return speed.doubleValue;
+        }
+        return speeds.firstObject.doubleValue;
+    }
+    if (fabs(current - 1.0) >= 0.01) {
+        YTKACELiveSpeedBeforeReset = current;
+        return 1.0;
+    }
+    return YTKACELiveSpeedBeforeReset >= 0.25 ? YTKACELiveSpeedBeforeReset : 1.5;
 }
 
 static void YTKACEPollNowPlaying(void);
@@ -321,19 +358,19 @@ static void YTKACELivePlaybackAction(NSString *action) {
                 ((void (*)(id, SEL))objc_msgSend)(controller, selector);
             }
         }
-    } else if ([action isEqualToString:@"speed"]) {
-        NSArray<NSNumber *> *speeds = @[@1.0, @1.25, @1.5, @1.75, @2.0, @0.5, @0.75];
-        double current = YTKACELiveCurrentSpeed();
-        NSUInteger index = 0;
-        for (NSUInteger i = 0; i < speeds.count; i++) {
-            if (fabs(speeds[i].doubleValue - current) < 0.01) index = i;
-        }
-        double next = speeds[(index + 1) % speeds.count].doubleValue;
+    } else if ([action isEqualToString:@"speed"] || [action isEqualToString:@"slower"] ||
+               [action isEqualToString:@"faster"]) {
+        double next = YTKACELiveNextSpeed(YTKACELiveCurrentSpeed(), action);
         if (session != nil) {
             session.playbackRate = (float)next;
         } else {
             YTKACESetYouTubePlaybackRate(next);
         }
+        YTKACELivePendingSpeed = next;
+        YTKACELivePendingUntil = NSDate.timeIntervalSinceReferenceDate + 2.5;
+        // The new speed goes up now, not after the next poll.
+        YTKACELivePlayingSpeed = -1.0;
+        YTKACEPollNowPlaying();
     }
     YTKACEDownloadLog(@"live-activity", @"playback %@ library=%d", action, session != nil);
     // Show the change without waiting for the next poll.
@@ -430,7 +467,7 @@ void YTKACEInstallLiveActivities(void) {
     }];
     NSString *prefix = [NSString stringWithFormat:@"%@.ytkace.playback.",
                         NSBundle.mainBundle.bundleIdentifier ?: @"com.google.ios.youtube"];
-    for (NSString *action in @[@"back", @"forward", @"toggle", @"speed"]) {
+    for (NSString *action in @[@"back", @"forward", @"toggle", @"speed", @"slower", @"faster"]) {
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
             &YTKACELivePlaybackObserver, YTKACELivePlaybackReceived,
             (__bridge CFStringRef)[prefix stringByAppendingString:action], NULL,

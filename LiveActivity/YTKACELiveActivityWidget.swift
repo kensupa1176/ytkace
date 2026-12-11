@@ -85,31 +85,64 @@ private func speedText(_ speed: Double) -> String {
     return text + "x"
 }
 
-// Skip back, play or pause, skip forward and the speed, for what's playing.
+// Skip back, play or pause, skip forward, and the speed with − and + on
+// each side of it (tapping the speed goes to 1x and back), for what's playing.
 struct YTKACEPlaybackButtons: View {
     let state: YTKACEActivityAttributes.ContentState
 
     var body: some View {
         let skip = state.skip ?? 10
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Button(intent: YTKACESkipBackIntent()) {
                 Image(systemName: skipSymbol("gobackward", skip)).frame(maxWidth: .infinity)
             }
+            .buttonStyle(.bordered)
             Button(intent: YTKACEPlayPauseIntent()) {
                 Image(systemName: state.playing ? "pause.fill" : "play.fill").frame(maxWidth: .infinity)
             }
+            .buttonStyle(.bordered)
             Button(intent: YTKACESkipForwardIntent()) {
                 Image(systemName: skipSymbol("goforward", skip)).frame(maxWidth: .infinity)
             }
-            Button(intent: YTKACESpeedIntent()) {
-                Text(speedText(state.speed ?? 1.0))
-                    .font(.subheadline.weight(.bold).monospacedDigit())
-                    .frame(maxWidth: .infinity)
-            }
+            .buttonStyle(.bordered)
+            YTKACESpeedControl(speed: state.speed ?? 1.0)
+                .layoutPriority(1)
         }
-        .buttonStyle(.bordered)
         .tint(.white)
         .font(.body.weight(.semibold))
+    }
+}
+
+struct YTKACESpeedControl: View {
+    let speed: Double
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button(intent: YTKACESlowerIntent()) {
+                Image(systemName: "minus")
+                    .font(.footnote.weight(.bold))
+                    .frame(width: 26, height: 30)
+                    .contentShape(Rectangle())
+            }
+            Button(intent: YTKACESpeedIntent()) {
+                Text(speedText(speed))
+                    .font(.footnote.weight(.bold).monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .frame(minWidth: 34, minHeight: 30)
+                    .contentShape(Rectangle())
+            }
+            Button(intent: YTKACEFasterIntent()) {
+                Image(systemName: "plus")
+                    .font(.footnote.weight(.bold))
+                    .frame(width: 26, height: 30)
+                    .contentShape(Rectangle())
+            }
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.white)
+        .padding(.horizontal, 2)
+        .background(Capsule().fill(Color.white.opacity(0.16)))
     }
 }
 

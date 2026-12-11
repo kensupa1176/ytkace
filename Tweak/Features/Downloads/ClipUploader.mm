@@ -6,7 +6,6 @@
 #import "../../Runtime/Localization.h"
 #import "../../UI/Notice.h"
 
-#import <AVFoundation/AVFoundation.h>
 #import <UIKit/UIKit.h>
 
 // Uploads go the way YouTube's own app uploads: the file to Scotty
@@ -40,55 +39,6 @@ NSString *YTKACEClipTimeText(NSTimeInterval seconds) {
     long total = lround(MAX(0.0, seconds));
     if (total >= 3600) return [NSString stringWithFormat:@"%ld:%02ld:%02ld", total / 3600, total / 60 % 60, total % 60];
     return [NSString stringWithFormat:@"%ld:%02ld", total / 60, total % 60];
-}
-
-static NSError *YTKACEClipError(NSString *message) {
-    return [NSError errorWithDomain:@"YTKACEClip" code:1
-                           userInfo:@{NSLocalizedDescriptionKey: message ?: @"failed"}];
-}
-
-void YTKACETrimMedia(NSURL *source, NSTimeInterval start, NSTimeInterval end, NSString *extension,
-                     void (^progress)(double fraction),
-                     void (^completion)(NSURL *trimmed, NSError *error)) {
-    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:source options:nil];
-    BOOL audio = [extension.lowercaseString isEqualToString:@"m4a"];
-    // Passthrough keeps the quality and is quick; the cut lands on the
-    // nearest frames the file allows.
-    AVAssetExportSession *session = [AVAssetExportSession exportSessionWithAsset:asset
-        presetName:AVAssetExportPresetPassthrough];
-    NSURL *output = [source.URLByDeletingLastPathComponent URLByAppendingPathComponent:
-        [@"clip." stringByAppendingString:extension]];
-    [NSFileManager.defaultManager removeItemAtURL:output error:nil];
-    if (session == nil) {
-        completion(nil, YTKACEClipError(@"This file can't be cut."));
-        return;
-    }
-    session.outputURL = output;
-    session.outputFileType = audio ? AVFileTypeAppleM4A : AVFileTypeMPEG4;
-    session.shouldOptimizeForNetworkUse = YES;
-    double duration = CMTimeGetSeconds(asset.duration);
-    double stop = isfinite(duration) && duration > 0.0 ? MIN(end, duration) : end;
-    session.timeRange = CMTimeRangeFromTimeToTime(CMTimeMakeWithSeconds(start, 600),
-                                                  CMTimeMakeWithSeconds(stop, 600));
-    NSTimer *timer = nil;
-    if (progress != nil) {
-        __weak AVAssetExportSession *weakSession = session;
-        timer = [NSTimer timerWithTimeInterval:0.3 repeats:YES block:^(__unused NSTimer *t) {
-            progress(weakSession.progress);
-        }];
-        [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
-    }
-    [session exportAsynchronouslyWithCompletionHandler:^{
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [timer invalidate];
-            if (session.status == AVAssetExportSessionStatusCompleted) {
-                [NSFileManager.defaultManager removeItemAtURL:source error:nil];
-                completion(output, nil);
-            } else {
-                completion(nil, session.error ?: YTKACEClipError(@"export failed"));
-            }
-        });
-    }];
 }
 
 BOOL YTKACEClipUploadsActive(void) {

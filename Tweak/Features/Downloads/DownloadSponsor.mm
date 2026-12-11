@@ -35,11 +35,14 @@ static NSDictionary *YTKACEReadSponsorRecord(NSURL *fileURL) {
 }
 
 static void YTKACEWriteSponsorRecord(NSURL *fileURL, NSString *videoID,
-                                     NSString *author, NSArray *segments) {
+                                     NSString *author, NSArray *segments,
+                                     NSArray<NSNumber *> *clip) {
     const char *path = fileURL.fileSystemRepresentation;
     if (path == NULL || videoID.length == 0) return;
     NSMutableDictionary *record = [@{@"id": videoID, @"segments": segments ?: @[]} mutableCopy];
     if (author.length != 0) record[@"author"] = author;
+    // A Download a Range file: the part of the video it holds, in seconds.
+    if (clip.count == 2) record[@"clip"] = clip;
     NSData *data = [NSJSONSerialization dataWithJSONObject:record options:0 error:nil];
     if (data.length == 0) return;
     setxattr(path, YTKACESponsorAttribute, data.bytes, data.length, 0, 0);
@@ -67,16 +70,50 @@ static NSArray *YTKACEValidSegments(id value) {
     return segments;
 }
 
+// The record's range, when the file holds only part of the video.
+static NSArray<NSNumber *> *YTKACESponsorRecordClip(NSDictionary *record) {
+    NSArray *clip = [record[@"clip"] isKindOfClass:NSArray.class] ? record[@"clip"] : nil;
+    if (clip.count != 2 || ![clip[0] isKindOfClass:NSNumber.class] ||
+        ![clip[1] isKindOfClass:NSNumber.class] || [clip[1] doubleValue] <= [clip[0] doubleValue]) {
+        return nil;
+    }
+    return clip;
+}
+
+// Segments in the file's own time: for a range, those inside it, moved so
+// the range starts at zero.
+static NSArray *YTKACESegmentsForFile(id segments, NSArray<NSNumber *> *clip) {
+    NSArray *valid = YTKACEValidSegments(segments);
+    if (clip == nil) return valid;
+    double start = clip[0].doubleValue;
+    double end = clip[1].doubleValue;
+    NSMutableArray *moved = [NSMutableArray array];
+    for (NSDictionary *segment in valid) {
+        double from = [segment[@"start"] doubleValue];
+        double to = [segment[@"end"] doubleValue];
+        if (to <= start || from >= end) continue;
+        [moved addObject:@{@"start": @(MAX(from, start) - start), @"end": @(MIN(to, end) - start),
+                           @"category": segment[@"category"]}];
+    }
+    return moved;
+}
+
 void YTKACEAttachSponsorSegments(NSURL *fileURL, NSString *videoID, NSString *author) {
+    YTKACEAttachClipSponsorSegments(fileURL, videoID, author, 0.0, 0.0);
+}
+
+void YTKACEAttachClipSponsorSegments(NSURL *fileURL, NSString *videoID, NSString *author,
+                                     NSTimeInterval clipStart, NSTimeInterval clipEnd) {
     if (fileURL == nil || videoID.length == 0) return;
     NSURL *target = fileURL.copy;
     NSString *channel = author.copy;
-    YTKACEWriteSponsorRecord(target, videoID, channel, @[]);
+    NSArray<NSNumber *> *clip = clipEnd > clipStart ? @[@(clipStart), @(clipEnd)] : nil;
+    YTKACEWriteSponsorRecord(target, videoID, channel, @[], clip);
     if (!YTKACESponsorBlockEnabled()) return;
     [YTKACESponsorClient.sharedClient segmentsForVideoID:videoID
         categories:YTKACEAllSponsorCategories()
         completion:^(NSArray<NSDictionary<NSString *, id> *> *segments) {
-            YTKACEWriteSponsorRecord(target, videoID, channel, segments);
+            YTKACEWriteSponsorRecord(target, videoID, channel, segments, clip);
         }];
 }
 
@@ -88,7 +125,8 @@ NSString *YTKACEStoredChannelName(NSURL *fileURL) {
 
 NSArray<NSDictionary<NSString *, id> *> *YTKACEStoredSponsorSegments(NSURL *fileURL) {
     if (fileURL == nil) return @[];
-    return YTKACEValidSegments(YTKACEReadSponsorRecord(fileURL)[@"segments"]);
+    NSDictionary *record = YTKACEReadSponsorRecord(fileURL);
+    return YTKACESegmentsForFile(record[@"segments"], YTKACESponsorRecordClip(record));
 }
 
 void YTKACERefreshSponsorSegments(
@@ -96,13 +134,14 @@ void YTKACERefreshSponsorSegments(
     NSDictionary *record = fileURL == nil ? nil : YTKACEReadSponsorRecord(fileURL);
     NSString *videoID = [record[@"id"] isKindOfClass:NSString.class] ? record[@"id"] : nil;
     NSString *author = [record[@"author"] isKindOfClass:NSString.class] ? record[@"author"] : nil;
+    NSArray<NSNumber *> *clip = YTKACESponsorRecordClip(record);
     if (videoID.length == 0 || !YTKACESponsorBlockEnabled()) return;
     NSURL *target = fileURL.copy;
     [YTKACESponsorClient.sharedClient segmentsForVideoID:videoID
         categories:YTKACEAllSponsorCategories()
         completion:^(NSArray<NSDictionary<NSString *, id> *> *segments) {
             if (segments.count == 0) return;
-            YTKACEWriteSponsorRecord(target, videoID, author, segments);
-            completion(YTKACEValidSegments(segments));
+            YTKACEWriteSponsorRecord(target, videoID, author, segments, clip);
+            completion(YTKACESegmentsForFile(segments, clip));
         }];
 }

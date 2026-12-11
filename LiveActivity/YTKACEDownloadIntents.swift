@@ -45,11 +45,34 @@ struct YTKACEPlayPauseIntent: LiveActivityIntent {
     }
 }
 
+// The speed buttons wait a moment so YTKACE's update with the new speed is
+// in before the activity is drawn again.
 struct YTKACESpeedIntent: LiveActivityIntent {
-    static let title: LocalizedStringResource = "Change Speed"
+    static let title: LocalizedStringResource = "Normal Speed"
 
     func perform() async throws -> some IntentResult {
         postControl("playback", "speed")
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        return .result()
+    }
+}
+
+struct YTKACESlowerIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "Slower"
+
+    func perform() async throws -> some IntentResult {
+        postControl("playback", "slower")
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        return .result()
+    }
+}
+
+struct YTKACEFasterIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "Faster"
+
+    func perform() async throws -> some IntentResult {
+        postControl("playback", "faster")
+        try? await Task.sleep(nanoseconds: 300_000_000)
         return .result()
     }
 }

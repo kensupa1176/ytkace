@@ -851,8 +851,7 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
 - (void)sliderChanged { self.elapsedLabel.text = YTKACEAudioTime(self.slider.value); }
 - (void)sliderEnded {
     self.scrubbing = NO;
-    [self.session.player seekToTime:CMTimeMakeWithSeconds(self.slider.value, 600)
-        toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+    [self.session seekToTime:self.slider.value];
 }
 
 - (CGFloat)queueHeightForState:(NSInteger)state {

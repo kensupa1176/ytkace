@@ -41,6 +41,17 @@ FOUNDATION_EXPORT void YTKACEPresentVideoListDownloadMenu(
                             folder:(nullable NSString *)folder
                        folderIndex:(NSInteger)folderIndex
                          orderBase:(nullable NSDate *)orderBase;
+// Download a Range when clipEnd is after clipStart (seconds).
+- (BOOL)enqueueDownloadForResponse:(id)response
+                           quality:(NSInteger)quality
+                         audioOnly:(BOOL)audioOnly
+                     savesToPhotos:(BOOL)savesToPhotos
+                        sharesFile:(BOOL)sharesFile
+                            folder:(nullable NSString *)folder
+                       folderIndex:(NSInteger)folderIndex
+                         orderBase:(nullable NSDate *)orderBase
+                         clipStart:(NSTimeInterval)clipStart
+                           clipEnd:(NSTimeInterval)clipEnd;
 - (void)beginBatchSharing;
 - (void)flushBatchSharingFromView:(nullable UIView *)sourceView;
 - (void)resolvePlaylistDestinationFromView:(nullable UIView *)sourceView

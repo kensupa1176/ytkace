@@ -4,6 +4,7 @@
 #import "../../UI/Notice.h"
 #import "DownloadLog.h"
 #import "DownloadControl.h"
+#import "GlobalDownloadMiniPlayer.h"
 #import "../../YTKACE.h"
 
 #import <UIKit/UIKit.h>
@@ -193,6 +194,11 @@ NSNotificationName const YTKACEDownloadJobsDidChangeNotification = @"YTKACEDownl
     CGFloat x = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad
         ? 12.0 : (CGRectGetWidth(window.bounds) - width) * 0.5;
     CGRect target = CGRectMake(x, CGRectGetHeight(window.bounds) - bottom - height - 8.0, width, height);
+    // Above the downloaded media's mini player when they would overlap.
+    CGRect mini = YTKACEMiniPlayerVisibleFrame();
+    if (!CGRectIsNull(mini) && CGRectIntersectsRect(CGRectInset(mini, 0.0, -4.0), target)) {
+        target.origin.y = MAX(window.safeAreaInsets.top + 8.0, CGRectGetMinY(mini) - height - 8.0);
+    }
     self.card.bounds = CGRectMake(0.0, 0.0, width, height);
     self.card.center = CGPointMake(CGRectGetMidX(target), CGRectGetMidY(target));
     self.thumbnailView.frame = CGRectMake(8.0, 8.0, 85.0, 48.0);

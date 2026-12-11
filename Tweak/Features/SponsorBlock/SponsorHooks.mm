@@ -542,6 +542,17 @@ static void YTKACEDidActivateVideo(id receiver,
     YTKACEFullscreenVideoActivated(receiver);
     YTKACELastPlayerController = receiver;
 
+    // The playing video is kept whatever SponsorBlock is set to: Download a
+    // Range also asks which video the player has.
+    NSString *videoID =
+        YTKACEVideoIDFromObject(receiver) ?:
+        YTKACEVideoIDFromObject(video) ?:
+        YTKACEVideoIDFromObject(playbackData);
+    objc_setAssociatedObject(receiver,
+                             YTKACESponsorVideoAssociation,
+                             videoID,
+                             OBJC_ASSOCIATION_COPY_NONATOMIC);
+
     if (!YTKACESponsorBlockEnabled()) {
         objc_setAssociatedObject(receiver,
                                  YTKACESponsorSegmentsAssociation,
@@ -550,18 +561,10 @@ static void YTKACEDidActivateVideo(id receiver,
         return;
     }
 
-    NSString *videoID =
-        YTKACEVideoIDFromObject(receiver) ?:
-        YTKACEVideoIDFromObject(video) ?:
-        YTKACEVideoIDFromObject(playbackData);
     if (videoID.length == 0) {
         return;
     }
 
-    objc_setAssociatedObject(receiver,
-                             YTKACESponsorVideoAssociation,
-                             videoID,
-                             OBJC_ASSOCIATION_COPY_NONATOMIC);
     objc_setAssociatedObject(receiver,
                              YTKACESponsorSegmentsAssociation,
                              @[],

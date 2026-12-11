@@ -91,6 +91,8 @@ static UIControl *YTKACEPanelOverlayButton(UIView *overlay, NSArray<NSString *> 
 
 #pragma mark - Chapters
 
+static void YTKACEInstallChapterHook(void);
+
 // YouTube's player bar builds its chapters in a decoration controller
 // (YTPlayerBarChaptersDecorationController) that keeps them as YTPlayerBarChapterInfo
 // objects. The controller is caught when it builds its chapter collection and
@@ -892,6 +894,22 @@ static void YTKACESheetSetFrame(UIView *self, SEL _cmd, CGRect frame) {
 
 void YTKACEInstallDuoDeskPanelHooks(void) {
     YTKACEInstallInstanceHook(@"YTContextualSheetView", @"setFrame:", (IMP)YTKACESheetSetFrame, &YTKACEOrigSheetSetFrame);
+    YTKACEInstallChapterHooks();
+}
+
+// Chapters are also read by Download a Range, on every device.
+void YTKACEInstallChapterHooks(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        YTKACEInstallChapterHook();
+    });
+}
+
+NSArray<NSDictionary *> *YTKACEVideoChapters(double total) {
+    return YTKACEPanelChapters(total);
+}
+
+static void YTKACEInstallChapterHook(void) {
     Class cls = NSClassFromString(@"YTPlayerBarChaptersDecorationController");
     SEL selector = NSSelectorFromString(@"createChapterCollectionWithTotalTime:");
     Method method = cls != Nil ? class_getInstanceMethod(cls, selector) : NULL;

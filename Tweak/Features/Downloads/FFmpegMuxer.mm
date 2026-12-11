@@ -73,8 +73,111 @@ static int YTKACEWritePacket(AVFormatContext *output, AVPacket *packet,
     return result;
 }
 
+// Download a Range: the part of the media that's kept, in AV_TIME_BASE units.
+// Video starts at the keyframe before the start and its time is moved so the
+// start lands on zero; the frames before it get negative times, which the MP4
+// muxer hides with an edit list, so the cut is exact without re-encoding.
+typedef struct {
+    BOOL ranged;
+    int64_t start;
+    int64_t end;
+    int64_t keyframe;
+    BOOL videoStarted;
+} YTKACECut;
+
+static YTKACECut YTKACEMakeCut(NSTimeInterval start, NSTimeInterval end) {
+    YTKACECut cut = {NO, 0, INT64_MAX, AV_NOPTS_VALUE, NO};
+    if (end > start) {
+        cut.ranged = YES;
+        cut.start = (int64_t)llround(MAX(start, 0.0) * AV_TIME_BASE);
+        cut.end = (int64_t)llround(end * AV_TIME_BASE);
+    }
+    return cut;
+}
+
+static int64_t YTKACEPacketMicroseconds(int64_t value, AVStream *stream) {
+    return value == AV_NOPTS_VALUE ? AV_NOPTS_VALUE :
+        av_rescale_q(value, stream->time_base, AV_TIME_BASE_Q);
+}
+
+// The last keyframe at or before the cut's start, or the first one there is.
+static int64_t YTKACECutKeyframe(NSURL *videoURL, int64_t start) {
+    AVFormatContext *context = NULL;
+    AVPacket *packet = av_packet_alloc();
+    int index = -1;
+    int64_t found = AV_NOPTS_VALUE;
+    int64_t first = AV_NOPTS_VALUE;
+    if (packet != NULL &&
+        YTKACEOpenInput(videoURL, AVMEDIA_TYPE_VIDEO, &context, &index) >= 0) {
+        AVStream *stream = context->streams[index];
+        while (YTKACEReadPacket(context, index, packet) >= 0) {
+            BOOL key = (packet->flags & AV_PKT_FLAG_KEY) != 0;
+            int64_t time = YTKACEPacketMicroseconds(
+                packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts, stream);
+            av_packet_unref(packet);
+            if (!key || time == AV_NOPTS_VALUE) continue;
+            if (first == AV_NOPTS_VALUE) first = time;
+            if (time > start) break;
+            found = time;
+        }
+    }
+    av_packet_free(&packet);
+    avformat_close_input(&context);
+    return found != AV_NOPTS_VALUE ? found : first;
+}
+
+// The next packet of the stream inside the cut, its time moved so the cut
+// starts at zero. Without a range it's just the next packet.
+static int YTKACEReadCutPacket(AVFormatContext *context, int streamIndex, BOOL video,
+                               YTKACECut *cut, AVPacket *packet) {
+    int result = 0;
+    while ((result = YTKACEReadPacket(context, streamIndex, packet)) >= 0) {
+        if (!cut->ranged) return 0;
+        AVStream *stream = context->streams[streamIndex];
+        int64_t time = YTKACEPacketMicroseconds(
+            packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts, stream);
+        int64_t decode = packet->dts != AV_NOPTS_VALUE
+            ? YTKACEPacketMicroseconds(packet->dts, stream) : time;
+        if (video) {
+            if (!cut->videoStarted) {
+                if ((packet->flags & AV_PKT_FLAG_KEY) == 0 || time == AV_NOPTS_VALUE ||
+                    time < cut->keyframe) {
+                    av_packet_unref(packet);
+                    continue;
+                }
+                cut->videoStarted = YES;
+            }
+            if (decode != AV_NOPTS_VALUE && decode >= cut->end) {
+                av_packet_unref(packet);
+                return AVERROR_EOF;
+            }
+        } else {
+            if (time == AV_NOPTS_VALUE) {
+                av_packet_unref(packet);
+                continue;
+            }
+            int64_t length = packet->duration > 0
+                ? YTKACEPacketMicroseconds(packet->duration, stream) : 0;
+            if (time + length <= cut->start) {
+                av_packet_unref(packet);
+                continue;
+            }
+            if (time >= cut->end) {
+                av_packet_unref(packet);
+                return AVERROR_EOF;
+            }
+        }
+        int64_t shift = av_rescale_q(cut->start, AV_TIME_BASE_Q, stream->time_base);
+        if (packet->pts != AV_NOPTS_VALUE) packet->pts -= shift;
+        if (packet->dts != AV_NOPTS_VALUE) packet->dts -= shift;
+        return 0;
+    }
+    return result;
+}
+
 static NSError *YTKACERemux(NSURL *videoURL, NSURL *audioURL,
-                            NSURL *outputURL) {
+                            NSURL *outputURL, NSTimeInterval rangeStart,
+                            NSTimeInterval rangeEnd) {
     AVFormatContext *video = NULL;
     AVFormatContext *audio = NULL;
     AVFormatContext *output = NULL;
@@ -89,12 +192,22 @@ static NSError *YTKACERemux(NSURL *videoURL, NSURL *audioURL,
     int audioIndex = -1;
     BOOL hasVideo = NO;
     BOOL hasAudio = NO;
+    YTKACECut videoCut = YTKACEMakeCut(rangeStart, rangeEnd);
+    YTKACECut audioCut = videoCut;
     NSString *stage = @"Open video";
     int result = YTKACEOpenInput(videoURL, AVMEDIA_TYPE_VIDEO, &video, &videoIndex);
     if (result < 0) goto cleanup;
     result = YTKACEOpenInput(audioURL, AVMEDIA_TYPE_AUDIO, &audio, &audioIndex);
     stage = @"Open audio";
     if (result < 0) goto cleanup;
+    if (videoCut.ranged) {
+        videoCut.keyframe = YTKACECutKeyframe(videoURL, videoCut.start);
+        stage = @"Find cut";
+        if (videoCut.keyframe == AV_NOPTS_VALUE) {
+            result = AVERROR_INVALIDDATA;
+            goto cleanup;
+        }
+    }
     result = avformat_alloc_output_context2(&output, NULL, "mp4",
         outputURL.fileSystemRepresentation);
     stage = @"Create output";
@@ -137,8 +250,8 @@ static NSError *YTKACERemux(NSURL *videoURL, NSURL *audioURL,
         stage = @"Create packets";
         goto cleanup;
     }
-    hasVideo = YTKACEReadPacket(video, videoIndex, videoPacket) >= 0;
-    hasAudio = YTKACEReadPacket(audio, audioIndex, audioPacket) >= 0;
+    hasVideo = YTKACEReadCutPacket(video, videoIndex, YES, &videoCut, videoPacket) >= 0;
+    hasAudio = YTKACEReadCutPacket(audio, audioIndex, NO, &audioCut, audioPacket) >= 0;
     while (hasVideo || hasAudio) {
         BOOL writeVideo = hasVideo;
         if (hasVideo && hasAudio) {
@@ -149,12 +262,12 @@ static NSError *YTKACERemux(NSURL *videoURL, NSURL *audioURL,
             result = YTKACEWritePacket(output, videoPacket, videoInput, videoOutput);
             stage = @"Write video";
             if (result < 0) goto cleanup;
-            hasVideo = YTKACEReadPacket(video, videoIndex, videoPacket) >= 0;
+            hasVideo = YTKACEReadCutPacket(video, videoIndex, YES, &videoCut, videoPacket) >= 0;
         } else {
             result = YTKACEWritePacket(output, audioPacket, audioInput, audioOutput);
             stage = @"Write audio";
             if (result < 0) goto cleanup;
-            hasAudio = YTKACEReadPacket(audio, audioIndex, audioPacket) >= 0;
+            hasAudio = YTKACEReadCutPacket(audio, audioIndex, NO, &audioCut, audioPacket) >= 0;
         }
     }
     result = av_write_trailer(output);
@@ -173,7 +286,8 @@ cleanup:
     return result < 0 ? YTKACEFFmpegError(result, stage) : nil;
 }
 
-static NSError *YTKACERemuxAudio(NSURL *audioURL, NSURL *outputURL) {
+static NSError *YTKACERemuxAudio(NSURL *audioURL, NSURL *outputURL,
+                                 NSTimeInterval rangeStart, NSTimeInterval rangeEnd) {
     AVFormatContext *audio = NULL;
     AVFormatContext *output = NULL;
     AVPacket *packet = NULL;
@@ -181,6 +295,7 @@ static NSError *YTKACERemuxAudio(NSURL *audioURL, NSURL *outputURL) {
     AVStream *audioOutput = NULL;
     AVDictionary *options = NULL;
     int audioIndex = -1;
+    YTKACECut cut = YTKACEMakeCut(rangeStart, rangeEnd);
     NSString *stage = @"Open audio";
     int result = YTKACEOpenInput(audioURL, AVMEDIA_TYPE_AUDIO, &audio, &audioIndex);
     if (result < 0) goto cleanup;
@@ -218,7 +333,7 @@ static NSError *YTKACERemuxAudio(NSURL *audioURL, NSURL *outputURL) {
         stage = @"Create packet";
         goto cleanup;
     }
-    while ((result = YTKACEReadPacket(audio, audioIndex, packet)) >= 0) {
+    while ((result = YTKACEReadCutPacket(audio, audioIndex, NO, &cut, packet)) >= 0) {
         result = YTKACEWritePacket(output, packet, audioInput, audioOutput);
         stage = @"Write audio";
         if (result < 0) goto cleanup;
@@ -508,10 +623,19 @@ static NSString *YTKACEMP4LanguageCode(NSString *language) {
 + (void)remuxAudioURL:(NSURL *)audioURL
             outputURL:(NSURL *)outputURL
            completion:(YTKACEFFmpegCompletion)completion {
+    [self remuxAudioURL:audioURL outputURL:outputURL startTime:0.0 endTime:0.0
+             completion:completion];
+}
+
++ (void)remuxAudioURL:(NSURL *)audioURL
+            outputURL:(NSURL *)outputURL
+            startTime:(NSTimeInterval)startTime
+              endTime:(NSTimeInterval)endTime
+           completion:(YTKACEFFmpegCompletion)completion {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         [NSFileManager.defaultManager removeItemAtURL:outputURL error:nil];
         av_log_set_level(AV_LOG_ERROR);
-        NSError *error = YTKACERemuxAudio(audioURL, outputURL);
+        NSError *error = YTKACERemuxAudio(audioURL, outputURL, startTime, endTime);
         dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
     });
 }
@@ -520,10 +644,20 @@ static NSString *YTKACEMP4LanguageCode(NSString *language) {
              audioURL:(NSURL *)audioURL
             outputURL:(NSURL *)outputURL
            completion:(YTKACEFFmpegCompletion)completion {
+    [self remuxVideoURL:videoURL audioURL:audioURL outputURL:outputURL
+              startTime:0.0 endTime:0.0 completion:completion];
+}
+
++ (void)remuxVideoURL:(NSURL *)videoURL
+             audioURL:(NSURL *)audioURL
+            outputURL:(NSURL *)outputURL
+            startTime:(NSTimeInterval)startTime
+              endTime:(NSTimeInterval)endTime
+           completion:(YTKACEFFmpegCompletion)completion {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         [NSFileManager.defaultManager removeItemAtURL:outputURL error:nil];
         av_log_set_level(AV_LOG_ERROR);
-        NSError *error = YTKACERemux(videoURL, audioURL, outputURL);
+        NSError *error = YTKACERemux(videoURL, audioURL, outputURL, startTime, endTime);
         dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
     });
 }
@@ -534,7 +668,7 @@ static NSString *YTKACEMP4LanguageCode(NSString *language) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         [NSFileManager.defaultManager removeItemAtURL:outputURL error:nil];
         av_log_set_level(AV_LOG_ERROR);
-        NSError *error = YTKACERemux(mediaURL, mediaURL, outputURL);
+        NSError *error = YTKACERemux(mediaURL, mediaURL, outputURL, 0.0, 0.0);
         dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
     });
 }

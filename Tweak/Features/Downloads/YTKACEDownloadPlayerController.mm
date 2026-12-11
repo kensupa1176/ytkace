@@ -307,6 +307,9 @@ static NSDictionary *YTKACEValidatedResumeRecord(NSURL *URL,
 }
 
 static NSTimeInterval YTKACEStoredResume(NSURL *URL) {
+    // Off by default: a file opened from the library starts at the beginning.
+    // Positions are still kept for the watched bar on the library's cells.
+    if (!YTKACEFeatureEnabled(@"YTKACE.Preference.Downloads.ResumePlayback")) return 0.0;
     double legacyPosition = 0.0;
     NSDictionary *record =
         YTKACEValidatedResumeRecord(URL, &legacyPosition);
@@ -332,6 +335,8 @@ CGFloat YTKACEDownloadProgressRatio(NSURL *URL) {
 static void YTKACEStoreResume(NSURL *URL, NSTimeInterval seconds,
                               NSTimeInterval duration, BOOL completed) {
     if (URL == nil) return;
+    // A deleted file that's still loaded doesn't get its position back.
+    if (URL.isFileURL && ![NSFileManager.defaultManager fileExistsAtPath:URL.path]) return;
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     NSMutableDictionary *table =
         [[defaults dictionaryForKey:YTKACEResumeKey] mutableCopy]
@@ -373,6 +378,12 @@ static void YTKACERemoveResume(NSURL *URL) {
     [table removeObjectForKey:YTKACEResumeIdentifier(URL)];
     [table removeObjectForKey:YTKACELegacyResumeIdentifier(URL)];
     YTKACEWriteResumeTable(defaults, table);
+}
+
+// A deleted file's position goes with it, so a new download of the same
+// video, which gets the same name, starts fresh.
+void YTKACEForgetDownloadPosition(NSURL *URL) {
+    YTKACERemoveResume(URL);
 }
 
 static BOOL YTKACEStoredResumeIsCompleted(NSURL *URL) {
@@ -531,6 +542,7 @@ static void YTKACEStoreCompleted(NSURL *URL, NSTimeInterval duration,
     }
     if (![self.currentURL isEqual:URL]) {
         [self rememberPosition];
+        if (self.currentURL == nil) YTKACECloseYouTubeMiniplayer();
         self.currentURL = URL;
         [self.player replaceCurrentItemWithPlayerItem:
             [AVPlayerItem playerItemWithURL:URL]];
@@ -629,6 +641,17 @@ static void YTKACEStoreCompleted(NSURL *URL, NSTimeInterval duration,
     [self notifyChange];
 }
 
+// The saved position follows seeks made while paused too, or closing after
+// one goes back to where playback last was.
+- (void)rememberPositionAfterSeek {
+    if (self.player.rate != 0.0f) return;
+    __weak YTKACEDownloadPlaybackSession *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakSelf rememberPosition];
+    });
+}
+
 // Seeks finish later; Now Playing is refreshed once the new time is in, or it
 // shows the old one.
 - (void)seekPlayerTo:(NSTimeInterval)target {
@@ -638,6 +661,7 @@ static void YTKACEStoreCompleted(NSURL *URL, NSTimeInterval duration,
           completionHandler:^(__unused BOOL finished) {
         dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf updateNowPlayingInfo]; });
     }];
+    [self rememberPositionAfterSeek];
 }
 
 - (void)beginTrackingPosition {
@@ -722,7 +746,7 @@ static void YTKACEStoreCompleted(NSURL *URL, NSTimeInterval duration,
 - (void)playPrevious {
     NSTimeInterval current = CMTimeGetSeconds(self.player.currentTime);
     if (isfinite(current) && current > 5.0) {
-        [self.player seekToTime:kCMTimeZero];
+        [self seekPlayerTo:0.0];
         return;
     }
     if (self.playlist.count == 0 || self.currentIndex == NSNotFound) {
@@ -739,6 +763,7 @@ static void YTKACEStoreCompleted(NSURL *URL, NSTimeInterval duration,
 }
 
 - (void)stop {
+    [self rememberPosition];
     [self.player pause];
     [self.player replaceCurrentItemWithPlayerItem:nil];
     self.currentURL = nil;
@@ -1245,6 +1270,9 @@ static UIImage *YTKACEScrubberThumb(CGFloat diameter, UIColor *color) {
 @interface YTKACEPlayerTransition : NSObject <UIViewControllerAnimatedTransitioning>
 @property(nonatomic, assign) BOOL presenting;
 @property(nonatomic, assign) CGRect miniFrame;
+// Minimizing: the mini player's frame is found once the screen under the
+// player is back in the window, tabs included.
+@property(nonatomic, assign) BOOL toMini;
 @end
 
 @implementation YTKACEPlayerTransition
@@ -1261,12 +1289,6 @@ static UIImage *YTKACEScrubberThumb(CGFloat diameter, UIColor *color) {
     UIView *view = player.view;
     CGRect full = [context finalFrameForViewController:player];
     if (CGRectIsEmpty(full)) full = container.bounds;
-    CGRect mini = CGRectIsNull(self.miniFrame) || CGRectIsEmpty(self.miniFrame)
-        ? CGRectNull : [container convertRect:self.miniFrame fromView:nil];
-    CGRect offscreen = CGRectOffset(full, 0.0, CGRectGetHeight(full));
-    CGRect collapsed = CGRectIsNull(mini) ? offscreen : mini;
-    UIView *controls = [player valueForKey:@"controlsView"];
-    view.clipsToBounds = YES;
     if (!self.presenting) {
         UIView *below = [context viewForKey:UITransitionContextToViewKey];
         UIViewController *belowController =
@@ -1275,7 +1297,15 @@ static UIImage *YTKACEScrubberThumb(CGFloat diameter, UIColor *color) {
             below.frame = [context finalFrameForViewController:belowController];
             [container insertSubview:below atIndex:0];
         }
+        [below layoutIfNeeded];
+        if (self.toMini) self.miniFrame = YTKACEMiniPlayerTargetFrame();
     }
+    CGRect mini = CGRectIsNull(self.miniFrame) || CGRectIsEmpty(self.miniFrame)
+        ? CGRectNull : [container convertRect:self.miniFrame fromView:nil];
+    CGRect offscreen = CGRectOffset(full, 0.0, CGRectGetHeight(full));
+    CGRect collapsed = CGRectIsNull(mini) ? offscreen : mini;
+    UIView *controls = [player valueForKey:@"controlsView"];
+    view.clipsToBounds = YES;
     if (self.presenting) {
         [container addSubview:view];
         view.frame = collapsed;
@@ -1448,7 +1478,8 @@ static BOOL YTKACECanForceOrientation(void) {
     (void)dismissed;
     YTKACEPlayerTransition *transition = [YTKACEPlayerTransition new];
     transition.presenting = NO;
-    transition.miniFrame = self.minimizing ? YTKACEMiniPlayerTargetFrame() : CGRectNull;
+    transition.toMini = self.minimizing;
+    transition.miniFrame = CGRectNull;
     return transition;
 }
 

@@ -3,6 +3,8 @@
 #import "MediaArtwork.h"
 #import "YTKACEAudioPlayerController.h"
 #import "YTKACEDownloadPlayerController.h"
+#import "DownloadSponsor.h"
+#import "../../Runtime/Localization.h"
 #import "../../Runtime/Preferences.h"
 #import "../SponsorBlock/SponsorPreferences.h"
 
@@ -11,6 +13,16 @@
 
 static NSString * const YTKACEMiniSizeKey = @"YTKACE.Library.MiniPlayerSize";
 static NSString * const YTKACEMiniCornerKey = @"YTKACE.Library.MiniPlayerCorner";
+static const CGFloat YTKACEMiniBarHeight = 64.0;
+static const CGFloat YTKACEMiniBarInset = 6.0;
+
+// With Miniplayer Style set to Bar with Title, downloaded media minimizes into
+// the same kind of bar above the tabs as YouTube's videos, instead of the
+// floating card the other styles use.
+static BOOL YTKACELocalMiniBarStyle(void) {
+    id value = YTKACEPreferenceObject(@"YTKACE.Preference.Player.MiniplayerStyle");
+    return ([value respondsToSelector:@selector(integerValue)] ? [value integerValue] : 2) == 2;
+}
 
 
 @interface YTKACEMiniProgressView : UIView
@@ -135,6 +147,17 @@ static CGFloat YTKACEGlobalTabTop(UIWindow *window) {
     return top;
 }
 
+static UIButton *YTKACEMiniBarButton(NSString *symbol, id target, SEL action) {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    button.tintColor = UIColor.labelColor;
+    UIImageSymbolConfiguration *configuration =
+        [UIImageSymbolConfiguration configurationWithPointSize:20.0 weight:UIImageSymbolWeightSemibold];
+    [button setPreferredSymbolConfiguration:configuration forImageInState:UIControlStateNormal];
+    [button setImage:[UIImage systemImageNamed:symbol] forState:UIControlStateNormal];
+    [button addTarget:target action:action forControlEvents:UIControlEventTouchUpInside];
+    return button;
+}
+
 static UIButton *YTKACEMiniButton(NSString *symbol, CGFloat size, id target, SEL action) {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
     UIImageSymbolConfiguration *configuration =
@@ -169,6 +192,18 @@ static UIButton *YTKACEMiniButton(NSString *symbol, CGFloat size, id target, SEL
 @property(nonatomic, assign) CGFloat pinchStartSize;
 @property(nonatomic, assign) NSInteger corner;
 @property(nonatomic, assign) CGPoint panStartCenter;
+// Bar with Title: a full-width bar with the video small on its left.
+@property(nonatomic, assign) BOOL barMode;
+@property(nonatomic, strong) UIVisualEffectView *barPlate;
+@property(nonatomic, strong) UIView *thumb;
+@property(nonatomic, strong) UIImageView *thumbArtwork;
+@property(nonatomic, strong) UILabel *titleLabel;
+@property(nonatomic, strong) UILabel *subtitleLabel;
+@property(nonatomic, strong) UIButton *barPlayButton;
+@property(nonatomic, strong) UIButton *barCloseButton;
+@property(nonatomic, strong) YTKACEMiniProgressView *barProgress;
+// Whether YouTube's watch page was open at the last look.
+@property(nonatomic, assign) BOOL watchWasExpanded;
 @end
 
 @implementation YTKACEGlobalDownloadMiniPlayer
@@ -205,12 +240,16 @@ static UIButton *YTKACEMiniButton(NSString *symbol, CGFloat size, id target, SEL
     [NSNotificationCenter.defaultCenter addObserver:self
         selector:@selector(fullPlayerWillHide:)
         name:YTKACELibraryFullPlayerWillHideNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
+        selector:@selector(preferencesChanged:)
+        name:YTKACEPreferencesDidChangeNotification object:nil];
     __weak YTKACEGlobalDownloadMiniPlayer *weakSelf = self;
     [YTKACELibraryPiP sharedPiP].restoreHandler = ^(UIView *owner) {
         YTKACEGlobalDownloadMiniPlayer *strongSelf = weakSelf;
         if (strongSelf == nil) return;
         (void)owner;
-        if (YTKACELibraryVideoView().superview == strongSelf.content) {
+        UIView *videoParent = YTKACELibraryVideoView().superview;
+        if (videoParent != nil && (videoParent == strongSelf.content || videoParent == strongSelf.thumb)) {
             dispatch_async(dispatch_get_main_queue(), ^{ [strongSelf refresh]; });
             return;
         }
@@ -262,6 +301,43 @@ static UIButton *YTKACEMiniButton(NSString *symbol, CGFloat size, id target, SEL
     self.progressView.backgroundColor = UIColor.clearColor;
     self.progressView.userInteractionEnabled = NO;
     [self.content addSubview:self.progressView];
+
+    self.barPlate = [[UIVisualEffectView alloc] initWithEffect:
+        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterial]];
+    self.barPlate.layer.cornerRadius = 14.0;
+    self.barPlate.layer.cornerCurve = kCACornerCurveContinuous;
+    self.barPlate.clipsToBounds = YES;
+    self.barPlate.hidden = YES;
+    [self.card addSubview:self.barPlate];
+    UIView *plate = self.barPlate.contentView;
+    self.thumb = [UIView new];
+    self.thumb.backgroundColor = UIColor.blackColor;
+    self.thumb.layer.cornerRadius = 8.0;
+    self.thumb.layer.cornerCurve = kCACornerCurveContinuous;
+    self.thumb.clipsToBounds = YES;
+    [plate addSubview:self.thumb];
+    self.thumbArtwork = [UIImageView new];
+    self.thumbArtwork.contentMode = UIViewContentModeScaleAspectFill;
+    self.thumbArtwork.clipsToBounds = YES;
+    self.thumbArtwork.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+        UIViewAutoresizingFlexibleHeight;
+    [self.thumb addSubview:self.thumbArtwork];
+    self.titleLabel = [UILabel new];
+    self.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
+    self.titleLabel.textColor = UIColor.labelColor;
+    [plate addSubview:self.titleLabel];
+    self.subtitleLabel = [UILabel new];
+    self.subtitleLabel.font = [UIFont systemFontOfSize:12.0];
+    self.subtitleLabel.textColor = UIColor.secondaryLabelColor;
+    [plate addSubview:self.subtitleLabel];
+    self.barPlayButton = YTKACEMiniBarButton(@"pause.fill", self, @selector(togglePlayback));
+    [plate addSubview:self.barPlayButton];
+    self.barCloseButton = YTKACEMiniBarButton(@"xmark", self, @selector(closePlayback));
+    [plate addSubview:self.barCloseButton];
+    self.barProgress = [YTKACEMiniProgressView new];
+    self.barProgress.backgroundColor = UIColor.clearColor;
+    self.barProgress.userInteractionEnabled = NO;
+    [plate addSubview:self.barProgress];
 
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
         initWithTarget:self action:@selector(openPlayer)];
@@ -335,7 +411,58 @@ static UIButton *YTKACEMiniButton(NSString *symbol, CGFloat size, id target, SEL
     return CGRectMake(x, y, size.width, size.height);
 }
 
+// The bar sits just above the tabs, across the screen (not too wide on iPad).
+- (CGRect)barFrameInWindow:(UIWindow *)window {
+    UIEdgeInsets safe = window.safeAreaInsets;
+    CGFloat bottom = MIN(CGRectGetHeight(window.bounds) - safe.bottom,
+                         YTKACEGlobalTabTop(window)) - 8.0;
+    CGFloat width = MIN(CGRectGetWidth(window.bounds) - safe.left - safe.right - 16.0, 620.0);
+    return CGRectMake(safe.left + 8.0, bottom - YTKACEMiniBarHeight, MAX(0.0, width),
+                      YTKACEMiniBarHeight);
+}
+
+- (CGRect)thumbFrameInBar:(CGRect)bar {
+    CGFloat height = CGRectGetHeight(bar) - YTKACEMiniBarInset * 2.0;
+    CGFloat width = round(MIN(height * [self aspectRatio], CGRectGetWidth(bar) * 0.4));
+    return CGRectMake(YTKACEMiniBarInset, YTKACEMiniBarInset, width, height);
+}
+
+- (void)applyBarFrame:(CGRect)frame {
+    self.card.bounds = CGRectMake(0.0, 0.0, frame.size.width, frame.size.height);
+    self.card.center = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
+    self.card.layer.shadowOpacity = 0.25;
+    self.card.layer.shadowRadius = 8.0;
+    self.card.layer.shadowOffset = CGSizeMake(0.0, 2.0);
+    self.card.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.card.bounds
+                                                            cornerRadius:14.0].CGPath;
+    self.content.hidden = YES;
+    self.barPlate.hidden = NO;
+    self.barPlate.frame = self.card.bounds;
+    CGFloat width = frame.size.width;
+    CGFloat height = frame.size.height;
+    self.thumb.frame = [self thumbFrameInBar:frame];
+    CGFloat buttons = 44.0;
+    self.barCloseButton.frame = CGRectMake(width - buttons - 4.0, 0.0, buttons, height);
+    self.barPlayButton.frame = CGRectOffset(self.barCloseButton.frame, -buttons, 0.0);
+    CGFloat textX = CGRectGetMaxX(self.thumb.frame) + 10.0;
+    CGFloat textWidth = MAX(0.0, CGRectGetMinX(self.barPlayButton.frame) - textX - 4.0);
+    CGFloat middle = height * 0.5;
+    self.titleLabel.frame = CGRectMake(textX, middle - 19.0, textWidth, 19.0);
+    self.subtitleLabel.frame = CGRectMake(textX, middle + 1.0, textWidth, 16.0);
+    self.barProgress.frame = CGRectMake(0.0, height - 2.0, width, 2.0);
+    [self updateProgress];
+}
+
 - (void)applyFrame:(CGRect)frame {
+    if (self.barMode) {
+        [self applyBarFrame:frame];
+        return;
+    }
+    self.content.hidden = NO;
+    self.barPlate.hidden = YES;
+    self.card.layer.shadowOpacity = 0.35;
+    self.card.layer.shadowRadius = 12.0;
+    self.card.layer.shadowOffset = CGSizeMake(0.0, 4.0);
     self.card.bounds = CGRectMake(0.0, 0.0, frame.size.width, frame.size.height);
     self.card.center = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
     self.content.frame = self.card.bounds;
@@ -359,10 +486,11 @@ static UIButton *YTKACEMiniButton(NSString *symbol, CGFloat size, id target, SEL
     NSTimeInterval duration = CMTimeGetSeconds(player.currentItem.duration);
     CGFloat ratio = isfinite(elapsed) && isfinite(duration) && duration > 0.0
         ? (CGFloat)MAX(0.0, MIN(1.0, elapsed / duration)) : 0.0;
-    self.progressView.progress = ratio;
-    self.progressView.duration = duration;
-    self.progressView.segments = YTKACEDownloadPlaybackSession.sharedSession.sponsorSegments;
-    [self.progressView setNeedsDisplay];
+    YTKACEMiniProgressView *progress = self.barMode ? self.barProgress : self.progressView;
+    progress.progress = ratio;
+    progress.duration = duration;
+    progress.segments = YTKACEDownloadPlaybackSession.sharedSession.sponsorSegments;
+    [progress setNeedsDisplay];
 }
 
 - (BOOL)shouldHideCard {
@@ -378,27 +506,37 @@ static UIButton *YTKACEMiniButton(NSString *symbol, CGFloat size, id target, SEL
     self.card.hidden = hidden;
     [self updateVideoAttachment:!hidden || self.fullPlayerHiding];
     if (hidden || self.interacting) return;
+    if (self.barMode) {
+        [self applyFrame:[self barFrameInWindow:window]];
+        return;
+    }
     CGRect area = [self allowedAreaInWindow:window];
     [self applyFrame:[self frameForCorner:self.corner
                                      size:[self cardSizeInArea:area] area:area]];
 }
 
+// Where the video goes: the whole card, or the bar's small frame.
+- (UIView *)videoHost {
+    return self.barMode ? self.thumb : self.content;
+}
+
 - (void)updateVideoAttachment:(BOOL)visible {
     UIView *video = YTKACELibraryVideoView();
+    UIView *host = [self videoHost];
     if (self.audio) {
-        if (video.superview == self.content) [video removeFromSuperview];
+        if (video.superview == self.content || video.superview == self.thumb) [video removeFromSuperview];
         self.videoAttached = NO;
         return;
     }
-    self.videoAttached = video.superview == self.content;
-    if (!visible || self.videoAttached || self.content == nil) return;
+    self.videoAttached = video.superview == host && host != nil;
+    if (!visible || self.videoAttached || host == nil) return;
     [video removeFromSuperview];
     video.translatesAutoresizingMaskIntoConstraints = YES;
-    video.frame = self.content.bounds;
+    video.frame = host.bounds;
     video.autoresizingMask = UIViewAutoresizingFlexibleWidth |
         UIViewAutoresizingFlexibleHeight;
     ((AVPlayerLayer *)video.layer).videoGravity = AVLayerVideoGravityResizeAspectFill;
-    [self.content insertSubview:video atIndex:0];
+    [host insertSubview:video atIndex:0];
     self.videoAttached = YES;
     [[YTKACELibraryPiP sharedPiP] useLayer:(AVPlayerLayer *)video.layer owner:video];
 }
@@ -408,11 +546,56 @@ static UIButton *YTKACEMiniButton(NSString *symbol, CGFloat size, id target, SEL
     NSURL *URL = YTKACEDownloadPlaybackSession.sharedSession.currentURL;
     if (window == nil || URL == nil) return CGRectNull;
     self.audio = [URL.path containsString:@"/Downloads/Audio/"];
+    if (YTKACELocalMiniBarStyle()) {
+        CGRect bar = [self barFrameInWindow:window];
+        CGRect thumb = [self thumbFrameInBar:bar];
+        return CGRectOffset(thumb, CGRectGetMinX(bar), CGRectGetMinY(bar));
+    }
     CGRect area = [self allowedAreaInWindow:window];
     return [self frameForCorner:self.corner size:[self cardSizeInArea:area] area:area];
 }
 
+// The bar only moves sideways; pushed far enough or flung, it closes.
+- (void)handleBarPan:(UIPanGestureRecognizer *)gesture {
+    UIWindow *window = self.card.window;
+    if (window == nil) return;
+    CGPoint translation = [gesture translationInView:window];
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        self.interacting = YES;
+        self.panStartCenter = self.card.center;
+        return;
+    }
+    if (gesture.state == UIGestureRecognizerStateChanged) {
+        self.card.center = CGPointMake(self.panStartCenter.x + translation.x, self.panStartCenter.y);
+        self.card.alpha = MAX(0.3, 1.0 - fabs(translation.x) / CGRectGetWidth(window.bounds));
+        return;
+    }
+    if (gesture.state != UIGestureRecognizerStateEnded &&
+        gesture.state != UIGestureRecognizerStateCancelled) {
+        return;
+    }
+    CGPoint velocity = [gesture velocityInView:window];
+    BOOL far = fabs(translation.x) > CGRectGetWidth(self.card.bounds) * 0.4;
+    BOOL flung = fabs(velocity.x) > 600.0 && (velocity.x > 0.0) == (translation.x > 0.0);
+    if (gesture.state == UIGestureRecognizerStateEnded && (far || flung)) {
+        [self dismissTowards:translation.x < 0.0 ? -1.0 : 1.0 velocity:CGPointMake(velocity.x, 0.0)];
+        return;
+    }
+    [UIView animateWithDuration:0.35 delay:0.0 usingSpringWithDamping:0.85
+          initialSpringVelocity:0.3 options:UIViewAnimationOptionAllowUserInteraction
+                     animations:^{
+        self.card.center = self.panStartCenter;
+        self.card.alpha = 1.0;
+    } completion:^(__unused BOOL finished) {
+        self.interacting = NO;
+    }];
+}
+
 - (void)handlePan:(UIPanGestureRecognizer *)gesture {
+    if (self.barMode) {
+        [self handleBarPan:gesture];
+        return;
+    }
     UIWindow *window = self.card.window;
     if (window == nil) return;
     CGPoint translation = [gesture translationInView:window];
@@ -459,7 +642,7 @@ static UIButton *YTKACEMiniButton(NSString *symbol, CGFloat size, id target, SEL
 
 - (void)handlePinch:(UIPinchGestureRecognizer *)gesture {
     UIWindow *window = self.card.window;
-    if (window == nil) return;
+    if (window == nil || self.barMode) return;
     CGRect area = [self allowedAreaInWindow:window];
     if (gesture.state == UIGestureRecognizerStateBegan) {
         self.interacting = YES;
@@ -516,6 +699,14 @@ static UIButton *YTKACEMiniButton(NSString *symbol, CGFloat size, id target, SEL
     dispatch_async(dispatch_get_main_queue(), ^{ [self refresh]; });
 }
 
+// A new Miniplayer Style shows at once, not at the next play or pause.
+- (void)preferencesChanged:(NSNotification *)notification {
+    id key = notification.userInfo[@"key"];
+    if (![key isEqual:@"YTKACE.Preference.Player.MiniplayerStyle"]) return;
+    if (self.card.superview == nil) return;
+    dispatch_async(dispatch_get_main_queue(), ^{ [self refresh]; });
+}
+
 - (void)applicationBecameActive:(NSNotification *)notification {
     (void)notification;
     if (self.card == nil) return;
@@ -542,20 +733,42 @@ static UIButton *YTKACEMiniButton(NSString *symbol, CGFloat size, id target, SEL
     }
     [window bringSubviewToFront:self.card];
     self.audio = [URL.path containsString:@"/Downloads/Audio/"];
+    UIImage *artwork = self.audio ? YTKACEMediaArtworkImage(URL) : nil;
     self.artworkView.hidden = !self.audio;
-    self.artworkView.image = self.audio ? YTKACEMediaArtworkImage(URL) : nil;
+    self.artworkView.image = artwork;
+    self.thumbArtwork.hidden = !self.audio;
+    self.thumbArtwork.image = artwork;
+    self.titleLabel.text = URL.lastPathComponent.stringByDeletingPathExtension;
+    self.subtitleLabel.text = YTKACEStoredChannelName(URL) ?:
+        YTKACELocalized(URL.URLByDeletingLastPathComponent.lastPathComponent);
     UIImageSymbolConfiguration *configuration =
         [UIImageSymbolConfiguration configurationWithPointSize:15.0
                                                         weight:UIImageSymbolWeightBold];
     NSString *symbol = session.player.rate == 0.0f ? @"play.fill" : @"pause.fill";
     [self.playButton setImage:[UIImage systemImageNamed:symbol withConfiguration:configuration]
                      forState:UIControlStateNormal];
+    [self.barPlayButton setImage:[UIImage systemImageNamed:symbol] forState:UIControlStateNormal];
+    BOOL barMode = YTKACELocalMiniBarStyle();
+    if (barMode != self.barMode) {
+        self.barMode = barMode;
+        [self updateVideoAttachment:NO];
+    }
     [self layoutCard];
     if (self.positionTimer == nil) {
+        self.watchWasExpanded = YTKACEYouTubeWatchExpanded();
         __weak YTKACEGlobalDownloadMiniPlayer *weakSelf = self;
         self.positionTimer = [NSTimer scheduledTimerWithTimeInterval:0.35
             repeats:YES block:^(__unused NSTimer *timer) {
                 YTKACEGlobalDownloadMiniPlayer *strongSelf = weakSelf;
+                // A YouTube video opened over it takes over: downloaded
+                // media stops rather than playing along under it.
+                BOOL expanded = YTKACEYouTubeWatchExpanded();
+                BOOL opened = expanded && !strongSelf.watchWasExpanded;
+                strongSelf.watchWasExpanded = expanded;
+                if (opened && !YTKACEGlobalFullPlayerVisible()) {
+                    [strongSelf closePlayback];
+                    return;
+                }
                 [strongSelf layoutCard];
                 [strongSelf updateProgress];
                 UIWindow *activeWindow = YTKACEGlobalWindow();
@@ -594,8 +807,9 @@ static UIButton *YTKACEMiniButton(NSString *symbol, CGFloat size, id target, SEL
         ((YTKACEDownloadPlayerController *)player).minimizeHandler = minimized;
     }
     if (!audio && self.card.superview != nil && !self.card.hidden) {
+        UIView *host = [self videoHost];
         ((YTKACEDownloadPlayerController *)player).sourceFrame =
-            [self.card convertRect:self.card.bounds toView:nil];
+            [host convertRect:host.bounds toView:nil];
     }
     self.card.hidden = YES;
     [self updateVideoAttachment:NO];
@@ -610,4 +824,14 @@ void YTKACEInstallGlobalDownloadMiniPlayer(void) {
 
 CGRect YTKACEMiniPlayerTargetFrame(void) {
     return [[YTKACEGlobalDownloadMiniPlayer sharedPlayer] targetFrame];
+}
+
+CGRect YTKACEMiniPlayerVisibleFrame(void) {
+    YTKACEGlobalDownloadMiniPlayer *player = [YTKACEGlobalDownloadMiniPlayer sharedPlayer];
+    UIView *card = player.card;
+    if (card == nil || card.superview == nil || card.hidden || player.dismissing ||
+        YTKACEDownloadPlaybackSession.sharedSession.currentURL == nil) {
+        return CGRectNull;
+    }
+    return [card convertRect:card.bounds toView:nil];
 }

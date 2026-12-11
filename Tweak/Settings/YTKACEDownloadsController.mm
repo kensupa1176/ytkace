@@ -541,6 +541,24 @@ static NSArray<NSURL *> *YTKACEFolderMedia(NSURL *folder) {
     return media;
 }
 
+// Before a file or folder is deleted: what plays from it stops (stop saves
+// the position, so this comes first), and the positions are forgotten.
+static void YTKACEReleaseDeletedMedia(NSURL *url) {
+    YTKACEDownloadPlaybackSession *session = YTKACEDownloadPlaybackSession.existingSession;
+    NSString *current = session.currentURL.path;
+    NSString *target = url.path;
+    if (current.length != 0 && target.length != 0 &&
+        ([current isEqualToString:target] ||
+         [current hasPrefix:[target stringByAppendingString:@"/"]])) {
+        [session stop];
+    }
+    if (YTKACEURLIsFolder(url)) {
+        for (NSURL *item in YTKACEFolderMedia(url)) YTKACEForgetDownloadPosition(item);
+    } else {
+        YTKACEForgetDownloadPosition(url);
+    }
+}
+
 static NSString *YTKACECategoryKey(NSInteger segment) {
     NSArray<NSString *> *names = @[@"All", @"Playlists", @"Video", @"Audio", @"Shorts"];
     NSInteger index = MAX(0, MIN(segment, 4));
@@ -881,8 +899,10 @@ referenceSizeForHeaderInSection:(NSInteger)section {
 
 - (void)updateMiniPlayer {
     if (self.miniPlayerBar == nil) {
-        self.collectionView.contentInset = UIEdgeInsetsZero;
-        self.collectionView.scrollIndicatorInsets = UIEdgeInsetsZero;
+        // Room under the last row for the mini player that floats over it.
+        BOOL playing = YTKACEDownloadPlaybackSession.sharedSession.currentURL != nil;
+        self.collectionView.contentInset = UIEdgeInsetsMake(0.0, 0.0, playing ? 84.0 : 0.0, 0.0);
+        self.collectionView.scrollIndicatorInsets = self.collectionView.contentInset;
         return;
     }
     YTKACEDownloadPlaybackSession *session =
@@ -988,6 +1008,7 @@ referenceSizeForHeaderInSection:(NSInteger)section {
                 style:UIAlertActionStyleCancel handler:nil]];
             [confirm addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Delete")
                 style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *inner) {
+                    YTKACEReleaseDeletedMedia(folder);
                     [NSFileManager.defaultManager removeItemAtURL:folder error:nil];
                     [self reloadFiles];
                 }]];
@@ -1756,6 +1777,7 @@ didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)deleteURL:(NSURL *)url {
+    YTKACEReleaseDeletedMedia(url);
     [NSFileManager.defaultManager removeItemAtURL:url error:nil];
     for (NSURL *sidecar in YTKACESidecarURLs(url)) {
         [NSFileManager.defaultManager removeItemAtURL:sidecar error:nil];
@@ -1806,6 +1828,7 @@ didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
             __typeof__(self) strongSelf = weakSelf;
             if (strongSelf == nil) return;
             for (NSURL *url in strongSelf.files) {
+                YTKACEReleaseDeletedMedia(url);
                 [NSFileManager.defaultManager removeItemAtURL:url error:nil];
                 for (NSURL *sidecar in YTKACESidecarURLs(url)) {
                     [NSFileManager.defaultManager removeItemAtURL:sidecar error:nil];

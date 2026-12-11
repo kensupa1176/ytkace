@@ -36,6 +36,8 @@ FOUNDATION_EXPORT BOOL YTKACECompatibleDownloads(void);
 + (NSString *)descriptionFromPlayerResponse:(id)playerResponse;
 + (nullable NSString *)videoIDFromPlayerResponse:(id)playerResponse;
 + (nullable NSURL *)thumbnailURLFromPlayerResponse:(id)playerResponse;
+// The video's length in seconds, or 0 when the response doesn't say.
++ (NSTimeInterval)durationFromPlayerResponse:(id)playerResponse;
 @end
 
 NS_ASSUME_NONNULL_END

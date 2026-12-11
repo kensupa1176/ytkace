@@ -421,4 +421,25 @@ static YTKACEStreamOption *YTKACEOptionFromFormat(id format, BOOL adaptive) {
     return YTKACEURLValue(YTKACEStreamObject(candidate, @[@"URL", @"url"]));
 }
 
++ (NSTimeInterval)durationFromPlayerResponse:(id)playerResponse {
+    id details = YTKACEVideoDetails(playerResponse);
+    @try {
+        id value = [details valueForKey:@"lengthSeconds"];
+        if ([value respondsToSelector:@selector(doubleValue)] && [value doubleValue] > 0.0) {
+            return [value doubleValue];
+        }
+    } @catch (__unused NSException *exception) {
+    }
+    for (YTKACEStreamOption *option in [self optionsFromPlayerResponse:playerResponse]) {
+        @try {
+            id value = [option.rawFormat valueForKey:@"approxDurationMs"];
+            if ([value respondsToSelector:@selector(doubleValue)] && [value doubleValue] > 0.0) {
+                return [value doubleValue] / 1000.0;
+            }
+        } @catch (__unused NSException *exception) {
+        }
+    }
+    return 0.0;
+}
+
 @end

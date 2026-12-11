@@ -172,6 +172,7 @@ void YTKACERegisterDefaults(void) {
         @"YTKACE.Preference.Appearance.LaunchStyle": @0,
         @"YTKACE.Preference.Downloads.PhotosAlbum": @"YouTube",
         @"YTKACE.Preference.Downloads.KeepRunning": @YES,
+        @"YTKACE.Preference.Downloads.ResumePlayback": @NO,
         @"YTKACE.Preference.LiveActivity.Downloads": @YES,
         @"YTKACE.Preference.LiveActivity.NowPlaying": @YES,
         @"YTKACE.Preference.Downloads.CompatibleMP4": @YES,

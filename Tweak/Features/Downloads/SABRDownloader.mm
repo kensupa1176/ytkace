@@ -574,6 +574,10 @@ static NSData *YTKACESABRClientInfo(void) {
 @property(nonatomic, assign) int64_t roundDuration;
 @property(nonatomic, assign) NSInteger roundStartSequence;
 @property(nonatomic, assign) NSInteger roundEndSequence;
+// Where the media received so far ends, in milliseconds; a range download
+// asks from here and stops once it passes the range's end.
+@property(nonatomic, assign) BOOL hasMedia;
+@property(nonatomic, assign) int64_t mediaEnd;
 @end
 
 @implementation YTKACESABRTrack
@@ -612,6 +616,9 @@ static NSData *YTKACESABRClientInfo(void) {
 @property(nonatomic, assign) NSInteger stallRecoveryCount;
 @property(nonatomic, assign) BOOL sequentialFallback;
 @property(nonatomic, assign) BOOL finished;
+// Download a Range, in milliseconds; an end of 0 means the whole video.
+@property(nonatomic, assign) int64_t rangeStart;
+@property(nonatomic, assign) int64_t rangeEnd;
 @property(nonatomic, strong) NSMutableData *activeResponseData;
 @property(nonatomic, strong, nullable) NSHTTPURLResponse *activeResponse;
 @property(nonatomic, assign) NSInteger activeRequestNumber;
@@ -803,6 +810,17 @@ NSUInteger YTKACEPurgeDownloadScratch(BOOL includeActive) {
     track.roundEndSequence = 0;
 }
 
+- (BOOL)ranged {
+    return self.rangeEnd > self.rangeStart;
+}
+
+// The playback position the server is asked to send from: how much has come
+// in, or for a range, where the media so far ends.
+- (int64_t)playerTimeForTrack:(YTKACESABRTrack *)track {
+    if (![self ranged]) return track.downloadedDuration;
+    return track.hasMedia ? track.mediaEnd : self.rangeStart;
+}
+
 - (NSData *)requestBody {
     BOOL formatsInitialized = self.video.initialized || self.audio.initialized;
     if (formatsInitialized && self.mediaPhase == 0) {
@@ -810,8 +828,8 @@ NSUInteger YTKACEPurgeDownloadScratch(BOOL includeActive) {
     }
     NSInteger trackMode = self.combinedMode ? 0 : (self.mediaPhase == 2 ? 2 :
         ((self.mediaPhase == 1 || self.audioOnly) ? 1 : 0));
-    int64_t playerTime = (self.mediaPhase == 2 || self.combinedMode)
-        ? self.video.downloadedDuration : self.audio.downloadedDuration;
+    int64_t playerTime = [self playerTimeForTrack:(self.mediaPhase == 2 || self.combinedMode)
+        ? self.video : self.audio];
     NSInteger resolution = MAX(self.video.option.height, 360);
     NSDictionary *standalone = YTKACESABRStandaloneFor(self.identifier);
     NSData *nativeBody = standalone ? nil
@@ -1460,8 +1478,18 @@ NSUInteger YTKACEPurgeDownloadScratch(BOOL includeActive) {
         }
         return;
     }
-    [track.handle writeData:header.data];
-    track.downloadedBytes += (int64_t)header.data.length;
+    // A segment without its own start follows the one before it.
+    int64_t segmentStart = header.startTime == 0 && track.hasMedia
+        ? track.mediaEnd : header.startTime;
+    int64_t segmentEnd = segmentStart + MAX(header.duration, 0);
+    // Range downloads keep only the segments that reach into the range.
+    BOOL beforeRange = [self ranged] && header.duration > 0 && segmentEnd <= self.rangeStart;
+    track.hasMedia = YES;
+    track.mediaEnd = MAX(track.mediaEnd, segmentEnd);
+    if (!beforeRange) {
+        [track.handle writeData:header.data];
+        track.downloadedBytes += (int64_t)header.data.length;
+    }
     track.lastSequence = MAX(track.lastSequence, header.sequence);
     track.downloadedDuration += MAX(header.duration, 0);
     if (!track.hasRound) {
@@ -1487,7 +1515,23 @@ NSUInteger YTKACEPurgeDownloadScratch(BOOL includeActive) {
     if (track.endSequence != NSIntegerMax && track.lastSequence >= track.endSequence) {
         return YES;
     }
+    if ([self ranged]) {
+        if (!track.hasMedia) return NO;
+        return track.mediaEnd >= self.rangeEnd ||
+            (track.endTime > 0 && track.mediaEnd + 1000 >= track.endTime);
+    }
     return track.endTime > 0 && track.downloadedDuration + 1000 >= track.endTime;
+}
+
+// How far along the track is: through the video, or through the range.
+- (double)fractionForTrack:(YTKACESABRTrack *)track {
+    if (![self ranged]) {
+        return track.endTime > 0
+            ? (double)track.downloadedDuration / (double)track.endTime : 0.0;
+    }
+    int64_t stop = track.endTime > 0 ? MIN(self.rangeEnd, track.endTime) : self.rangeEnd;
+    int64_t span = MAX(stop - self.rangeStart, (int64_t)1);
+    return track.hasMedia ? (double)(track.mediaEnd - self.rangeStart) / (double)span : 0.0;
 }
 
 - (YTKACESABRTrack *)activeTrack {
@@ -1510,10 +1554,8 @@ NSUInteger YTKACEPurgeDownloadScratch(BOOL includeActive) {
 }
 
 - (void)sendProgressWithAudioBytes:(int64_t)audioBytes videoBytes:(int64_t)videoBytes {
-    double video = self.video.endTime > 0
-        ? (double)self.video.downloadedDuration / (double)self.video.endTime : 0.0;
-    double audio = self.audio.endTime > 0
-        ? (double)self.audio.downloadedDuration / (double)self.audio.endTime : 0.0;
+    double video = [self fractionForTrack:self.video];
+    double audio = [self fractionForTrack:self.audio];
     if (self.progress != nil) {
         audio = MIN(MAX(audio, 0.0), 1.0);
         video = MIN(MAX(video, 0.0), 1.0);
@@ -1862,8 +1904,29 @@ NSUInteger YTKACEPurgeDownloadScratch(BOOL includeActive) {
                      identifier:(NSString *)identifier
                       progress:(YTKACESABRProgress)progress
                     completion:(YTKACESABRCompletion)completion {
+    return [self downloadPlayerResponse:playerResponse videoOption:videoOption
+        audioOption:audioOption audioOnly:audioOnly videoID:videoID identifier:identifier
+        startTime:0.0 endTime:0.0 progress:progress completion:completion];
+}
+
++ (YTKACESABRTask *)downloadPlayerResponse:(id)playerResponse
+                   videoOption:(YTKACEStreamOption *)videoOption
+                   audioOption:(YTKACEStreamOption *)audioOption
+                     audioOnly:(BOOL)audioOnly
+                       videoID:(NSString *)videoID
+                     identifier:(NSString *)identifier
+                     startTime:(NSTimeInterval)startTime
+                       endTime:(NSTimeInterval)endTime
+                      progress:(YTKACESABRProgress)progress
+                    completion:(YTKACESABRCompletion)completion {
     YTKACESABRSession *session = [YTKACESABRSession new];
     YTKACESABRTask *task = [YTKACESABRTask new];
+    if (endTime > startTime) {
+        session.rangeStart = (int64_t)llround(MAX(startTime, 0.0) * 1000.0);
+        session.rangeEnd = (int64_t)llround(endTime * 1000.0);
+        YTKACEDownloadLog(identifier, @"SABR range %lld-%lld ms",
+            session.rangeStart, session.rangeEnd);
+    }
     session.playerResponse = playerResponse;
     session.video = [YTKACESABRTrack new];
     session.video.option = videoOption;

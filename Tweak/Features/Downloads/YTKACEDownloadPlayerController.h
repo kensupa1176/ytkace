@@ -3,6 +3,7 @@
 NS_ASSUME_NONNULL_BEGIN
 
 FOUNDATION_EXPORT CGFloat YTKACEDownloadProgressRatio(NSURL *URL);
+FOUNDATION_EXPORT void YTKACEForgetDownloadPosition(NSURL *URL);
 FOUNDATION_EXPORT UIView *YTKACELibraryVideoView(void);
 
 @class AVPlayer;

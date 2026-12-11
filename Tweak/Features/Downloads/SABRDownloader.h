@@ -68,6 +68,19 @@ FOUNDATION_EXPORT void YTKACEBuildNativeOnesieRequest(
                       progress:(nullable YTKACESABRProgress)progress
                     completion:(YTKACESABRCompletion)completion;
 
+// Download a Range: only the segments that cover start to end (seconds). The
+// files keep the video's own timestamps; the merge cuts them exactly.
++ (YTKACESABRTask *)downloadPlayerResponse:(id)playerResponse
+                   videoOption:(YTKACEStreamOption *)videoOption
+                   audioOption:(YTKACEStreamOption *)audioOption
+                     audioOnly:(BOOL)audioOnly
+                       videoID:(NSString *)videoID
+                     identifier:(NSString *)identifier
+                     startTime:(NSTimeInterval)startTime
+                       endTime:(NSTimeInterval)endTime
+                      progress:(nullable YTKACESABRProgress)progress
+                    completion:(YTKACESABRCompletion)completion;
+
 @end
 
 NS_ASSUME_NONNULL_END

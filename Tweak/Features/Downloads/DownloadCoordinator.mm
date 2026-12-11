@@ -6,6 +6,7 @@
 #import "DownloadProgressView.h"
 #import "DownloadControl.h"
 #import "ClipUploader.h"
+#import "ClipRangePicker.h"
 #import "FFmpegMuxer.h"
 #import "SABRDownloader.h"
 #import "DirectDownloader.h"
@@ -54,17 +55,23 @@
 @property(nonatomic, copy, nullable) NSString *folder;
 @property(nonatomic, assign) NSInteger folderIndex;
 @property(nonatomic, strong, nullable) NSDate *orderBase;
-// Download a Range: the part kept after the download, and whether it's then
-// posted to the account's channel.
+// Download a Range: the part that's downloaded and kept, and whether it's
+// then posted to the account's channel.
 @property(nonatomic, assign) NSTimeInterval clipStart;
 @property(nonatomic, assign) NSTimeInterval clipEnd;
-@property(nonatomic, assign) BOOL clipTrimmed;
 @property(nonatomic, assign) BOOL uploadsClip;
 @property(nonatomic, copy, nullable) NSString *clipSourceTitle;
 @end
 
 extern double YTKACESponsorActiveTime(void);
 extern double YTKACESponsorActiveDuration(void);
+NSString *YTKACESponsorActiveVideoID(void);
+void YTKACESponsorSeekActive(double time);
+id YTKACESponsorActiveController(void);
+
+static BOOL YTKACEJobIsClip(YTKACEDownloadJob *job) {
+    return job.clipEnd > job.clipStart;
+}
 
 static const void *YTKACEShortsFullscreenKey = &YTKACEShortsFullscreenKey;
 static const void *YTKACEShortsFullscreenAlphaKey =
@@ -1210,6 +1217,7 @@ void YTKACESaveVideoToPhotosFileWithDate(NSURL *url, NSDate *date,
     }
     self.playerResponse = response;
     self.downloadSourceView = sourceView;
+    self.pendingClip = nil;
     __weak YTKACEDownloadCoordinator *weakSelf = self;
     UIImage *chevron = [self menuIcon:@"chevron.right"];
     BOOL autoSkip = YTKACEFeatureEnabled(@"autoSkipShorts");
@@ -1683,6 +1691,9 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     job.folder = self.pendingFolder;
     job.folderIndex = self.pendingFolderIndex;
     job.orderBase = self.pendingOrderBase;
+    // Taken now: choosing captions may wait for a tap, and the range must not
+    // be lost in between.
+    [self applyPendingClipToJob:job];
     job.useDirect = YTKACEDirectDownloadsEnabled() && !self.forceSABRNext;
     self.forceSABRNext = NO;
     if (!job.useDirect && self.directOptions.count != 0 &&
@@ -1699,61 +1710,68 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
 }
 
 - (void)showClipRangeFromView:(UIView *)anchor {
-    NSString *videoID = [YTKACEStreamResolver videoIDFromPlayerResponse:self.playerResponse] ?: @"";
-    double now = YTKACESponsorActiveTime();
-    double length = YTKACESponsorActiveDuration();
+    id response = self.playerResponse;
+    NSString *videoID = [YTKACEStreamResolver videoIDFromPlayerResponse:response] ?: @"";
+    // The player above the sheet can only preview the video it's playing.
+    BOOL live = videoID.length != 0 && [YTKACESponsorActiveVideoID() isEqualToString:videoID];
+    double duration = live ? YTKACESponsorActiveDuration() : 0.0;
+    if (!isfinite(duration) || duration <= 0.0) {
+        duration = [YTKACEStreamResolver durationFromPlayerResponse:response];
+    }
+    double now = live ? YTKACESponsorActiveTime() : 0.0;
     if (!isfinite(now) || now < 0.0) now = 0.0;
     double end = now + 60.0;
-    if (isfinite(length) && length > 0.0) end = MIN(end, length);
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:YTKACELocalized(@"Download a Range")
-                         message:YTKACELocalized(@"Enter as 1:23 or 1:02:03.")
-                  preferredStyle:UIAlertControllerStyleAlert];
-    NSArray<NSString *> *values = @[YTKACEClipTimeText(now), YTKACEClipTimeText(end)];
-    NSArray<NSString *> *labels = @[YTKACELocalized(@"Start"), YTKACELocalized(@"End")];
-    for (NSUInteger index = 0; index < 2; index++) {
-        [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
-            field.placeholder = labels[index];
-            field.text = values[index];
-            field.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
-            field.clearButtonMode = UITextFieldViewModeWhileEditing;
-        }];
-    }
+    if (isfinite(duration) && duration > 0.0) end = MIN(end, duration);
     __weak YTKACEDownloadCoordinator *weakSelf = self;
-    __weak UIAlertController *weakAlert = alert;
-    void (^start)(BOOL) = ^(BOOL upload) {
-        NSTimeInterval from = YTKACEParseClipTime(weakAlert.textFields[0].text ?: @"");
-        NSTimeInterval to = YTKACEParseClipTime(weakAlert.textFields[1].text ?: @"");
-        if (from < 0.0 || to <= from) {
-            [weakSelf showAlertWithTitle:YTKACELocalized(@"Download a Range")
-                message:YTKACELocalized(@"The end has to come after the start.")];
-            return;
+    YTKACEClipRangeController *picker = [[YTKACEClipRangeController alloc]
+        initWithTitle:[YTKACEStreamResolver titleFromPlayerResponse:response]
+             duration:duration start:now end:end
+              handler:^(NSTimeInterval from, NSTimeInterval to, BOOL audioOnly, BOOL upload) {
+        YTKACEDownloadCoordinator *strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        strongSelf.playerResponse = response;
+        strongSelf.pendingClip = @{@"videoID": videoID, @"start": @(from), @"end": @(to),
+                                   @"upload": @(upload), @"time": @(NSDate.date.timeIntervalSince1970)};
+        YTKACEDownloadLog(@"clip", @"range %.1f-%.1f audio=%d upload=%d", from, to, audioOnly, upload);
+        if (audioOnly) {
+            [strongSelf resolveAudioDestinationFromView:anchor then:^{
+                [weakSelf startAudioDownload];
+            }];
+        } else {
+            [strongSelf resolveSaveDestinationFromView:anchor then:^{
+                [weakSelf startVideoDownloadForCategory:@"Video"];
+            }];
         }
-        weakSelf.pendingClip = @{@"videoID": videoID, @"start": @(from), @"end": @(to),
-                                 @"upload": @(upload), @"time": @(NSDate.date.timeIntervalSince1970)};
-        [weakSelf resolveSaveDestinationFromView:anchor then:^{
-            [weakSelf startVideoDownloadForCategory:@"Video"];
-        }];
-    };
-    [alert addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Download")
-        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) { start(NO); }]];
-    [alert addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Download and Post to YouTube")
-        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) { start(YES); }]];
-    [alert addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Cancel")
-        style:UIAlertActionStyleCancel handler:nil]];
-    [[self topViewController] presentViewController:alert animated:YES completion:nil];
+    }];
+    if (live) {
+        picker.chapters = YTKACEVideoChapters(duration);
+        picker.currentTime = ^NSTimeInterval {
+            return YTKACESponsorActiveTime();
+        };
+        picker.seek = ^(NSTimeInterval time) {
+            YTKACESponsorSeekActive(time);
+        };
+        picker.playback = ^(BOOL play) {
+            id controller = YTKACESponsorActiveController();
+            SEL selector = NSSelectorFromString(play ? @"play" : @"pause");
+            if ([controller respondsToSelector:selector]) {
+                ((void (*)(id, SEL))objc_msgSend)(controller, selector);
+            }
+        };
+    }
+    [picker presentFromViewController:[self topViewController]];
 }
 
-// The range chosen in the dialog goes to the download it started.
+// The range chosen in the sheet goes to the download it started.
 - (void)applyPendingClipToJob:(YTKACEDownloadJob *)job {
     NSDictionary *clip = self.pendingClip;
-    if (clip == nil) return;
+    if (clip == nil || YTKACEJobIsClip(job)) return;
     self.pendingClip = nil;
     if (![clip[@"videoID"] isEqual:job.videoID ?: @""] ||
         NSDate.date.timeIntervalSince1970 - [clip[@"time"] doubleValue] > 600.0) return;
     job.clipStart = [clip[@"start"] doubleValue];
     job.clipEnd = [clip[@"end"] doubleValue];
-    job.uploadsClip = [clip[@"upload"] boolValue];
+    job.uploadsClip = [clip[@"upload"] boolValue] && !job.audioOnly;
     job.clipSourceTitle = job.title;
     NSString *range = [NSString stringWithFormat:@"%@〜%@", YTKACEClipTimeText(job.clipStart),
                        YTKACEClipTimeText(job.clipEnd)];
@@ -1784,11 +1802,16 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
         // Playlist batches keep their own place; single downloads are
         // remembered here in case YouTube is closed mid-download.
         if (job.folder.length == 0 && !job.sharesFile && job.videoID.length != 0) {
-            YTKACERememberPendingDownload(job.identifier, @{
+            NSMutableDictionary *entry = [@{
                 @"videoID": job.videoID, @"title": job.title ?: @"",
                 @"audioOnly": @(job.audioOnly), @"height": @(job.videoOption.height),
                 @"photos": @(job.savesToPhotos)
-            });
+            } mutableCopy];
+            if (YTKACEJobIsClip(job)) {
+                entry[@"clipStart"] = @(job.clipStart);
+                entry[@"clipEnd"] = @(job.clipEnd);
+            }
+            YTKACERememberPendingDownload(job.identifier, entry);
         }
         [YTKACEDownloadProgressView.sharedView beginJob:job.identifier
             title:job.title thumbnailURL:job.thumbnailURL];
@@ -1832,6 +1855,10 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     job.folder = old.folder;
     job.folderIndex = old.folderIndex;
     job.orderBase = old.orderBase;
+    job.clipStart = old.clipStart;
+    job.clipEnd = old.clipEnd;
+    job.uploadsClip = old.uploadsClip;
+    job.clipSourceTitle = old.clipSourceTitle;
     YTKACEDownloadLog(job.identifier, @"retry of %@", identifier);
     [self launchJob:job];
 }
@@ -1947,6 +1974,21 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
                             folder:(NSString *)folder
                        folderIndex:(NSInteger)folderIndex
                          orderBase:(NSDate *)orderBase {
+    return [self enqueueDownloadForResponse:response quality:quality audioOnly:audioOnly
+                              savesToPhotos:savesToPhotos sharesFile:sharesFile folder:folder
+                                folderIndex:folderIndex orderBase:orderBase clipStart:0.0 clipEnd:0.0];
+}
+
+- (BOOL)enqueueDownloadForResponse:(id)response
+                           quality:(NSInteger)quality
+                         audioOnly:(BOOL)audioOnly
+                     savesToPhotos:(BOOL)savesToPhotos
+                        sharesFile:(BOOL)sharesFile
+                            folder:(NSString *)folder
+                       folderIndex:(NSInteger)folderIndex
+                         orderBase:(NSDate *)orderBase
+                         clipStart:(NSTimeInterval)clipStart
+                           clipEnd:(NSTimeInterval)clipEnd {
     if (response == nil) return NO;
     YTKACEStreamOption *audio =
         [YTKACEStreamResolver audioOptionsFromPlayerResponse:response].firstObject;
@@ -1975,8 +2017,15 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     self.pendingFolder = folder.length != 0 ? [self safeFilename:folder] : nil;
     self.pendingFolderIndex = folderIndex;
     self.pendingOrderBase = orderBase;
+    NSDictionary *previousClip = self.pendingClip;
+    NSString *videoID = [YTKACEStreamResolver videoIDFromPlayerResponse:response] ?: @"";
+    self.pendingClip = clipEnd > clipStart
+        ? @{@"videoID": videoID, @"start": @(clipStart), @"end": @(clipEnd), @"upload": @NO,
+            @"time": @(NSDate.date.timeIntervalSince1970)}
+        : nil;
     [self beginSABRDownloadVideo:video audio:audio audioOnly:audioOnly
                         category:audioOnly ? @"Audio" : @"Video"];
+    self.pendingClip = previousClip;
     self.playerResponse = previousResponse;
     self.pendingSavesToPhotos = previousPhotos;
     self.pendingSharesFile = previousShare;
@@ -2015,6 +2064,18 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
                        phase:(NSInteger)mediaPhase {
     job.audioBytes = audioBytes;
     job.videoBytes = videoBytes;
+    if (YTKACEJobIsClip(job)) {
+        double fraction = job.audioOnly ? audioProgress : audioProgress * 0.15 + videoProgress * 0.85;
+        fraction = MIN(MAX(fraction, 0.0), 1.0);
+        int64_t received = audioBytes + (job.audioOnly ? 0 : videoBytes);
+        int64_t expected = fraction > 0.02 ? (int64_t)((double)received / fraction) : 0;
+        NSString *clipStage = job.audioOnly || mediaPhase == 1
+            ? YTKACELocalized(@"Downloading audio") : YTKACELocalized(@"Downloading video");
+        [YTKACEDownloadProgressView.sharedView updateJob:job.identifier
+            stage:clipStage progress:fraction * 0.95
+            downloadedBytes:received totalBytes:MAX(expected, received)];
+        return;
+    }
     int64_t audioTotal = MAX((int64_t)job.audioOption.contentLength, 0);
     int64_t videoTotal = job.audioOnly ? 0 :
         MAX((int64_t)job.videoOption.contentLength, 0);
@@ -2050,6 +2111,7 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
             URLByAppendingPathComponent:@"final.m4a"];
         YTKACEDownloadLog(job.identifier, @"audio remux start");
         [YTKACEFFmpegMuxer remuxAudioURL:audioURL outputURL:output
+            startTime:job.clipStart endTime:job.clipEnd
             completion:^(NSError *remuxError) {
                 if (remuxError != nil) {
                     [YTKACEDownloadProgressView.sharedView
@@ -2115,6 +2177,7 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     job.directTask = [YTKACEDirectDownloader downloadVideoID:job.videoID
         videoOption:job.audioOnly ? nil : job.videoOption audioOption:job.audioOption
         audioOnly:job.audioOnly identifier:job.identifier
+        startTime:job.clipStart endTime:job.clipEnd
         progress:^(double audioProgress, double videoProgress,
                    int64_t audioBytes, int64_t videoBytes, NSInteger mediaPhase) {
             [weakSelf reportProgressForJob:job audioProgress:audioProgress
@@ -2160,6 +2223,7 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     job.sabrTask = [YTKACESABRDownloader downloadPlayerResponse:job.playerResponse
         videoOption:job.videoOption audioOption:job.audioOption audioOnly:job.audioOnly
         videoID:job.videoID identifier:job.identifier
+        startTime:job.clipStart endTime:job.clipEnd
         progress:^(double audioProgress, double videoProgress,
                    int64_t audioBytes, int64_t videoBytes,
                    NSInteger mediaPhase) {
@@ -2256,7 +2320,9 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     NSURL *base = [destination URLByDeletingPathExtension];
     NSString *videoID = job.videoID;
     NSString *author = job.author;
-    YTKACEAttachSponsorSegments(destination, videoID, author);
+    NSTimeInterval clipStart = job.clipStart;
+    NSTimeInterval clipEnd = job.clipEnd;
+    YTKACEAttachClipSponsorSegments(destination, videoID, author, clipStart, clipEnd);
     if (job.thumbnailURL == nil) return;
     NSURL *imageURL = [base URLByAppendingPathExtension:@"jpg"];
     NSString *identifier = job.identifier;
@@ -2279,17 +2345,41 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
                         YTKACEDownloadLog(identifier, @"thumbnail sidecar kept error=%@",
                             embedError.localizedDescription);
                     }
-                    YTKACEAttachSponsorSegments(destination, videoID, author);
+                    YTKACEAttachClipSponsorSegments(destination, videoID, author, clipStart, clipEnd);
                     [NSNotificationCenter.defaultCenter
                         postNotificationName:@"YTKACEDownloadLibraryChanged" object:nil];
                 }];
         } else {
             YTKACEDownloadLog(identifier, @"thumbnail failed error=%@",
                 error.localizedDescription ?: @"empty response");
-            YTKACEAttachSponsorSegments(destination, videoID, author);
+            YTKACEAttachClipSponsorSegments(destination, videoID, author, clipStart, clipEnd);
         }
     }];
     [task resume];
+}
+
+// Captions inside the range, moved so the range starts at zero.
+static NSArray<NSDictionary *> *YTKACEClipCues(NSArray<NSDictionary *> *cues,
+                                              NSTimeInterval start, NSTimeInterval end) {
+    NSMutableArray<NSDictionary *> *kept = [NSMutableArray array];
+    for (NSDictionary *cue in cues) {
+        id startValue = cue[@"start"];
+        if (![startValue respondsToSelector:@selector(doubleValue)]) continue;
+        double from = [startValue doubleValue];
+        id endValue = cue[@"end"];
+        id durationValue = cue[@"duration"];
+        double to = [endValue respondsToSelector:@selector(doubleValue)] ? [endValue doubleValue]
+            : from + ([durationValue respondsToSelector:@selector(doubleValue)] ? [durationValue doubleValue] : 0.0);
+        if (to <= start || from >= end) continue;
+        NSMutableDictionary *moved = [cue mutableCopy];
+        double newStart = MAX(from, start) - start;
+        double newEnd = MIN(to, end) - start;
+        moved[@"start"] = @(newStart);
+        if (endValue != nil) moved[@"end"] = @(newEnd);
+        if (durationValue != nil) moved[@"duration"] = @(newEnd - newStart);
+        [kept addObject:moved];
+    }
+    return kept;
 }
 
 - (void)attachSubtitlesForJob:(YTKACEDownloadJob *)job
@@ -2305,7 +2395,9 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
         return;
     }
     NSString *language = job.captionLanguage;
-    YTKACEFetchCuesForURL(job.captionURL, ^(NSArray<NSDictionary *> *cues) {
+    YTKACEFetchCuesForURL(job.captionURL, ^(NSArray<NSDictionary *> *fetched) {
+        NSArray<NSDictionary *> *cues = YTKACEJobIsClip(job)
+            ? YTKACEClipCues(fetched, job.clipStart, job.clipEnd) : fetched;
         if (cues.count == 0) {
             YTKACEDownloadLog(@"subs", @"no captions for %@", job.identifier);
             handler();
@@ -2337,28 +2429,6 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
 - (void)saveCompletedURL:(NSURL *)URL
                       job:(YTKACEDownloadJob *)job
                 extension:(NSString *)extension {
-    if (job.clipEnd > job.clipStart && !job.clipTrimmed) {
-        job.clipTrimmed = YES;
-        NSString *identifier = job.identifier;
-        [YTKACEDownloadProgressView.sharedView updateJob:identifier stage:YTKACELocalized(@"Cutting")
-            progress:0.0 downloadedBytes:0 totalBytes:0];
-        __weak YTKACEDownloadCoordinator *weakSelf = self;
-        YTKACETrimMedia(URL, job.clipStart, job.clipEnd, extension, ^(double fraction) {
-            [YTKACEDownloadProgressView.sharedView updateJob:identifier stage:YTKACELocalized(@"Cutting")
-                progress:fraction downloadedBytes:0 totalBytes:0];
-        }, ^(NSURL *trimmed, NSError *error) {
-            if (trimmed == nil) {
-                YTKACEDownloadLog(identifier, @"cut failed error=%@", error.localizedDescription ?: @"");
-                [NSFileManager.defaultManager removeItemAtURL:URL.URLByDeletingLastPathComponent error:nil];
-                [YTKACEDownloadProgressView.sharedView finishJob:identifier success:NO
-                    message:YTKACELocalized(@"Couldn't cut the range.")];
-                [weakSelf.activeJobs removeObjectForKey:identifier];
-                return;
-            }
-            [weakSelf saveCompletedURL:trimmed job:job extension:extension];
-        });
-        return;
-    }
     NSURL *destination = [self destinationForJob:job extension:extension];
     NSError *error = nil;
     [NSFileManager.defaultManager moveItemAtURL:URL toURL:destination error:&error];
@@ -2584,7 +2654,7 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
         videoURL.lastPathComponent, audioURL.lastPathComponent);
     __weak YTKACEDownloadCoordinator *weakSelf = self;
     [YTKACEFFmpegMuxer remuxVideoURL:videoURL audioURL:audioURL
-        outputURL:output completion:^(NSError *error) {
+        outputURL:output startTime:job.clipStart endTime:job.clipEnd completion:^(NSError *error) {
             if (error != nil) {
                 [YTKACEDownloadProgressView.sharedView finishJob:job.identifier
                     success:NO message:YTKACELocalized(@"Failed")];

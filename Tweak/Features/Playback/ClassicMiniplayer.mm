@@ -3,6 +3,7 @@
 #import "../../Runtime/Localization.h"
 #import "../../Runtime/Preferences.h"
 #import "../Downloads/DownloadLog.h"
+#import "../Downloads/YTKACEDownloadPlayerController.h"
 
 #import <MediaPlayer/MediaPlayer.h>
 #import <QuartzCore/QuartzCore.h>
@@ -348,12 +349,15 @@ static UIView *YTKACEMiniBarLayerHitTest(UIView *receiver, SEL selector, CGPoint
         [self.bar setNeedsLayout];
     }
     if (self.ticks++ % 20 != 0) return;
-    NSDictionary *info = MPNowPlayingInfoCenter.defaultCenter.nowPlayingInfo;
-    NSString *title = info[MPMediaItemPropertyTitle];
-    NSString *artist = info[MPMediaItemPropertyArtist];
-    self.bar.titleLabel.text = [title isKindOfClass:NSString.class] ? title : @"";
-    self.bar.channelLabel.text = [artist isKindOfClass:NSString.class] ? artist : @"";
-    [self.bar setPlaying:[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue] > 0.0];
+    // Now Playing describes downloaded media while one is loaded, not this video.
+    if (YTKACEDownloadPlaybackSession.existingSession.currentURL == nil) {
+        NSDictionary *info = MPNowPlayingInfoCenter.defaultCenter.nowPlayingInfo;
+        NSString *title = info[MPMediaItemPropertyTitle];
+        NSString *artist = info[MPMediaItemPropertyArtist];
+        self.bar.titleLabel.text = [title isKindOfClass:NSString.class] ? title : @"";
+        self.bar.channelLabel.text = [artist isKindOfClass:NSString.class] ? artist : @"";
+        [self.bar setPlaying:[info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue] > 0.0];
+    }
     [self hideOwnButtonsIn:miniplayer depth:0];
 }
 
@@ -423,9 +427,28 @@ static UIView *YTKACEMiniBarLayerHitTest(UIView *receiver, SEL selector, CGPoint
 
 static IMP YTKACEOrigMiniplayerDidLayout;
 static IMP YTKACEOrigActivateMiniBar;
+// YouTube's floating miniplayer, in any style.
+static __weak UIViewController *YTKACEFloatingMiniplayer;
+
+void YTKACECloseYouTubeMiniplayer(void) {
+    UIViewController *controller = YTKACEFloatingMiniplayer;
+    UIView *miniplayer = YTKACEMiniplayerValue(controller, @"watchFloatingMiniplayerView");
+    if (controller == nil || miniplayer == nil || miniplayer.window == nil ||
+        miniplayer.hidden || miniplayer.alpha < 0.05) {
+        return;
+    }
+    // Only the small one; never the watch page itself.
+    CGRect frame = [miniplayer convertRect:miniplayer.bounds toView:nil];
+    if (CGRectGetWidth(frame) >= CGRectGetWidth(miniplayer.window.bounds) * 0.75) return;
+    SEL close = NSSelectorFromString(@"miniplayerViewDidTapClose:");
+    if (![controller respondsToSelector:close]) return;
+    YTKACEMiniplayerNote(@"closed for downloaded media");
+    ((void (*)(id, SEL, id))objc_msgSend)(controller, close, miniplayer);
+}
 
 static void YTKACEActivateMiniBar(UIViewController *receiver, SEL selector, BOOL activate, BOOL fetch) {
     ((void (*)(id, SEL, BOOL, BOOL))YTKACEOrigActivateMiniBar)(receiver, selector, activate, fetch);
+    YTKACEFloatingMiniplayer = receiver;
     YTKACEMiniplayerNote(@"activate=%d style=%ld", activate, (long)YTKACEMiniplayerStyle());
     if (YTKACEMiniplayerStyle() != YTKACEMiniplayerBar) return;
     __weak UIViewController *weakReceiver = receiver;
@@ -439,6 +462,7 @@ static void YTKACEMiniplayerDidLayout(UIViewController *receiver, SEL selector) 
     if (YTKACEOrigMiniplayerDidLayout != NULL) {
         ((void (*)(id, SEL))YTKACEOrigMiniplayerDidLayout)(receiver, selector);
     }
+    YTKACEFloatingMiniplayer = receiver;
     static BOOL noted;
     if (!noted) {
         noted = YES;

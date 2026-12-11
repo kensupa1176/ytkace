@@ -25,6 +25,13 @@ static void YTKACESetWatchViewLayout(id self, SEL _cmd, long long layout) {
     YTKACEDebugLog(@"pip", @"watch layout=%lld", layout);
 }
 
+BOOL YTKACEYouTubeWatchExpanded(void) {
+    id layer = YTKACEWatchLayer;
+    SEL expanded = NSSelectorFromString(@"isWatchExpanded");
+    if (layer == nil || ![layer respondsToSelector:expanded]) return NO;
+    return ((BOOL (*)(id, SEL))objc_msgSend)(layer, expanded);
+}
+
 // The watch page is collapsed into the miniplayer.
 static BOOL YTKACEMiniplayerBlocksPiP(void) {
     if (!YTKACEFeatureEnabled(YTKACEMiniplayerPiPKey)) return NO;

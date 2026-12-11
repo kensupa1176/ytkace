@@ -261,6 +261,217 @@ static YTKACEStreamOption *YTKACEDirectMatch(NSArray<YTKACEStreamOption *> *opti
     return nil;
 }
 
+// Download a Range finds its bytes from the file's own index: the sidx box of
+// an MP4, the Cues of a WebM. Each entry is the byte offset where a piece
+// starts and its time in milliseconds; the last entry is where the media ends.
+typedef NS_ENUM(NSInteger, YTKACEDirectIndexResult) {
+    YTKACEDirectIndexFound,
+    YTKACEDirectIndexNeedsMore,
+    YTKACEDirectIndexUnavailable
+};
+
+static uint64_t YTKACEDirectBigEndian(const uint8_t *bytes, NSUInteger count) {
+    uint64_t value = 0;
+    for (NSUInteger i = 0; i < count; i++) value = (value << 8) | bytes[i];
+    return value;
+}
+
+static YTKACEDirectIndexResult YTKACEDirectMP4Index(NSData *head, int64_t total,
+                                                    int64_t *initEnd,
+                                                    NSArray<NSArray<NSNumber *> *> **entries,
+                                                    int64_t *needed) {
+    const uint8_t *bytes = (const uint8_t *)head.bytes;
+    uint64_t length = head.length;
+    uint64_t position = 0;
+    int64_t moovEnd = -1;
+    for (;;) {
+        if (position + 16 > length) {
+            *needed = (int64_t)position + 64 * 1024;
+            return YTKACEDirectIndexNeedsMore;
+        }
+        uint64_t size = YTKACEDirectBigEndian(bytes + position, 4);
+        const uint8_t *type = bytes + position + 4;
+        uint64_t headerSize = 8;
+        if (size == 1) {
+            size = YTKACEDirectBigEndian(bytes + position + 8, 8);
+            headerSize = 16;
+        }
+        if (size < headerSize) return YTKACEDirectIndexUnavailable;
+        if (memcmp(type, "moov", 4) == 0) moovEnd = (int64_t)(position + size);
+        if (memcmp(type, "moof", 4) == 0 || memcmp(type, "mdat", 4) == 0) {
+            return YTKACEDirectIndexUnavailable;
+        }
+        if (memcmp(type, "sidx", 4) != 0) {
+            position += size;
+            continue;
+        }
+        if (moovEnd < 0) return YTKACEDirectIndexUnavailable;
+        if (position + size > length) {
+            *needed = (int64_t)(position + size);
+            return YTKACEDirectIndexNeedsMore;
+        }
+        const uint8_t *box = bytes + position + headerSize;
+        uint64_t boxLength = size - headerSize;
+        uint8_t version = box[0];
+        uint64_t cursor = 8;
+        if (boxLength < 32) return YTKACEDirectIndexUnavailable;
+        uint64_t timescale = YTKACEDirectBigEndian(box + cursor, 4);
+        cursor += 4;
+        uint64_t time = 0, firstOffset = 0;
+        if (version == 0) {
+            time = YTKACEDirectBigEndian(box + cursor, 4);
+            firstOffset = YTKACEDirectBigEndian(box + cursor + 4, 4);
+            cursor += 8;
+        } else {
+            time = YTKACEDirectBigEndian(box + cursor, 8);
+            firstOffset = YTKACEDirectBigEndian(box + cursor + 8, 8);
+            cursor += 16;
+        }
+        cursor += 2;
+        uint64_t count = YTKACEDirectBigEndian(box + cursor, 2);
+        cursor += 2;
+        if (timescale == 0 || count == 0 || cursor + count * 12 > boxLength) {
+            return YTKACEDirectIndexUnavailable;
+        }
+        uint64_t offset = position + size + firstOffset;
+        NSMutableArray<NSArray<NSNumber *> *> *list = [NSMutableArray array];
+        for (uint64_t i = 0; i < count; i++, cursor += 12) {
+            uint64_t reference = YTKACEDirectBigEndian(box + cursor, 4);
+            // A reference to another sidx; YouTube's files don't nest them.
+            if (reference & 0x80000000ULL) return YTKACEDirectIndexUnavailable;
+            [list addObject:@[@(offset), @((int64_t)(time * 1000 / timescale))]];
+            offset += reference & 0x7FFFFFFFULL;
+            time += YTKACEDirectBigEndian(box + cursor + 4, 4);
+        }
+        [list addObject:@[@(total > 0 ? MIN((int64_t)offset, total) : (int64_t)offset),
+                          @((int64_t)(time * 1000 / timescale))]];
+        *initEnd = moovEnd;
+        *entries = list;
+        return YTKACEDirectIndexFound;
+    }
+}
+
+static BOOL YTKACEEBMLRead(const uint8_t *bytes, uint64_t length, uint64_t *position,
+                           BOOL keepMarker, uint64_t *value, BOOL *unknown) {
+    if (*position >= length) return NO;
+    uint8_t first = bytes[*position];
+    NSUInteger width = 1;
+    while (width <= 8 && (first & (0x80 >> (width - 1))) == 0) width++;
+    if (width > 8 || *position + width > length) return NO;
+    uint64_t result = keepMarker ? first : (first & (0xFF >> width));
+    BOOL allOnes = (first & (0xFF >> width)) == (0xFF >> width);
+    for (NSUInteger i = 1; i < width; i++) {
+        uint8_t byte = bytes[*position + i];
+        result = (result << 8) | byte;
+        if (byte != 0xFF) allOnes = NO;
+    }
+    *position += width;
+    *value = result;
+    if (unknown != NULL) *unknown = allOnes;
+    return YES;
+}
+
+static YTKACEDirectIndexResult YTKACEDirectWebMIndex(NSData *head, int64_t total,
+                                                     int64_t *initEnd,
+                                                     NSArray<NSArray<NSNumber *> *> **entries,
+                                                     int64_t *needed) {
+    const uint8_t *bytes = (const uint8_t *)head.bytes;
+    uint64_t length = head.length;
+    uint64_t position = 0, identifier = 0, size = 0;
+    BOOL unknown = NO;
+    *needed = (int64_t)length + 256 * 1024;
+    if (!YTKACEEBMLRead(bytes, length, &position, YES, &identifier, NULL) ||
+        identifier != 0x1A45DFA3 ||
+        !YTKACEEBMLRead(bytes, length, &position, NO, &size, NULL)) {
+        return YTKACEDirectIndexUnavailable;
+    }
+    position += size;
+    if (!YTKACEEBMLRead(bytes, length, &position, YES, &identifier, NULL) ||
+        !YTKACEEBMLRead(bytes, length, &position, NO, &size, &unknown)) {
+        return YTKACEDirectIndexNeedsMore;
+    }
+    if (identifier != 0x18538067) return YTKACEDirectIndexUnavailable;
+    uint64_t segmentStart = position;
+    uint64_t scale = 1000000;
+    int64_t mediaStart = -1;
+    for (;;) {
+        uint64_t elementStart = position;
+        if (!YTKACEEBMLRead(bytes, length, &position, YES, &identifier, NULL) ||
+            !YTKACEEBMLRead(bytes, length, &position, NO, &size, &unknown)) {
+            return YTKACEDirectIndexNeedsMore;
+        }
+        // Clusters before any Cues: the index sits at the end, out of reach.
+        if (identifier == 0x1F43B675) return YTKACEDirectIndexUnavailable;
+        BOOL info = identifier == 0x1549A966;
+        BOOL cues = identifier == 0x1C53BB6B;
+        if (unknown) return YTKACEDirectIndexUnavailable;
+        if (!info && !cues) {
+            position += size;
+            continue;
+        }
+        if (position + size > length) {
+            *needed = (int64_t)(position + size);
+            return YTKACEDirectIndexNeedsMore;
+        }
+        uint64_t end = position + size;
+        if (info) {
+            while (position < end) {
+                uint64_t child = 0, childSize = 0;
+                if (!YTKACEEBMLRead(bytes, end, &position, YES, &child, NULL) ||
+                    !YTKACEEBMLRead(bytes, end, &position, NO, &childSize, NULL)) break;
+                if (child == 0x2AD7B1 && childSize <= 8 && position + childSize <= end) {
+                    scale = YTKACEDirectBigEndian(bytes + position, (NSUInteger)childSize);
+                }
+                position += childSize;
+            }
+            position = end;
+            continue;
+        }
+        mediaStart = (int64_t)elementStart;
+        NSMutableArray<NSArray<NSNumber *> *> *list = [NSMutableArray array];
+        while (position < end) {
+            uint64_t point = 0, pointSize = 0;
+            if (!YTKACEEBMLRead(bytes, end, &position, YES, &point, NULL) ||
+                !YTKACEEBMLRead(bytes, end, &position, NO, &pointSize, NULL)) break;
+            uint64_t pointEnd = MIN(position + pointSize, end);
+            if (point != 0xBB) {
+                position = pointEnd;
+                continue;
+            }
+            uint64_t cueTime = 0, cluster = UINT64_MAX;
+            while (position < pointEnd) {
+                uint64_t child = 0, childSize = 0;
+                if (!YTKACEEBMLRead(bytes, pointEnd, &position, YES, &child, NULL) ||
+                    !YTKACEEBMLRead(bytes, pointEnd, &position, NO, &childSize, NULL)) break;
+                uint64_t childEnd = MIN(position + childSize, pointEnd);
+                if (child == 0xB3 && childSize <= 8) {
+                    cueTime = YTKACEDirectBigEndian(bytes + position, (NSUInteger)childSize);
+                } else if (child == 0xB7) {
+                    while (position < childEnd) {
+                        uint64_t field = 0, fieldSize = 0;
+                        if (!YTKACEEBMLRead(bytes, childEnd, &position, YES, &field, NULL) ||
+                            !YTKACEEBMLRead(bytes, childEnd, &position, NO, &fieldSize, NULL)) break;
+                        if (field == 0xF1 && fieldSize <= 8 && cluster == UINT64_MAX) {
+                            cluster = YTKACEDirectBigEndian(bytes + position, (NSUInteger)fieldSize);
+                        }
+                        position += fieldSize;
+                    }
+                }
+                position = childEnd;
+            }
+            position = pointEnd;
+            if (cluster == UINT64_MAX) continue;
+            [list addObject:@[@((int64_t)(segmentStart + cluster)),
+                              @((int64_t)(cueTime * scale / 1000000))]];
+        }
+        if (list.count == 0 || total <= 0) return YTKACEDirectIndexUnavailable;
+        [list addObject:@[@(total), @(INT64_MAX)]];
+        *initEnd = mediaStart;
+        *entries = list;
+        return YTKACEDirectIndexFound;
+    }
+}
+
 @interface YTKACEDirectJob : NSObject
 @property(nonatomic, copy) NSString *videoID;
 @property(nonatomic, copy) NSString *identifier;
@@ -281,6 +492,76 @@ static YTKACEStreamOption *YTKACEDirectMatch(NSArray<YTKACEStreamOption *> *opti
     return YES;
 }
 
+// One ranged request, retried, with the link renewed when it has expired.
+- (NSData *)fetchFrom:(int64_t)from
+                   to:(int64_t)to
+               option:(YTKACEStreamOption *__strong *)current
+                audio:(BOOL)audio
+                exact:(BOOL)exact
+             received:(void (^)(int64_t bytes))received
+                error:(NSError **)error {
+    NSInteger status = 0;
+    for (NSInteger attempt = 0; attempt < YTKACEDirectChunkAttempts; attempt++) {
+        if (self.task.cancelled) break;
+        if (attempt > 0) [NSThread sleepForTimeInterval:0.6 * attempt];
+        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:(*current).URL];
+        [request setValue:[NSString stringWithFormat:@"bytes=%lld-%lld", from, to]
+            forHTTPHeaderField:@"Range"];
+        [request setValue:YTKACEDirectUserAgent forHTTPHeaderField:@"User-Agent"];
+        request.timeoutInterval = 45.0;
+        NSError *fetchError = nil;
+        NSData *data = YTKACEDirectFetchChunk(request, self.task, received, &status, &fetchError);
+        BOOL ok = (status == 206 || status == 200) && data.length != 0 &&
+            (!exact || (int64_t)data.length == to - from + 1);
+        if (ok) return data;
+        YTKACEDownloadLog(self.identifier, @"direct chunk retry itag=%ld offset=%lld http=%ld error=%@",
+            (long)(*current).itag, from, (long)status, fetchError.localizedDescription ?: @"none");
+        if ((status == 403 || status == 410 || attempt == 1) && [self refreshOptions]) {
+            YTKACEStreamOption *renewed = YTKACEDirectMatch(self.options, *current, audio);
+            if (renewed != nil) *current = renewed;
+        }
+    }
+    if (error != NULL) {
+        *error = self.task.cancelled
+            ? [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil]
+            : YTKACEDirectError(3, [NSString stringWithFormat:
+                @"chunk failed at %lld http=%ld", from, (long)status]);
+    }
+    return nil;
+}
+
+// Bytes from up to limit (exclusive; 0 when the size is unknown) in chunks,
+// appended to the file. Progress counts from base.
+- (BOOL)appendFrom:(int64_t)from
+             limit:(int64_t)limit
+            option:(YTKACEStreamOption *__strong *)current
+             audio:(BOOL)audio
+            handle:(NSFileHandle *)handle
+              base:(int64_t)base
+          progress:(void (^)(int64_t bytes))progress
+             error:(NSError **)error {
+    int64_t offset = from;
+    for (;;) {
+        if (self.task.cancelled) {
+            if (error != NULL) *error = [NSError errorWithDomain:NSURLErrorDomain
+                code:NSURLErrorCancelled userInfo:nil];
+            return NO;
+        }
+        int64_t end = limit > 0 ? MIN(offset + YTKACEDirectChunkSize, limit) - 1
+                                : offset + YTKACEDirectChunkSize - 1;
+        int64_t chunkStart = offset;
+        NSData *chunk = [self fetchFrom:offset to:end option:current audio:audio exact:limit > 0
+            received:^(int64_t bytes) {
+                if (progress != nil) progress(base + chunkStart - from + bytes);
+            } error:error];
+        if (chunk == nil) return NO;
+        [handle writeData:chunk];
+        offset += (int64_t)chunk.length;
+        if (progress != nil) progress(base + offset - from);
+        if (limit > 0 ? offset >= limit : (int64_t)chunk.length < YTKACEDirectChunkSize) return YES;
+    }
+}
+
 - (BOOL)downloadOption:(YTKACEStreamOption *)option
                  audio:(BOOL)audio
                 toFile:(NSURL *)file
@@ -291,62 +572,84 @@ static YTKACEStreamOption *YTKACEDirectMatch(NSArray<YTKACEStreamOption *> *opti
     if (handle == nil) return NO;
     YTKACEStreamOption *current = option;
     int64_t total = MAX((int64_t)current.contentLength, 0);
-    int64_t offset = 0;
-    BOOL finished = NO;
-    while (!finished) {
-        if (self.task.cancelled) {
-            [handle closeFile];
-            if (error != NULL) *error = [NSError errorWithDomain:NSURLErrorDomain
-                code:NSURLErrorCancelled userInfo:nil];
-            return NO;
-        }
-        int64_t end = total > 0 ? MIN(offset + YTKACEDirectChunkSize, total) - 1
-                                : offset + YTKACEDirectChunkSize - 1;
-        NSData *chunk = nil;
-        NSInteger status = 0;
-        for (NSInteger attempt = 0; attempt < YTKACEDirectChunkAttempts && chunk == nil; attempt++) {
-            if (self.task.cancelled) break;
-            if (attempt > 0) [NSThread sleepForTimeInterval:0.6 * attempt];
-            NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:current.URL];
-            [request setValue:[NSString stringWithFormat:@"bytes=%lld-%lld", offset, end]
-                forHTTPHeaderField:@"Range"];
-            [request setValue:YTKACEDirectUserAgent forHTTPHeaderField:@"User-Agent"];
-            request.timeoutInterval = 45.0;
-            NSError *fetchError = nil;
-            int64_t chunkStart = offset;
-            NSData *data = YTKACEDirectFetchChunk(request, self.task, ^(int64_t bytes) {
-                if (progress != nil) progress(chunkStart + bytes);
-            }, &status, &fetchError);
-            BOOL ok = (status == 206 || status == 200) && data.length != 0 &&
-                (total <= 0 || (int64_t)data.length == end - offset + 1);
-            if (ok) {
-                chunk = data;
-                break;
-            }
-            YTKACEDownloadLog(self.identifier, @"direct chunk retry itag=%ld offset=%lld http=%ld error=%@",
-                (long)current.itag, offset, (long)status, fetchError.localizedDescription ?: @"none");
-            if ((status == 403 || status == 410 || attempt == 1) && [self refreshOptions]) {
-                YTKACEStreamOption *renewed = YTKACEDirectMatch(self.options, current, audio);
-                if (renewed != nil) current = renewed;
-            }
-        }
-        if (chunk == nil) {
-            [handle closeFile];
-            if (error != NULL) {
-                *error = self.task.cancelled
-                    ? [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil]
-                    : YTKACEDirectError(3, [NSString stringWithFormat:
-                        @"chunk failed at %lld http=%ld", offset, (long)status]);
-            }
-            return NO;
-        }
-        [handle writeData:chunk];
-        offset += (int64_t)chunk.length;
-        if (progress != nil) progress(offset);
-        finished = total > 0 ? offset >= total : (int64_t)chunk.length < YTKACEDirectChunkSize;
-    }
+    BOOL finished = [self appendFrom:0 limit:total option:&current audio:audio handle:handle
+                                base:0 progress:progress error:error];
     [handle closeFile];
-    return YES;
+    return finished;
+}
+
+// Download a Range: the header, then only the pieces that cover the range.
+// Without a usable index the whole stream comes down, and the merge still cuts.
+- (BOOL)downloadOption:(YTKACEStreamOption *)option
+                 audio:(BOOL)audio
+                toFile:(NSURL *)file
+             startTime:(int64_t)startTime
+               endTime:(int64_t)endTime
+               planned:(void (^)(int64_t bytes))planned
+              progress:(void (^)(int64_t bytes))progress
+                 error:(NSError **)error {
+    YTKACEStreamOption *current = option;
+    int64_t total = MAX((int64_t)current.contentLength, 0);
+    BOOL webm = [current.mimeType containsString:@"webm"];
+    NSMutableData *head = [NSMutableData data];
+    NSArray<NSArray<NSNumber *> *> *entries = nil;
+    int64_t initEnd = 0;
+    int64_t wanted = 128 * 1024;
+    for (NSInteger round = 0; round < 6 && entries == nil; round++) {
+        if (total > 0) wanted = MIN(wanted, total);
+        if ((int64_t)head.length < wanted) {
+            NSData *more = [self fetchFrom:(int64_t)head.length to:wanted - 1 option:&current
+                audio:audio exact:NO received:nil error:error];
+            if (more == nil) return NO;
+            [head appendData:more];
+        }
+        int64_t needed = 0;
+        YTKACEDirectIndexResult result = webm
+            ? YTKACEDirectWebMIndex(head, total, &initEnd, &entries, &needed)
+            : YTKACEDirectMP4Index(head, total, &initEnd, &entries, &needed);
+        if (result == YTKACEDirectIndexUnavailable) break;
+        if (result == YTKACEDirectIndexNeedsMore) {
+            entries = nil;
+            if (needed <= (int64_t)head.length || needed > 8 * 1024 * 1024 ||
+                (total > 0 && (int64_t)head.length >= total)) break;
+            wanted = needed;
+        }
+    }
+    if (entries.count < 2 || initEnd <= 0 || initEnd > (int64_t)head.length) {
+        YTKACEDownloadLog(self.identifier, @"direct range index unavailable itag=%ld, whole stream",
+            (long)current.itag);
+        if (planned != nil) planned(total);
+        return [self downloadOption:current audio:audio toFile:file progress:progress error:error];
+    }
+    NSUInteger first = 0;
+    for (NSUInteger i = 0; i + 1 < entries.count; i++) {
+        if (entries[i][1].longLongValue <= startTime) first = i;
+    }
+    NSUInteger last = entries.count - 1;
+    for (NSUInteger i = first + 1; i < entries.count; i++) {
+        if (entries[i][1].longLongValue >= endTime) {
+            last = i;
+            break;
+        }
+    }
+    int64_t from = entries[first][0].longLongValue;
+    int64_t limit = entries[last][0].longLongValue;
+    if (limit <= from) {
+        if (planned != nil) planned(total);
+        return [self downloadOption:current audio:audio toFile:file progress:progress error:error];
+    }
+    YTKACEDownloadLog(self.identifier, @"direct range itag=%ld header=%lld bytes=%lld-%lld of %lld",
+        (long)current.itag, initEnd, from, limit, total);
+    if (planned != nil) planned(initEnd + limit - from);
+    [NSFileManager.defaultManager createFileAtPath:file.path contents:nil attributes:nil];
+    NSFileHandle *handle = [NSFileHandle fileHandleForWritingToURL:file error:error];
+    if (handle == nil) return NO;
+    [handle writeData:[head subdataWithRange:NSMakeRange(0, (NSUInteger)initEnd)]];
+    if (progress != nil) progress(initEnd);
+    BOOL finished = [self appendFrom:from limit:limit option:&current audio:audio handle:handle
+                                base:initEnd progress:progress error:error];
+    [handle closeFile];
+    return finished;
 }
 
 @end
@@ -382,6 +685,23 @@ static YTKACEStreamOption *YTKACEDirectMatch(NSArray<YTKACEStreamOption *> *opti
                            identifier:(NSString *)identifier
                              progress:(YTKACESABRProgress)progress
                            completion:(YTKACESABRCompletion)completion {
+    return [self downloadVideoID:videoID videoOption:videoOption audioOption:audioOption
+        audioOnly:audioOnly identifier:identifier startTime:0.0 endTime:0.0
+        progress:progress completion:completion];
+}
+
++ (YTKACEDirectTask *)downloadVideoID:(NSString *)videoID
+                          videoOption:(YTKACEStreamOption *)videoOption
+                          audioOption:(YTKACEStreamOption *)audioOption
+                            audioOnly:(BOOL)audioOnly
+                           identifier:(NSString *)identifier
+                            startTime:(NSTimeInterval)startTime
+                              endTime:(NSTimeInterval)endTime
+                             progress:(YTKACESABRProgress)progress
+                           completion:(YTKACESABRCompletion)completion {
+    BOOL ranged = endTime > startTime;
+    int64_t rangeStart = (int64_t)llround(MAX(startTime, 0.0) * 1000.0);
+    int64_t rangeEnd = (int64_t)llround(MAX(endTime, 0.0) * 1000.0);
     YTKACEDirectTask *task = [YTKACEDirectTask new];
     YTKACEDirectJob *job = [YTKACEDirectJob new];
     job.videoID = videoID;
@@ -422,8 +742,8 @@ static YTKACEStreamOption *YTKACEDirectMatch(NSArray<YTKACEStreamOption *> *opti
             [@"audio." stringByAppendingString:extension(audio)]];
         __block int64_t videoBytes = 0;
         __block int64_t audioBytes = 0;
-        int64_t videoTotal = MAX((int64_t)video.contentLength, 1);
-        int64_t audioTotal = MAX((int64_t)audio.contentLength, 1);
+        __block int64_t videoTotal = MAX((int64_t)video.contentLength, 1);
+        __block int64_t audioTotal = MAX((int64_t)audio.contentLength, 1);
         void (^report)(NSInteger) = ^(NSInteger phase) {
             if (progress == nil) return;
             double audioProgress = MIN(1.0, (double)audioBytes / (double)audioTotal);
@@ -433,16 +753,30 @@ static YTKACEStreamOption *YTKACEDirectMatch(NSArray<YTKACEStreamOption *> *opti
                 progress(audioProgress, videoProgress, a, v, phase);
             });
         };
+        BOOL (^fetch)(YTKACEStreamOption *, BOOL, NSURL *, NSError **) =
+            ^BOOL(YTKACEStreamOption *option, BOOL isAudio, NSURL *file, NSError **fetchError) {
+            void (^received)(int64_t) = ^(int64_t bytes) {
+                if (isAudio) audioBytes = bytes; else videoBytes = bytes;
+                report(isAudio ? 1 : 0);
+            };
+            if (!ranged) {
+                return [job downloadOption:option audio:isAudio toFile:file
+                                  progress:received error:fetchError];
+            }
+            return [job downloadOption:option audio:isAudio toFile:file
+                startTime:rangeStart endTime:rangeEnd planned:^(int64_t bytes) {
+                    if (isAudio) audioTotal = MAX(bytes, (int64_t)1);
+                    else videoTotal = MAX(bytes, (int64_t)1);
+                } progress:received error:fetchError];
+        };
         NSError *error = nil;
-        if (video != nil && ![job downloadOption:video audio:NO toFile:videoURL
-                progress:^(int64_t bytes) { videoBytes = bytes; report(0); } error:&error]) {
+        if (video != nil && !fetch(video, NO, videoURL, &error)) {
             [NSFileManager.defaultManager removeItemAtURL:directory error:nil];
             YTKACEDownloadLog(identifier, @"direct video failed %@", error.localizedDescription);
             finish(nil, nil, error);
             return;
         }
-        if (![job downloadOption:audio audio:YES toFile:audioURL
-                progress:^(int64_t bytes) { audioBytes = bytes; report(1); } error:&error]) {
+        if (!fetch(audio, YES, audioURL, &error)) {
             [NSFileManager.defaultManager removeItemAtURL:directory error:nil];
             YTKACEDownloadLog(identifier, @"direct audio failed %@", error.localizedDescription);
             finish(nil, nil, error);

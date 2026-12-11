@@ -26,6 +26,11 @@ BOOL YTKACEQueueHasItems(void);
 BOOL YTKACEQueueOwnsCurrentVideo(void);
 NSString * _Nullable YTKACELastVideoID(void);
 void YTKACEInstallGlobalDownloadMiniPlayer(void);
+// Closes YouTube's floating miniplayer (as its X does) when it's showing, so
+// downloaded media that starts playing has the miniplayer spot to itself.
+void YTKACECloseYouTubeMiniplayer(void);
+// YouTube's watch page is open full size.
+BOOL YTKACEYouTubeWatchExpanded(void);
 void YTKACEInstallOLEDHooks(void);
 void YTKACEInstallBackgroundImageHooks(void);
 void YTKACEInstallCustomFontHooks(void);
@@ -140,6 +145,10 @@ void YTKACEInstallTabBarHooks(void);
 void YTKACEInstallDuoTabBarHooks(void);
 void YTKACEInstallDuoDeskPlayerHooks(void);
 void YTKACEInstallDuoDeskPanelHooks(void);
+// Chapters, for Download a Range: {start, end, title} of the video that is
+// `total` seconds long, or nil without chapters.
+void YTKACEInstallChapterHooks(void);
+NSArray<NSDictionary *> *_Nullable YTKACEVideoChapters(double total);
 // The laptop panel below the crease (CGRectNull for the crease hides it).
 void YTKACEDuoDeskPanelUpdate(UIView *player, CGRect fold);
 // Crops the laptop layout's picture to fill the half above the crease.

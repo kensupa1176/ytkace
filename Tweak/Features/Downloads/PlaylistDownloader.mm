@@ -514,7 +514,12 @@ static void YTKACEResumeSingles(NSArray<NSDictionary *> *singles, NSUInteger ind
                                    quality:[entry[@"height"] integerValue]
                                  audioOnly:[entry[@"audioOnly"] boolValue]
                              savesToPhotos:[entry[@"photos"] boolValue]
-                                sharesFile:NO];
+                                sharesFile:NO
+                                    folder:nil
+                               folderIndex:0
+                                 orderBase:nil
+                                 clipStart:[entry[@"clipStart"] doubleValue]
+                                   clipEnd:[entry[@"clipEnd"] doubleValue]];
         }
         YTKACEWaitForIdleDownloads(0, ^{
             YTKACEResumeSingles(singles, index + 1);
