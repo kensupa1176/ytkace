@@ -19,7 +19,7 @@ on:
       runner:
         description: macOS runner, used only when the extensions have to be built
         required: false
-        default: "macos-15-intel"
+        default: "macos-15"
         type: string
       rebuild_extensions:
         description: Build the Live Activity and Safari extensions even if Prebuilt matches
@@ -55,8 +55,8 @@ jobs:
           if [ "$REBUILD" != "true" ] && [ "$sources" = "$recorded" ]; then
             echo "runner=ubuntu-latest" >> "$GITHUB_OUTPUT"
           else
-            echo "Extensions changed ($recorded -> $sources); building them on ${REQUESTED:-macos-15-intel}"
-            echo "runner=${REQUESTED:-macos-15-intel}" >> "$GITHUB_OUTPUT"
+            echo "Extensions changed ($recorded -> $sources); building them on ${REQUESTED:-macos-15}"
+            echo "runner=${REQUESTED:-macos-15}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Collect IPA bases
