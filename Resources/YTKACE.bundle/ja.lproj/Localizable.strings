@@ -1419,5 +1419,8 @@ CC BY-NC-SA 4.0 でライセンスされています。";
 "Post to YouTube After Download" = "ダウンロード後にYouTubeへ投稿";
 "Preview" = "プレビュー";
 "Stop" = "停止";
+"Zoom In" = "拡大";
+"Move your finger up or down for finer steps" = "指を上下に離すと細かく動かせます";
+"Finer ×%@" = "細かく ×%@";
 "Resume Where You Left Off" = "続きから再生";
 "Downloaded videos and audio continue from where you stopped. Off starts them from the beginning." = "ダウンロードした動画・音声を前回止めた位置から再生します。オフにすると毎回最初から再生します。";

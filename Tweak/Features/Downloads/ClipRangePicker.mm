@@ -29,6 +29,18 @@ static NSTimeInterval YTKACEClipRound(NSTimeInterval value) {
 
 // A trimmer like the Photos one: the range is framed in the accent color with
 // a handle on each side; chapters are marked, and so is the playing position.
+//
+// For short ranges in long videos the bar can be zoomed in on the range; a thin
+// bar above it then shows the whole video and where the zoomed part is, and
+// dragging there moves it. A handle pulled past either end of the zoomed bar
+// scrolls it along. Handles move with the finger, and slower the further the
+// finger is moved up or down from the bar, as with the Music app's scrubber.
+
+static const CGFloat YTKACEClipBarHeight = 44.0;
+static const CGFloat YTKACEClipOverviewHeight = 6.0;
+// Videos up to this long are fine-grained enough on the whole bar.
+static const NSTimeInterval YTKACEClipZoomableDuration = 30.0;
+
 @interface YTKACEClipTimeline : UIControl
 @property(nonatomic, assign) NSTimeInterval duration;
 @property(nonatomic, assign) NSTimeInterval start;
@@ -37,19 +49,38 @@ static NSTimeInterval YTKACEClipRound(NSTimeInterval value) {
 @property(nonatomic, assign) NSInteger activeHandle;
 @property(nonatomic, copy) NSArray<NSNumber *> *chapterStarts;
 @property(nonatomic, copy) void (^changed)(NSInteger handle, BOOL finished);
+@property(nonatomic, copy) void (^windowChanged)(void);
+// 0 start handle, 1 end handle, 2 the whole range, 3 the zoomed part (on the
+// overview); -1 when nothing is held.
 @property(nonatomic, assign) NSInteger dragging;
-@property(nonatomic, assign) NSTimeInterval grabOffset;
+// How much slower than the finger a held handle moves: 1, 0.5, 0.25 or 0.1.
+@property(nonatomic, assign) CGFloat fineScale;
+// The part of the video the bar shows; the whole video unless zoomed.
+@property(nonatomic, assign) NSTimeInterval zoomLength;
+@property(nonatomic, assign) NSTimeInterval windowOrigin;
+@property(nonatomic, assign) NSTimeInterval dragTime;
 @property(nonatomic, assign) NSTimeInterval grabLength;
-@property(nonatomic, assign) CGFloat grabX;
+@property(nonatomic, assign) CGPoint lastPoint;
 @property(nonatomic, assign) NSTimeInterval snapPosition;
 @property(nonatomic, strong) NSNumber *snapped;
 @property(nonatomic, strong) UISelectionFeedbackGenerator *feedback;
+@property(nonatomic, strong) CADisplayLink *panLink;
 @property(nonatomic, strong) UIView *track;
 @property(nonatomic, strong) UIView *selection;
 @property(nonatomic, strong) UIView *startHandle;
 @property(nonatomic, strong) UIView *endHandle;
 @property(nonatomic, strong) UIView *playhead;
+@property(nonatomic, strong) UIView *overview;
+@property(nonatomic, strong) UIView *overviewSelection;
+@property(nonatomic, strong) UIView *overviewWindow;
 @property(nonatomic, strong) NSMutableArray<UIView *> *ticks;
+- (BOOL)zoomed;
+- (BOOL)canZoom;
+- (NSTimeInterval)windowStart;
+- (NSTimeInterval)windowLength;
+- (void)zoomAroundHandle:(NSInteger)handle;
+- (void)showWholeVideo;
+- (void)reveal:(NSTimeInterval)time;
 @end
 
 @implementation YTKACEClipTimeline
@@ -67,26 +98,43 @@ static UIView *YTKACEClipHandle(void) {
     return handle;
 }
 
+static UIView *YTKACEClipPlainView(void) {
+    UIView *view = [UIView new];
+    view.userInteractionEnabled = NO;
+    return view;
+}
+
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self == nil) return nil;
     _dragging = -1;
     _position = -1.0;
+    _fineScale = 1.0;
     _ticks = [NSMutableArray array];
     _feedback = [UISelectionFeedbackGenerator new];
-    _track = [UIView new];
-    _track.userInteractionEnabled = NO;
+    _track = YTKACEClipPlainView();
     _track.backgroundColor = UIColor.tertiarySystemFillColor;
     _track.layer.cornerRadius = 8.0;
     _track.layer.cornerCurve = kCACornerCurveContinuous;
     _track.clipsToBounds = YES;
     [self addSubview:_track];
-    _selection = [UIView new];
-    _selection.userInteractionEnabled = NO;
+    _overview = YTKACEClipPlainView();
+    _overview.backgroundColor = UIColor.tertiarySystemFillColor;
+    _overview.layer.cornerRadius = YTKACEClipOverviewHeight * 0.5;
+    _overview.clipsToBounds = YES;
+    _overview.hidden = YES;
+    [self addSubview:_overview];
+    _overviewSelection = YTKACEClipPlainView();
+    [_overview addSubview:_overviewSelection];
+    _overviewWindow = YTKACEClipPlainView();
+    _overviewWindow.layer.borderWidth = 1.5;
+    _overviewWindow.layer.cornerRadius = 3.0;
+    _overviewWindow.hidden = YES;
+    [self addSubview:_overviewWindow];
+    _selection = YTKACEClipPlainView();
     _selection.layer.borderWidth = 3.0;
     [self addSubview:_selection];
-    _playhead = [UIView new];
-    _playhead.userInteractionEnabled = NO;
+    _playhead = YTKACEClipPlainView();
     _playhead.backgroundColor = UIColor.labelColor;
     _playhead.layer.cornerRadius = 1.0;
     _playhead.hidden = YES;
@@ -106,11 +154,36 @@ static UIView *YTKACEClipHandle(void) {
     self.selection.layer.borderColor = accent.CGColor;
     self.startHandle.backgroundColor = accent;
     self.endHandle.backgroundColor = accent;
+    self.overviewSelection.backgroundColor = accent;
+    self.overviewWindow.layer.borderColor = UIColor.labelColor.CGColor;
 }
 
 - (void)traitCollectionDidChange:(UITraitCollection *)previous {
     [super traitCollectionDidChange:previous];
     [self tintColorDidChange];
+}
+
+- (void)willMoveToWindow:(UIWindow *)window {
+    [super willMoveToWindow:window];
+    if (window == nil) [self stopAutoPan];
+}
+
+// While a handle is held, the sheet and its scroll view leave the touch alone,
+// so the finger can go up and down for finer steps.
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    if (self.dragging >= 0 && gestureRecognizer.view != self) return NO;
+    return [super gestureRecognizerShouldBegin:gestureRecognizer];
+}
+
+#pragma mark Geometry
+
+- (CGFloat)barHeight {
+    return MIN(YTKACEClipBarHeight, MAX(8.0, CGRectGetHeight(self.bounds) - 18.0));
+}
+
+// The bar sits at the bottom, under the overview, with room for the playhead.
+- (CGFloat)barTop {
+    return CGRectGetHeight(self.bounds) - [self barHeight] - 4.0;
 }
 
 - (CGFloat)trackMinX {
@@ -121,15 +194,89 @@ static UIView *YTKACEClipHandle(void) {
     return MAX(1.0, CGRectGetWidth(self.bounds) - YTKACEClipHandleWidth * 2.0);
 }
 
+- (BOOL)canZoom {
+    return self.duration > YTKACEClipZoomableDuration;
+}
+
+- (BOOL)zoomed {
+    return self.zoomLength > 0.0 && self.zoomLength < self.duration;
+}
+
+- (NSTimeInterval)windowLength {
+    return [self zoomed] ? self.zoomLength : self.duration;
+}
+
+- (NSTimeInterval)windowStart {
+    return [self zoomed] ? self.windowOrigin : 0.0;
+}
+
+- (void)setWindowOrigin:(NSTimeInterval)windowOrigin {
+    NSTimeInterval latest = MAX(self.duration - self.zoomLength, 0.0);
+    _windowOrigin = MIN(MAX(isfinite(windowOrigin) ? windowOrigin : 0.0, 0.0), latest);
+}
+
 - (CGFloat)xForTime:(NSTimeInterval)time {
-    if (self.duration <= 0.0) return [self trackMinX];
-    return [self trackMinX] + (CGFloat)(MIN(MAX(time / self.duration, 0.0), 1.0)) * [self trackWidth];
+    NSTimeInterval length = [self windowLength];
+    if (length <= 0.0) return [self trackMinX];
+    double fraction = (time - [self windowStart]) / length;
+    return [self trackMinX] + (CGFloat)MIN(MAX(fraction, 0.0), 1.0) * [self trackWidth];
 }
 
 - (NSTimeInterval)timeForX:(CGFloat)x {
     double fraction = (x - [self trackMinX]) / [self trackWidth];
-    return MIN(MAX(fraction, 0.0), 1.0) * self.duration;
+    return [self windowStart] + MIN(MAX(fraction, 0.0), 1.0) * [self windowLength];
 }
+
+- (BOOL)showsTime:(NSTimeInterval)time {
+    NSTimeInterval from = [self windowStart];
+    return time >= from - 0.001 && time <= from + [self windowLength] + 0.001;
+}
+
+#pragma mark Zoom
+
+- (void)changedWindow {
+    [self setNeedsLayout];
+    if (self.windowChanged != nil) self.windowChanged();
+}
+
+// Shows the range three times over (20 s to 2 min, and at most half the
+// video). A range too long for that is zoomed around the handle being set.
+- (void)zoomAroundHandle:(NSInteger)handle {
+    if (![self canZoom]) return;
+    NSTimeInterval length = self.end - self.start;
+    NSTimeInterval window = MIN(MIN(MAX(length * 3.0, 20.0), 120.0), self.duration * 0.5);
+    NSTimeInterval center = length * 1.2 <= window ? (self.start + self.end) * 0.5
+        : (handle == 1 ? self.end : self.start);
+    self.zoomLength = window;
+    self.windowOrigin = center - window * 0.5;
+    [self changedWindow];
+}
+
+- (void)showWholeVideo {
+    if (![self zoomed]) return;
+    self.zoomLength = 0.0;
+    self.windowOrigin = 0.0;
+    [self changedWindow];
+}
+
+// Scrolls the zoomed bar just enough that a time set some other way (a button,
+// typing, a handle left off the bar) shows, a little in from its end.
+- (void)reveal:(NSTimeInterval)time {
+    if (![self zoomed]) return;
+    NSTimeInterval from = [self windowStart];
+    NSTimeInterval length = [self windowLength];
+    NSTimeInterval margin = length * 0.1;
+    if (time < from + margin) self.windowOrigin = time - margin;
+    else if (time > from + length - margin) self.windowOrigin = time - length + margin;
+    else return;
+    [self changedWindow];
+}
+
+- (void)revealIfHidden:(NSTimeInterval)time {
+    if (![self showsTime:time]) [self reveal:time];
+}
+
+#pragma mark Layout
 
 - (void)setChapterStarts:(NSArray<NSNumber *> *)chapterStarts {
     _chapterStarts = [chapterStarts copy];
@@ -137,8 +284,7 @@ static UIView *YTKACEClipHandle(void) {
     [self.ticks removeAllObjects];
     for (NSNumber *start in chapterStarts) {
         if (start.doubleValue <= 0.0) continue;
-        UIView *tick = [UIView new];
-        tick.userInteractionEnabled = NO;
+        UIView *tick = YTKACEClipPlainView();
         tick.backgroundColor = [UIColor.labelColor colorWithAlphaComponent:0.35];
         [self.track addSubview:tick];
         [self.ticks addObject:tick];
@@ -148,15 +294,16 @@ static UIView *YTKACEClipHandle(void) {
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    CGFloat height = CGRectGetHeight(self.bounds);
-    CGFloat barHeight = MIN(44.0, height - 8.0);
-    CGFloat top = (height - barHeight) * 0.5;
+    CGFloat barHeight = [self barHeight];
+    CGFloat top = [self barTop];
     self.track.frame = CGRectMake([self trackMinX], top, [self trackWidth], barHeight);
     NSUInteger index = 0;
     for (NSNumber *start in self.chapterStarts) {
         if (start.doubleValue <= 0.0 || index >= self.ticks.count) continue;
+        UIView *tick = self.ticks[index++];
+        tick.hidden = ![self showsTime:start.doubleValue];
         CGFloat x = [self xForTime:start.doubleValue] - [self trackMinX];
-        self.ticks[index++].frame = CGRectMake(round(x), 0.0, 1.0, barHeight);
+        tick.frame = CGRectMake(round(x), 0.0, 1.0, barHeight);
     }
     CGFloat startX = [self xForTime:self.start];
     CGFloat endX = MAX([self xForTime:self.end], startX + 2.0);
@@ -171,11 +318,31 @@ static UIView *YTKACEClipHandle(void) {
     }
     self.startHandle.alpha = self.activeHandle == 0 ? 1.0 : 0.75;
     self.endHandle.alpha = self.activeHandle == 1 ? 1.0 : 0.75;
-    BOOL showsPlayhead = self.position >= 0.0 && self.duration > 0.0;
+    BOOL showsPlayhead = self.position >= 0.0 && self.duration > 0.0 && [self showsTime:self.position];
     self.playhead.hidden = !showsPlayhead;
     if (showsPlayhead) {
         self.playhead.frame = CGRectMake([self xForTime:self.position] - 1.0, top - 4.0, 2.0, barHeight + 8.0);
         [self bringSubviewToFront:self.playhead];
+    }
+
+    // The whole video above the zoomed bar: the range, and a frame where the bar is.
+    BOOL zoomed = [self zoomed] && self.duration > 0.0;
+    self.overview.hidden = !zoomed;
+    self.overviewWindow.hidden = !zoomed;
+    if (zoomed) {
+        CGFloat width = [self trackWidth];
+        CGFloat overviewTop = top - 8.0 - YTKACEClipOverviewHeight;
+        self.overview.frame = CGRectMake([self trackMinX], overviewTop, width, YTKACEClipOverviewHeight);
+        CGFloat (^at)(NSTimeInterval) = ^CGFloat(NSTimeInterval time) {
+            return (CGFloat)MIN(MAX(time / self.duration, 0.0), 1.0) * width;
+        };
+        CGFloat selectionX = at(self.start);
+        self.overviewSelection.frame = CGRectMake(selectionX, 0.0, MAX(at(self.end) - selectionX, 2.0),
+                                                  YTKACEClipOverviewHeight);
+        CGFloat windowX = at([self windowStart]);
+        CGFloat windowWidth = MAX(at([self windowStart] + [self windowLength]) - windowX, 6.0);
+        self.overviewWindow.frame = CGRectMake([self trackMinX] + windowX - 1.5, overviewTop - 3.0,
+                                               windowWidth + 3.0, YTKACEClipOverviewHeight + 6.0);
     }
 }
 
@@ -184,6 +351,8 @@ static UIView *YTKACEClipHandle(void) {
     _position = position;
     [self setNeedsLayout];
 }
+
+#pragma mark Dragging
 
 // Handles stick to a chapter's start or the playing position when close.
 - (NSTimeInterval)snap:(NSTimeInterval)time {
@@ -194,7 +363,7 @@ static UIView *YTKACEClipHandle(void) {
     CGFloat x = [self xForTime:time];
     NSNumber *found = nil;
     for (NSNumber *target in targets) {
-        if (fabs([self xForTime:target.doubleValue] - x) <= 6.0) {
+        if ([self showsTime:target.doubleValue] && fabs([self xForTime:target.doubleValue] - x) <= 6.0) {
             found = target;
             break;
         }
@@ -204,45 +373,74 @@ static UIView *YTKACEClipHandle(void) {
     return found != nil ? found.doubleValue : time;
 }
 
-- (void)applyPoint:(CGPoint)point {
-    NSTimeInterval time = [self timeForX:point.x - (self.dragging == 2 ? 0.0 : self.grabX)];
+// The time the finger asks for is kept unrounded and inside what the held part
+// can reach, so turning back moves it again at once.
+- (void)applyDragTime {
     if (self.dragging == 0) {
-        time = [self snap:time];
-        self.start = YTKACEClipRound(MAX(0.0, MIN(time, self.end - YTKACEClipMinimumLength)));
+        self.dragTime = MIN(MAX(self.dragTime, 0.0), MAX(self.end - YTKACEClipMinimumLength, 0.0));
+        NSTimeInterval time = self.fineScale < 1.0 ? self.dragTime : [self snap:self.dragTime];
+        self.start = YTKACEClipRound(MIN(time, MAX(self.end - YTKACEClipMinimumLength, 0.0)));
     } else if (self.dragging == 1) {
-        time = [self snap:time];
-        self.end = YTKACEClipRound(MIN(self.duration, MAX(time, self.start + YTKACEClipMinimumLength)));
+        self.dragTime = MIN(MAX(self.dragTime, self.start + YTKACEClipMinimumLength), self.duration);
+        NSTimeInterval time = self.fineScale < 1.0 ? self.dragTime : [self snap:self.dragTime];
+        self.end = YTKACEClipRound(MIN(MAX(time, self.start + YTKACEClipMinimumLength), self.duration));
     } else if (self.dragging == 2) {
-        NSTimeInterval start = MIN(MAX(time - self.grabOffset, 0.0), MAX(self.duration - self.grabLength, 0.0));
-        self.start = YTKACEClipRound(start);
-        self.end = YTKACEClipRound(MIN(self.duration, start + self.grabLength));
+        self.dragTime = MIN(MAX(self.dragTime, 0.0), MAX(self.duration - self.grabLength, 0.0));
+        self.start = YTKACEClipRound(self.dragTime);
+        self.end = MIN(self.duration, YTKACEClipRound(self.start + self.grabLength));
     }
     [self setNeedsLayout];
 }
 
+// Further from the bar, slower: up to 36 pt away the handle keeps up with the
+// finger, then it moves at a half, a quarter and a tenth of its speed.
+- (CGFloat)fineScaleForY:(CGFloat)y {
+    CGFloat top = [self barTop];
+    CGFloat bottom = top + [self barHeight];
+    CGFloat away = y < top ? top - y : (y > bottom ? y - bottom : 0.0);
+    if (away < 36.0) return 1.0;
+    if (away < 90.0) return 0.5;
+    if (away < 150.0) return 0.25;
+    return 0.1;
+}
+
+// Dragging on the overview centers the zoomed part on the finger.
+- (void)panOverviewTo:(CGFloat)x {
+    double fraction = MIN(MAX((x - [self trackMinX]) / [self trackWidth], 0.0), 1.0);
+    self.windowOrigin = fraction * self.duration - [self windowLength] * 0.5;
+    [self changedWindow];
+}
+
 - (NSInteger)reportedHandle {
-    return self.dragging == 2 ? 0 : self.dragging;
+    if (self.dragging == 2) return 0;
+    return self.dragging == 3 ? -1 : self.dragging;
 }
 
 - (BOOL)beginTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
     (void)event;
     if (self.duration <= 0.0) return NO;
     CGPoint point = [touch locationInView:self];
+    self.lastPoint = point;
+    self.fineScale = 1.0;
+    self.snapped = nil;
+    [self.feedback prepare];
+    if ([self zoomed] && point.y < [self barTop] - 2.0) {
+        self.dragging = 3;
+        [self panOverviewTo:point.x];
+        return YES;
+    }
     CGFloat startX = [self xForTime:self.start];
     CGFloat endX = MAX([self xForTime:self.end], startX + 2.0);
     CGFloat toStart = fabs(point.x - (startX - YTKACEClipHandleWidth * 0.5));
     CGFloat toEnd = fabs(point.x - (endX + YTKACEClipHandleWidth * 0.5));
-    // A handle that's grabbed keeps its place until the finger moves; the
-    // finger's distance from the edge is kept through the drag.
+    // A grabbed handle keeps its place until the finger moves, then follows
+    // it from there; a touch elsewhere on the bar brings the nearer handle.
     BOOL grabbed = NO;
-    self.grabX = 0.0;
     if (MIN(toStart, toEnd) <= 26.0) {
         self.dragging = toStart < toEnd || (toStart == toEnd && point.x < startX) ? 0 : 1;
-        self.grabX = point.x - (self.dragging == 0 ? startX : endX);
         grabbed = YES;
     } else if (point.x > startX && point.x < endX) {
         self.dragging = 2;
-        self.grabOffset = [self timeForX:point.x] - self.start;
         self.grabLength = self.end - self.start;
     } else {
         self.dragging = point.x <= startX ? 0 : 1;
@@ -250,9 +448,19 @@ static UIView *YTKACEClipHandle(void) {
     if (self.dragging != 2) self.activeHandle = self.dragging;
     NSTimeInterval edge = self.dragging == 1 ? self.end : self.start;
     self.snapPosition = self.position >= 0.0 && fabs(self.position - edge) > 0.3 ? self.position : -1.0;
-    self.snapped = nil;
-    [self.feedback prepare];
-    if (!grabbed) [self applyPoint:point];
+    if (grabbed || self.dragging == 2) {
+        // A handle off the zoomed bar is drawn at its end; held, the bar is
+        // scrolled to put it right there, under the finger, where it can be
+        // seen moving and pushed on to scroll further.
+        if (grabbed && ![self showsTime:edge]) {
+            self.windowOrigin = edge < [self windowStart] ? edge : edge - [self windowLength];
+            [self changedWindow];
+        }
+        self.dragTime = edge;
+    } else {
+        self.dragTime = [self timeForX:point.x];
+        [self applyDragTime];
+    }
     [self setNeedsLayout];
     if (self.changed != nil) self.changed([self reportedHandle], NO);
     return YES;
@@ -260,24 +468,110 @@ static UIView *YTKACEClipHandle(void) {
 
 - (BOOL)continueTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
     (void)event;
-    [self applyPoint:[touch locationInView:self]];
+    CGPoint point = [touch locationInView:self];
+    CGFloat moved = point.x - self.lastPoint.x;
+    self.lastPoint = point;
+    if (self.dragging == 3) {
+        [self panOverviewTo:point.x];
+        return YES;
+    }
+    if (self.dragging < 0) return NO;
+    CGFloat scale = [self fineScaleForY:point.y];
+    if (scale != self.fineScale) {
+        // Slowing down while the bar scrolls stops the scroll: the handle is
+        // put back on the bar, and has to be pushed past its end again.
+        if (scale < 1.0 && (self.dragging == 0 || self.dragging == 1)) {
+            NSTimeInterval from = [self windowStart];
+            self.dragTime = MIN(MAX(self.dragTime, from), from + [self windowLength]);
+        }
+        self.fineScale = scale;
+        [self.feedback selectionChanged];
+    }
+    self.dragTime += (NSTimeInterval)(moved * scale) * [self windowLength] / [self trackWidth];
+    [self applyDragTime];
+    [self updateAutoPan];
     if (self.changed != nil) self.changed([self reportedHandle], NO);
     return YES;
+}
+
+- (void)finishTracking {
+    [self stopAutoPan];
+    NSInteger handle = [self reportedHandle];
+    // Let go past the end of the zoomed bar, the handle comes back onto it.
+    if (self.dragging == 0) [self revealIfHidden:self.start];
+    else if (self.dragging == 1) [self revealIfHidden:self.end];
+    self.dragging = -1;
+    self.fineScale = 1.0;
+    if (self.changed != nil && handle >= 0) self.changed(handle, YES);
 }
 
 - (void)endTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
     (void)touch;
     (void)event;
-    NSInteger handle = [self reportedHandle];
-    self.dragging = -1;
-    if (self.changed != nil && handle >= 0) self.changed(handle, YES);
+    [self finishTracking];
 }
 
 - (void)cancelTrackingWithEvent:(UIEvent *)event {
     (void)event;
-    NSInteger handle = [self reportedHandle];
-    self.dragging = -1;
-    if (self.changed != nil && handle >= 0) self.changed(handle, YES);
+    [self finishTracking];
+}
+
+#pragma mark Scrolling while dragging
+
+// How far the held handle (or, moving the whole range, the finger) is past
+// either end of the bar; negative on the left. Measured at the handle, one
+// held at the end of the bar doesn't scroll it until pushed on, and one
+// stopped by the other handle doesn't scroll the bar away from them.
+- (CGFloat)overshoot {
+    CGFloat minX = [self trackMinX];
+    CGFloat maxX = minX + [self trackWidth];
+    CGFloat x = self.lastPoint.x;
+    NSTimeInterval length = [self windowLength];
+    if ((self.dragging == 0 || self.dragging == 1) && length > 0.0) {
+        x = minX + (CGFloat)((self.dragTime - [self windowStart]) / length) * [self trackWidth];
+    }
+    if (x < minX - 0.5) return x - minX;
+    if (x > maxX + 0.5) return x - maxX;
+    return 0.0;
+}
+
+- (void)updateAutoPan {
+    BOOL wanted = [self zoomed] && self.dragging >= 0 && self.dragging <= 2 && [self overshoot] != 0.0;
+    if (!wanted) {
+        [self stopAutoPan];
+        return;
+    }
+    if (self.panLink != nil) return;
+    // The link holds the timeline until it's invalidated, at the latest when
+    // the drag ends or the timeline leaves the window.
+    self.panLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(autoPan:)];
+    [self.panLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+}
+
+- (void)stopAutoPan {
+    [self.panLink invalidate];
+    self.panLink = nil;
+}
+
+// The zoomed bar scrolls faster the further the finger is past its end, and
+// the held handle comes along.
+- (void)autoPan:(CADisplayLink *)link {
+    CGFloat over = [self overshoot];
+    if (over == 0.0 || ![self zoomed] || self.dragging < 0 || self.dragging > 2) {
+        [self stopAutoPan];
+        return;
+    }
+    CFTimeInterval step = link.targetTimestamp - link.timestamp;
+    if (!(step > 0.0) || step > 0.1) step = 1.0 / 60.0;
+    double speed = [self windowLength] * 0.8 * MIN(fabs(over) / 50.0, 2.0);
+    NSTimeInterval before = self.windowOrigin;
+    self.windowOrigin = before + copysign(speed * step, (double)over);
+    NSTimeInterval shifted = self.windowOrigin - before;
+    if (shifted == 0.0) return;
+    self.dragTime += shifted;
+    [self applyDragTime];
+    [self changedWindow];
+    if (self.changed != nil) self.changed([self reportedHandle], NO);
 }
 
 @end
@@ -307,8 +601,15 @@ static UIView *YTKACEClipHandle(void) {
 @property(nonatomic, strong) UIButton *startButton;
 @property(nonatomic, strong) UIButton *endButton;
 @property(nonatomic, strong) UILabel *lengthLabel;
+@property(nonatomic, strong) UILabel *windowStartLabel;
 @property(nonatomic, strong) UILabel *durationLabel;
+@property(nonatomic, strong) UIButton *zoomButton;
+@property(nonatomic, strong) UILabel *hintLabel;
 @property(nonatomic, strong) UIButton *nowButton;
+@property(nonatomic, strong) NSTimer *repeatTimer;
+@property(nonatomic, assign) NSInteger repeatStep;
+@property(nonatomic, assign) BOOL repeated;
+@property(nonatomic, assign) CFTimeInterval repeatBegan;
 @property(nonatomic, strong) UIButton *previewButton;
 @property(nonatomic, strong) UIButton *downloadButton;
 @property(nonatomic, strong) UISegmentedControl *kindControl;
@@ -345,6 +646,7 @@ static UIView *YTKACEClipHandle(void) {
 
 - (void)dealloc {
     [_timer invalidate];
+    [_repeatTimer invalidate];
 }
 
 - (BOOL)live {
@@ -441,26 +743,27 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     self.timeline.changed = ^(NSInteger handle, BOOL finished) {
         [weakSelf timelineChangedHandle:handle finished:finished];
     };
-    NSLayoutConstraint *timelineHeight = [self.timeline.heightAnchor constraintEqualToConstant:52.0];
+    self.timeline.windowChanged = ^{
+        [weakSelf refreshScale];
+    };
+    // Room above the bar for the overview shown when zoomed in.
+    NSLayoutConstraint *timelineHeight = [self.timeline.heightAnchor constraintEqualToConstant:62.0];
     timelineHeight.priority = UILayoutPriorityRequired - 1;
     timelineHeight.active = YES;
     self.timeline.hidden = self.duration <= 0.0;
-    UILabel *zero = YTKACEClipLabel([UIFont monospacedDigitSystemFontOfSize:11.0 weight:UIFontWeightRegular],
-                                    UIColor.tertiaryLabelColor);
-    zero.text = @"0:00";
-    self.durationLabel = YTKACEClipLabel([UIFont monospacedDigitSystemFontOfSize:11.0 weight:UIFontWeightRegular],
-                                         UIColor.tertiaryLabelColor);
-    self.durationLabel.text = YTKACEClipPreciseText(self.duration);
-    self.durationLabel.textAlignment = NSTextAlignmentRight;
-    UIStackView *scale = [self row:@[zero, self.durationLabel] spacing:0.0];
-    scale.distribution = UIStackViewDistributionEqualSpacing;
+    UIView *scale = [self scaleRow];
     scale.hidden = self.timeline.hidden;
 
-    // Fine moves for the selected handle, and the playing position.
+    // Fine moves for the selected handle, and the playing position. Held
+    // down, they repeat.
     NSArray<NSArray *> *steps = @[@[@"−1", @(-1.0)], @[@"−0.1", @(-0.1)], @[@"+0.1", @(0.1)], @[@"+1", @(1.0)]];
     NSMutableArray<UIView *> *nudges = [NSMutableArray array];
     for (NSUInteger index = 0; index < steps.count; index++) {
-        [nudges addObject:[self smallButton:steps[index][0] action:@selector(nudgeTapped:) tag:(NSInteger)index]];
+        UIButton *nudge = [self smallButton:steps[index][0] action:@selector(nudgeTapped:) tag:(NSInteger)index];
+        [nudge addTarget:self action:@selector(nudgeDown:) forControlEvents:UIControlEventTouchDown];
+        [nudge addTarget:self action:@selector(nudgeEnded)
+            forControlEvents:UIControlEventTouchUpOutside | UIControlEventTouchCancel | UIControlEventTouchDragExit];
+        [nudges addObject:nudge];
     }
     self.nowButton = [self smallButton:YTKACELocalized(@"Current Position") action:@selector(nowTapped) tag:0];
     [nudges insertObject:self.nowButton atIndex:2];
@@ -576,6 +879,63 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     [self refresh];
 }
 
+// Under the bar: the times at its ends and the zoom button; while a handle is
+// held, how to move it more finely instead of the button.
+- (UIView *)scaleRow {
+    UIFont *small = [UIFont monospacedDigitSystemFontOfSize:11.0 weight:UIFontWeightRegular];
+    self.windowStartLabel = YTKACEClipLabel(small, UIColor.tertiaryLabelColor);
+    self.durationLabel = YTKACEClipLabel(small, UIColor.tertiaryLabelColor);
+    self.durationLabel.textAlignment = NSTextAlignmentRight;
+    UIButtonConfiguration *configuration = UIButtonConfiguration.grayButtonConfiguration;
+    configuration.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+    configuration.imagePadding = 4.0;
+    configuration.contentInsets = NSDirectionalEdgeInsetsMake(4.0, 10.0, 4.0, 10.0);
+    configuration.preferredSymbolConfigurationForImage =
+        [UIImageSymbolConfiguration configurationWithPointSize:11.0 weight:UIImageSymbolWeightSemibold];
+    configuration.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *attributes) {
+        NSMutableDictionary *result = [attributes mutableCopy];
+        result[NSFontAttributeName] = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+        return result;
+    };
+    self.zoomButton = [UIButton buttonWithConfiguration:configuration primaryAction:nil];
+    [self.zoomButton addTarget:self action:@selector(zoomTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.hintLabel = YTKACEClipLabel([UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold],
+                                     UIColor.secondaryLabelColor);
+    self.hintLabel.textAlignment = NSTextAlignmentCenter;
+    self.hintLabel.adjustsFontSizeToFitWidth = YES;
+    self.hintLabel.minimumScaleFactor = 0.75;
+    self.hintLabel.hidden = YES;
+    // The hint gives way (it shrinks, then cuts) before the times at the ends.
+    [self.hintLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
+                                                    forAxis:UILayoutConstraintAxisHorizontal];
+    for (UILabel *label in @[self.windowStartLabel, self.durationLabel]) {
+        [label setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                               forAxis:UILayoutConstraintAxisHorizontal];
+    }
+    UIView *row = [UIView new];
+    for (UIView *view in @[self.windowStartLabel, self.durationLabel, self.zoomButton, self.hintLabel]) {
+        view.translatesAutoresizingMaskIntoConstraints = NO;
+        [row addSubview:view];
+    }
+    [NSLayoutConstraint activateConstraints:@[
+        [row.heightAnchor constraintEqualToConstant:30.0],
+        [self.windowStartLabel.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [self.windowStartLabel.topAnchor constraintEqualToAnchor:row.topAnchor],
+        [self.durationLabel.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+        [self.durationLabel.topAnchor constraintEqualToAnchor:row.topAnchor],
+        [self.zoomButton.centerXAnchor constraintEqualToAnchor:row.centerXAnchor],
+        [self.zoomButton.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        [self.zoomButton.heightAnchor constraintLessThanOrEqualToAnchor:row.heightAnchor],
+        [self.hintLabel.centerXAnchor constraintEqualToAnchor:row.centerXAnchor],
+        [self.hintLabel.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        [self.hintLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.windowStartLabel.trailingAnchor
+                                                                  constant:8.0],
+        [self.hintLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.durationLabel.leadingAnchor
+                                                                constant:-8.0],
+    ]];
+    return row;
+}
+
 - (UIScrollView *)scrollingRow:(NSArray<UIView *> *)views {
     UIStackView *row = [self row:views spacing:8.0];
     row.translatesAutoresizingMaskIntoConstraints = NO;
@@ -611,6 +971,7 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     [super viewWillDisappear:animated];
     [self.timer invalidate];
     self.timer = nil;
+    [self stopNudgeRepeat];
     if (self.previewing && self.playback != nil) self.playback(NO);
     self.previewing = NO;
     [self refresh];
@@ -663,6 +1024,7 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     self.timeline.end = self.end;
     self.timeline.activeHandle = self.activeHandle;
     [self.timeline setNeedsLayout];
+    [self refreshScale];
 
     UIButtonConfiguration *preview = self.previewButton.configuration;
     preview.title = self.previewing ? YTKACELocalized(@"Stop") : YTKACELocalized(@"Preview");
@@ -683,6 +1045,31 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     self.downloadButton.configuration = download;
 }
 
+- (void)refreshScale {
+    NSTimeInterval from = [self.timeline windowStart];
+    self.windowStartLabel.text = YTKACEClipPreciseText(from);
+    self.durationLabel.text = YTKACEClipPreciseText(from + [self.timeline windowLength]);
+    BOOL zoomed = [self.timeline zoomed];
+    UIButtonConfiguration *configuration = self.zoomButton.configuration;
+    configuration.title = zoomed ? YTKACELocalized(@"Whole Video") : YTKACELocalized(@"Zoom In");
+    configuration.image = [UIImage systemImageNamed:zoomed ? @"minus.magnifyingglass" : @"plus.magnifyingglass"];
+    self.zoomButton.configuration = configuration;
+    NSInteger dragging = self.timeline.dragging;
+    BOOL holding = dragging >= 0 && dragging <= 2;
+    self.zoomButton.hidden = holding || ![self.timeline canZoom];
+    self.hintLabel.hidden = !holding;
+    if (!holding) return;
+    CGFloat scale = self.timeline.fineScale;
+    if (scale >= 1.0) {
+        self.hintLabel.text = YTKACELocalized(@"Move your finger up or down for finer steps");
+        self.hintLabel.textColor = UIColor.secondaryLabelColor;
+    } else {
+        NSString *fraction = scale >= 0.5 ? @"1/2" : (scale >= 0.25 ? @"1/4" : @"1/10");
+        self.hintLabel.text = [NSString stringWithFormat:YTKACELocalized(@"Finer ×%@"), fraction];
+        self.hintLabel.textColor = self.view.tintColor;
+    }
+}
+
 // Keeps the range in the video and at least half a second long, moving the
 // other end when the one being set would pass it.
 - (void)setStart:(NSTimeInterval)start end:(NSTimeInterval)end moving:(NSInteger)handle {
@@ -696,6 +1083,7 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     self.start = start;
     self.end = end;
     [self refresh];
+    [self.timeline reveal:handle == 1 ? end : start];
 }
 
 - (void)seekToHandle:(NSInteger)handle force:(BOOL)force {
@@ -729,6 +1117,7 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     if (button.tag != self.activeHandle) {
         self.activeHandle = button.tag;
         [self refresh];
+        [self.timeline reveal:self.activeHandle == 1 ? self.end : self.start];
         [self seekToHandle:self.activeHandle force:YES];
         return;
     }
@@ -760,13 +1149,62 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 
-- (void)nudgeTapped:(UIButton *)button {
+- (void)nudgeBy:(NSInteger)index {
     static const double steps[] = {-1.0, -0.1, 0.1, 1.0};
-    if (button.tag < 0 || button.tag > 3) return;
-    double step = steps[button.tag];
+    if (index < 0 || index > 3) return;
+    double step = steps[index];
     if (self.activeHandle == 0) [self setStart:self.start + step end:self.end moving:0];
     else [self setStart:self.start end:self.end + step moving:1];
+}
+
+// A press moves the handle once when let go; held down, it moves it again
+// and again until let go.
+- (void)nudgeDown:(UIButton *)button {
+    [self.repeatTimer invalidate];
+    self.repeatStep = button.tag;
+    self.repeated = NO;
+    self.repeatBegan = CACurrentMediaTime();
+    __weak YTKACEClipRangeController *weakSelf = self;
+    self.repeatTimer = [NSTimer timerWithTimeInterval:0.08 repeats:YES block:^(__unused NSTimer *timer) {
+        [weakSelf nudgeRepeat];
+    }];
+    [NSRunLoop.mainRunLoop addTimer:self.repeatTimer forMode:NSRunLoopCommonModes];
+}
+
+- (void)nudgeRepeat {
+    if (CACurrentMediaTime() - self.repeatBegan < 0.45) return;
+    self.repeated = YES;
+    [self nudgeBy:self.repeatStep];
+    [self seekToHandle:self.activeHandle force:NO];
+}
+
+- (void)stopNudgeRepeat {
+    [self.repeatTimer invalidate];
+    self.repeatTimer = nil;
+}
+
+- (void)nudgeTapped:(UIButton *)button {
+    BOOL repeated = self.repeated;
+    [self stopNudgeRepeat];
+    self.repeated = NO;
+    if (!repeated) [self nudgeBy:button.tag];
     [self seekToHandle:self.activeHandle force:YES];
+}
+
+- (void)nudgeEnded {
+    [self stopNudgeRepeat];
+    // `repeated` stays until the next press, so coming back onto the button
+    // and letting go there doesn't move the handle once more.
+    if (self.repeated) [self seekToHandle:self.activeHandle force:YES];
+}
+
+- (void)zoomTapped {
+    [UIView animateWithDuration:0.25 animations:^{
+        if ([self.timeline zoomed]) [self.timeline showWholeVideo];
+        else [self.timeline zoomAroundHandle:self.activeHandle];
+        [self.timeline layoutIfNeeded];
+    }];
+    [[UISelectionFeedbackGenerator new] selectionChanged];
 }
 
 - (void)nowTapped {
@@ -782,6 +1220,7 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     [self setStart:self.start end:self.start + (NSTimeInterval)button.tag moving:0];
     self.activeHandle = 1;
     [self refresh];
+    [self.timeline reveal:self.end];
     [self seekToHandle:1 force:YES];
 }
 
