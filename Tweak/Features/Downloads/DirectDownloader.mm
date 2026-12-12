@@ -555,7 +555,8 @@ static YTKACEDirectIndexResult YTKACEDirectWebMIndex(NSData *head, int64_t total
                 if (progress != nil) progress(base + chunkStart - from + bytes);
             } error:error];
         if (chunk == nil) return NO;
-        [handle writeData:chunk];
+        // A full disk comes back as the write's error, not an exception.
+        if (![handle writeData:chunk error:error]) return NO;
         offset += (int64_t)chunk.length;
         if (progress != nil) progress(base + offset - from);
         if (limit > 0 ? offset >= limit : (int64_t)chunk.length < YTKACEDirectChunkSize) return YES;
@@ -644,7 +645,11 @@ static YTKACEDirectIndexResult YTKACEDirectWebMIndex(NSData *head, int64_t total
     [NSFileManager.defaultManager createFileAtPath:file.path contents:nil attributes:nil];
     NSFileHandle *handle = [NSFileHandle fileHandleForWritingToURL:file error:error];
     if (handle == nil) return NO;
-    [handle writeData:[head subdataWithRange:NSMakeRange(0, (NSUInteger)initEnd)]];
+    if (![handle writeData:[head subdataWithRange:NSMakeRange(0, (NSUInteger)initEnd)]
+                     error:error]) {
+        [handle closeFile];
+        return NO;
+    }
     if (progress != nil) progress(initEnd);
     BOOL finished = [self appendFrom:from limit:limit option:&current audio:audio handle:handle
                                 base:initEnd progress:progress error:error];

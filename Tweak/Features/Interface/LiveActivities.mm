@@ -157,10 +157,78 @@ static NSString *YTKACELiveEstimate(BOOL batch, NSString *job, NSUInteger done,
     return [NSString stringWithFormat:YTKACELocalized(@"%@ · Done around %@"), remaining, clock];
 }
 
+// How the downloads since the activity last finished came out, counted as
+// each card turns complete, cancelled or failed. A failure counts while its
+// card is up; retried or dismissed, it drops out.
+static NSMutableDictionary<NSString *, NSString *> *YTKACELiveJobStates;
+static NSMutableSet<NSString *> *YTKACELiveFailedJobs;
+static NSUInteger YTKACELiveCompletedCount;
+static NSUInteger YTKACELiveCancelledCount;
+
+static void YTKACELiveRecordOutcomes(void) {
+    if (YTKACELiveJobStates == nil) {
+        YTKACELiveJobStates = [NSMutableDictionary dictionary];
+        YTKACELiveFailedJobs = [NSMutableSet set];
+    }
+    NSMutableSet<NSString *> *present = [NSMutableSet set];
+    for (NSDictionary *job in YTKACEDownloadProgressView.sharedView.jobSnapshot) {
+        NSString *identifier = job[@"identifier"];
+        if (![identifier isKindOfClass:NSString.class]) continue;
+        [present addObject:identifier];
+        // A post of a saved clip isn't a download of its own.
+        if ([identifier hasPrefix:@"upload-"]) continue;
+        NSString *state = [job[@"failed"] boolValue] ? @"failed"
+            : ([job[@"stage"] isEqual:YTKACELocalized(@"Cancelled")] ? @"cancelled"
+            : ([job[@"stage"] isEqual:YTKACELocalized(@"Complete")] ? @"complete" : @"running"));
+        if ([state isEqualToString:YTKACELiveJobStates[identifier]]) continue;
+        YTKACELiveJobStates[identifier] = state;
+        if ([state isEqualToString:@"failed"]) {
+            [YTKACELiveFailedJobs addObject:identifier];
+        } else if ([state isEqualToString:@"complete"]) {
+            YTKACELiveCompletedCount += 1;
+        } else if ([state isEqualToString:@"cancelled"]) {
+            YTKACELiveCancelledCount += 1;
+        }
+    }
+    for (NSString *identifier in YTKACELiveJobStates.allKeys) {
+        if ([present containsObject:identifier]) continue;
+        [YTKACELiveJobStates removeObjectForKey:identifier];
+        [YTKACELiveFailedJobs removeObject:identifier];
+    }
+}
+
+// Cards still up keep their state, so they aren't counted again.
+static void YTKACELiveResetOutcomes(void) {
+    YTKACELiveCompletedCount = 0;
+    YTKACELiveCancelledCount = 0;
+    [YTKACELiveFailedJobs removeAllObjects];
+}
+
+// The finished activity says what happened: saved, failed or cancelled.
+static NSString *YTKACELiveOutcomeTitle(NSUInteger completed, NSUInteger failed,
+                                        NSUInteger cancelled) {
+    if (failed != 0) {
+        if (completed != 0) {
+            return [NSString stringWithFormat:YTKACELocalized(@"%lu downloaded, %lu failed"),
+                    (unsigned long)completed, (unsigned long)failed];
+        }
+        return failed == 1 ? YTKACELocalized(@"Download failed")
+            : [NSString stringWithFormat:YTKACELocalized(@"%lu failed"), (unsigned long)failed];
+    }
+    if (completed == 0 && cancelled != 0) return YTKACELocalized(@"Cancelled");
+    return completed > 1
+        ? [NSString stringWithFormat:YTKACELocalized(@"%lu videos downloaded"), (unsigned long)completed]
+        : YTKACELocalized(@"Download complete");
+}
+
 static void YTKACEPushDownloadActivity(void) {
     YTKACELiveDownloadQueued = NO;
     YTKACELiveLastDownloadPush = CACurrentMediaTime();
-    if (!YTKACEFeatureEnabled(YTKACELiveDownloadsKey)) return;
+    YTKACELiveRecordOutcomes();
+    if (!YTKACEFeatureEnabled(YTKACELiveDownloadsKey)) {
+        YTKACELiveResetOutcomes();
+        return;
+    }
     NSDictionary *current = nil;
     for (NSDictionary *job in YTKACEDownloadProgressView.sharedView.jobSnapshot) {
         if (![job[@"failed"] boolValue] && [job[@"progress"] doubleValue] < 1.0 &&
@@ -172,14 +240,27 @@ static void YTKACEPushDownloadActivity(void) {
     BOOL batch = YTKACELiveBatchActive && YTKACELiveBatchTotal > 1;
     NSString *name = YTKACELiveBatchName.length != 0 ? YTKACELiveBatchName : YTKACEBrandName;
     if (current == nil && !YTKACELiveBatchActive) {
+        NSUInteger completed = YTKACELiveCompletedCount;
+        NSUInteger failed = YTKACELiveFailedJobs.count;
+        NSUInteger cancelled = YTKACELiveCancelledCount;
+        NSString *failedID = failed == 1 ? YTKACELiveFailedJobs.anyObject : nil;
+        YTKACELiveResetOutcomes();
         if (!YTKACELiveDownloadShown) return;
         YTKACELiveDownloadShown = NO;
-        NSUInteger total = MAX(YTKACELiveBatchTotal, (NSUInteger)1);
-        NSString *title = total > 1
-            ? [NSString stringWithFormat:YTKACELocalized(@"%lu videos downloaded"), (unsigned long)total]
-            : YTKACELocalized(@"Download complete");
-        YTKACELiveUpdate(@"download", name, title, @"", 1.0, -1.0, NO, 0, 0.0, (NSInteger)total, (NSInteger)total,
-                         YES, NO, nil, nil);
+        // One failure's reason goes under the title, as on its card (that
+        // card's, not an older failed card's still on screen).
+        NSString *reason = @"";
+        if (failedID != nil) {
+            for (NSDictionary *job in YTKACEDownloadProgressView.sharedView.jobSnapshot) {
+                if (![job[@"identifier"] isEqual:failedID]) continue;
+                NSString *detail = job[@"detail"];
+                if ([detail isKindOfClass:NSString.class]) reason = detail;
+                break;
+            }
+        }
+        NSUInteger ended = MAX(completed + failed + cancelled, (NSUInteger)1);
+        YTKACELiveUpdate(@"download", name, YTKACELiveOutcomeTitle(completed, failed, cancelled), reason,
+                         1.0, -1.0, NO, 0, 0.0, (NSInteger)completed, (NSInteger)ended, YES, NO, nil, nil);
         YTKACELiveEnd(@"download", 8.0);
         YTKACELiveBatchTotal = 0;
         YTKACELiveEtaStart = 0.0;
@@ -438,6 +519,8 @@ static void YTKACEPollNowPlaying(void) {
 
 void YTKACELiveActivityDownloadsStopped(void) {
     YTKACELiveEnd(@"download", 0.0);
+    YTKACELiveRecordOutcomes();
+    YTKACELiveResetOutcomes();
     YTKACELiveDownloadShown = NO;
     YTKACELiveBatchActive = NO;
     YTKACELiveBatchTotal = 0;
@@ -490,6 +573,9 @@ void YTKACEInstallLiveActivities(void) {
                                                     object:nil
                                                      queue:NSOperationQueue.mainQueue
                                                 usingBlock:^(__unused NSNotification *note) {
+        // Outcomes are taken as the cards change; a held-back update may come
+        // after a finished card has gone.
+        YTKACELiveRecordOutcomes();
         YTKACEScheduleDownloadActivity();
     }];
     [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(__unused NSTimer *timer) {

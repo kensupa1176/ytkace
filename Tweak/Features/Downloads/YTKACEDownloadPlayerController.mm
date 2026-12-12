@@ -11,6 +11,7 @@
 #import "../../Settings/YTKACESettingsPages.h"
 #import "../../UI/Assets.h"
 #import "../../UI/OverlayButtonHost.h"
+#import "../../UI/Notice.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <objc/message.h>
@@ -142,7 +143,25 @@ static NSArray<YTKACESubtitleCue *> *YTKACEReadSubtitles(NSURL *mediaURL) {
 @property(nonatomic, copy, readwrite, nullable) NSDictionary<NSString *, id> *promptedSegment;
 @property(nonatomic, strong) NSMutableSet<NSNumber *> *handledSegments;
 @property(nonatomic, strong, nullable) NSArray *remoteTargets;
+@property(nonatomic, strong, nullable) NSTimer *sleepTimer;
+@property(nonatomic, assign, readwrite) NSInteger sleepMinutes;
+@property(nonatomic, copy, readwrite, nullable) NSDate *sleepDate;
+// Whether playback is wanted: set by -play, cleared by -pause and by pauses
+// from outside the session. An interruption only resumes what was wanted.
+@property(nonatomic, assign) BOOL playRequested;
+@property(nonatomic, assign) BOOL interrupted;
+@property(nonatomic, assign) BOOL resumeAfterInterruption;
+@property(nonatomic, assign) BOOL stateChangePending;
+@property(nonatomic, weak, nullable) AVPlayerItem *failedItem;
+// The Lock Screen's channel and artwork, read once per file.
+@property(nonatomic, copy, nullable) NSString *nowPlayingPath;
+@property(nonatomic, copy, nullable) NSString *nowPlayingChannel;
+@property(nonatomic, strong, nullable) MPMediaItemArtwork *nowPlayingArtwork;
+@property(nonatomic, assign) NSUInteger artworkGeneration;
 @end
+
+static void *YTKACEPlayerStateContext = &YTKACEPlayerStateContext;
+static void *YTKACEPlayerItemStatusContext = &YTKACEPlayerItemStatusContext;
 
 @implementation YTKACEDownloadPlaybackSession
 
@@ -193,7 +212,174 @@ static YTKACEDownloadPlaybackSession *YTKACESharedPlaybackSession;
     [NSNotificationCenter.defaultCenter addObserver:self
         selector:@selector(downloadInfoChanged:)
         name:YTKACEDownloadInfoDidChangeNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
+        selector:@selector(itemFailedToPlayToEnd:)
+        name:AVPlayerItemFailedToPlayToEndTimeNotification object:nil];
+    AVAudioSession *audioSession = AVAudioSession.sharedInstance;
+    [NSNotificationCenter.defaultCenter addObserver:self
+        selector:@selector(audioSessionInterrupted:)
+        name:AVAudioSessionInterruptionNotification object:audioSession];
+    [NSNotificationCenter.defaultCenter addObserver:self
+        selector:@selector(audioRouteChanged:)
+        name:AVAudioSessionRouteChangeNotification object:audioSession];
+    // Pauses the session didn't make (a call, the PiP window's button) still
+    // reach the Lock Screen, the mini player and the Live Activity.
+    NSKeyValueObservingOptions changes =
+        NSKeyValueObservingOptionOld | NSKeyValueObservingOptionNew;
+    [self.player addObserver:self forKeyPath:@"timeControlStatus"
+                     options:changes context:YTKACEPlayerStateContext];
+    [self.player addObserver:self forKeyPath:@"rate"
+                     options:changes context:YTKACEPlayerStateContext];
+    [self.player addObserver:self forKeyPath:@"currentItem.status"
+                     options:NSKeyValueObservingOptionNew
+                     context:YTKACEPlayerItemStatusContext];
     return self;
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
+                       context:(void *)context {
+    if (context == YTKACEPlayerStateContext) {
+        id oldValue = change[NSKeyValueChangeOldKey];
+        id newValue = change[NSKeyValueChangeNewKey];
+        if (oldValue != nil && [oldValue isEqual:newValue]) return;
+        __weak YTKACEDownloadPlaybackSession *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf playerStateChanged]; });
+        return;
+    }
+    if (context == YTKACEPlayerItemStatusContext) {
+        __weak YTKACEDownloadPlaybackSession *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            YTKACEDownloadPlaybackSession *strongSelf = weakSelf;
+            AVPlayerItem *item = strongSelf.player.currentItem;
+            if (item.status == AVPlayerItemStatusFailed) {
+                [strongSelf playbackFailedForItem:item error:item.error];
+            }
+        });
+        return;
+    }
+    [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+}
+
+// The rate and the time control status change together, so one update covers
+// both.
+- (void)playerStateChanged {
+    if (self.stateChangePending) return;
+    self.stateChangePending = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.stateChangePending = NO;
+        if (self.currentURL == nil) return;
+        if (self.player.timeControlStatus == AVPlayerTimeControlStatusPaused) {
+            [self notePauseFromOutside];
+        } else if (!self.interrupted) {
+            // Playback started outside -play (the PiP window's button) is
+            // wanted too, so a call ending later resumes it.
+            self.playRequested = YES;
+        }
+        [self notifyChange];
+    });
+}
+
+// A pause that didn't come through -pause, like the PiP window's button, is
+// the listener's choice too, so a call ending later doesn't start playback.
+// The system's pause for an interruption is told apart by waiting a moment
+// for the interruption's notification.
+- (void)notePauseFromOutside {
+    if (!self.playRequested || self.interrupted) return;
+    __weak YTKACEDownloadPlaybackSession *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        YTKACEDownloadPlaybackSession *strongSelf = weakSelf;
+        if (strongSelf == nil || strongSelf.interrupted || strongSelf.currentURL == nil) return;
+        if (strongSelf.player.timeControlStatus == AVPlayerTimeControlStatusPaused) {
+            strongSelf.playRequested = NO;
+        }
+    });
+}
+
+- (void)audioSessionInterrupted:(NSNotification *)notification {
+    NSDictionary *info = notification.userInfo;
+    AVAudioSessionInterruptionType type = (AVAudioSessionInterruptionType)
+        [info[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue];
+    AVAudioSessionInterruptionOptions options = (AVAudioSessionInterruptionOptions)
+        [info[AVAudioSessionInterruptionOptionKey] unsignedIntegerValue];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (type == AVAudioSessionInterruptionTypeBegan) {
+            self.interrupted = YES;
+            self.resumeAfterInterruption = self.currentURL != nil && self.playRequested;
+            [self rememberPosition];
+            [self notifyChange];
+            return;
+        }
+        if (type != AVAudioSessionInterruptionTypeEnded) return;
+        // Paused meanwhile (sleep timer, headphones out, the Lock Screen),
+        // it stays paused.
+        BOOL resume = self.interrupted && self.resumeAfterInterruption &&
+            self.playRequested && self.currentURL != nil &&
+            (options & AVAudioSessionInterruptionOptionShouldResume) != 0;
+        self.interrupted = NO;
+        self.resumeAfterInterruption = NO;
+        YTKACEDownloadLog(@"library", @"interruption ended resume=%d", resume);
+        if (resume) {
+            [self play];
+            return;
+        }
+        if (self.player.timeControlStatus == AVPlayerTimeControlStatusPaused) {
+            self.playRequested = NO;
+        }
+        if (self.currentURL != nil) [self notifyChange];
+    });
+}
+
+// Headphones unplugged or a Bluetooth device gone: playback stays paused
+// rather than carrying on from the speaker.
+- (void)audioRouteChanged:(NSNotification *)notification {
+    AVAudioSessionRouteChangeReason reason = (AVAudioSessionRouteChangeReason)
+        [notification.userInfo[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue];
+    if (reason != AVAudioSessionRouteChangeReasonOldDeviceUnavailable) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.currentURL == nil) return;
+        YTKACEDownloadLog(@"library", @"audio route lost, pausing");
+        [self pause];
+    });
+}
+
+- (void)itemFailedToPlayToEnd:(NSNotification *)notification {
+    id object = notification.object;
+    NSError *error = notification.userInfo[AVPlayerItemFailedToPlayToEndTimeErrorKey];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (![object isKindOfClass:AVPlayerItem.class] || object != self.player.currentItem) return;
+        [self playbackFailedForItem:(AVPlayerItem *)object
+                              error:[error isKindOfClass:NSError.class] ? error : nil];
+    });
+}
+
+// A file that can't be played says so, and a queue carries on with the next
+// one. It doesn't wrap around to the start, so a queue of broken files ends.
+- (void)playbackFailedForItem:(AVPlayerItem *)item error:(NSError *)error {
+    if (item == nil || item != self.player.currentItem || self.currentURL == nil ||
+        item == self.failedItem) {
+        return;
+    }
+    self.failedItem = item;
+    YTKACEDownloadLog(@"library", @"playback failed %@: %@",
+        self.currentURL.lastPathComponent, error.localizedDescription ?: @"unknown");
+    YTKACEShowNotice(YTKACELocalized(@"This file can't be played"));
+    // It goes on only as a finished file would: not past End of Track, and
+    // not with autoplay off.
+    NSInteger count = (NSInteger)self.playlist.count;
+    BOOL endOfTrack = self.pauseAtEnd;
+    self.pauseAtEnd = NO;
+    if (!endOfTrack && self.autoplayEnabled && count > 1 &&
+        self.currentIndex != NSNotFound && self.currentIndex + 1 < count) {
+        NSInteger next = self.currentIndex + 1;
+        [self loadURL:self.playlist[(NSUInteger)next] playlist:self.playlist index:next];
+        return;
+    }
+    self.playRequested = NO;
+    [self.player pause];
+    [self notifyChange];
 }
 
 - (void)downloadInfoChanged:(NSNotification *)notification {
@@ -202,6 +388,9 @@ static YTKACEDownloadPlaybackSession *YTKACESharedPlaybackSession;
         ![URL.path isEqualToString:self.currentURL.path]) {
         return;
     }
+    // A new channel name or thumbnail shows on the Lock Screen too.
+    [self loadNowPlayingDetails:YES];
+    [self updateNowPlayingInfo];
     NSArray *stored = YTKACEStoredSponsorSegments(self.currentURL);
     if ([stored isEqualToArray:self.sponsorSegments]) return;
     self.sponsorSegments = stored;
@@ -233,6 +422,58 @@ static NSString *YTKACELegacyResumeIdentifier(NSURL *URL) {
 static void YTKACEWriteResumeTable(NSUserDefaults *defaults,
                                    NSDictionary *table) {
     [defaults setObject:table forKey:YTKACEResumeKey];
+}
+
+// Each record keeps when it was last written ("u"), so a full table drops the
+// oldest positions. Records from before have none and count as oldest.
+static NSTimeInterval YTKACEResumeRecordTime(id value) {
+    if (![value isKindOfClass:NSDictionary.class]) return 0.0;
+    id time = ((NSDictionary *)value)[@"u"];
+    if (![time respondsToSelector:@selector(doubleValue)]) return 0.0;
+    double seconds = [time doubleValue];
+    return isfinite(seconds) && seconds > 0.0 ? seconds : 0.0;
+}
+
+// The file a record is for, or nil when its key doesn't say (keys from
+// before v2 are only the file's name).
+static NSString *YTKACEResumeRecordPath(NSString *identifier) {
+    NSString *external = @"v2|external|";
+    if ([identifier hasPrefix:external]) {
+        NSString *path = [identifier substringFromIndex:external.length];
+        return [path hasPrefix:@"/"] ? path : nil;
+    }
+    if (![identifier hasPrefix:@"v2|"] || identifier.length <= 3) return nil;
+    NSString *root = YTKACEApplicationSupportDirectory().URLByStandardizingPath.path;
+    if (root.length == 0) return nil;
+    return [root stringByAppendingPathComponent:[identifier substringFromIndex:3]];
+}
+
+// Over 300 records, those for files that are gone go first, then the oldest
+// until 200 are left. The record just written always stays.
+static void YTKACETrimResumeTable(NSMutableDictionary *table, NSString *keep) {
+    if (table.count <= 300) return;
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSMutableArray *candidates = [NSMutableArray array];
+    for (id key in table.allKeys) {
+        if ([key isEqual:keep]) continue;
+        NSString *path = [key isKindOfClass:NSString.class]
+            ? YTKACEResumeRecordPath((NSString *)key) : nil;
+        if (path != nil && ![files fileExistsAtPath:path]) {
+            [table removeObjectForKey:key];
+            continue;
+        }
+        [candidates addObject:key];
+    }
+    if (table.count <= 200) return;
+    NSMutableDictionary *times = [NSMutableDictionary dictionaryWithCapacity:candidates.count];
+    for (id key in candidates) times[key] = @(YTKACEResumeRecordTime(table[key]));
+    [candidates sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(id first, id second) {
+        return [(NSNumber *)times[first] compare:(NSNumber *)times[second]];
+    }];
+    for (id key in candidates) {
+        if (table.count <= 200) break;
+        [table removeObjectForKey:key];
+    }
 }
 
 static NSDictionary *YTKACEValidatedResumeRecord(NSURL *URL,
@@ -287,12 +528,14 @@ static NSDictionary *YTKACEValidatedResumeRecord(NSURL *URL,
         return nil;
     }
 
-    NSDictionary *normalized = @{
+    NSMutableDictionary *normalized = [@{
         @"t": @(completed ? 0.0 : position),
         @"d": @(duration),
         @"c": @(completed),
         @"v": @2
-    };
+    } mutableCopy];
+    NSTimeInterval updated = YTKACEResumeRecordTime(record);
+    if (updated > 0.0) normalized[@"u"] = @(updated);
     if (![sourceIdentifier isEqualToString:identifier] ||
         ![normalized isEqualToDictionary:record]) {
         [table removeObjectForKey:sourceIdentifier];
@@ -357,14 +600,10 @@ static void YTKACEStoreResume(NSURL *URL, NSTimeInterval seconds,
             @"t": @(completed ? 0.0 : seconds),
             @"d": @(duration),
             @"c": @(completed),
-            @"v": @2
+            @"v": @2,
+            @"u": @(NSDate.date.timeIntervalSince1970)
         };
-        if (table.count > 300) {
-            NSArray *keys = table.allKeys;
-            for (NSUInteger i = 0; i + 200 < keys.count; i++) {
-                [table removeObjectForKey:keys[i]];
-            }
-        }
+        YTKACETrimResumeTable(table, identifier);
     }
     YTKACEWriteResumeTable(defaults, table);
 }
@@ -521,6 +760,7 @@ static void YTKACEStoreCompleted(NSURL *URL, NSTimeInterval duration,
 
 - (void)dealloc {
     [self rememberPosition];
+    [self.sleepTimer invalidate];
     if (self.resumeObserver != nil) {
         [self.player removeTimeObserver:self.resumeObserver];
         self.resumeObserver = nil;
@@ -529,7 +769,48 @@ static void YTKACEStoreCompleted(NSURL *URL, NSTimeInterval duration,
         [self.player removeTimeObserver:self.sponsorObserver];
         self.sponsorObserver = nil;
     }
+    [self.player removeObserver:self forKeyPath:@"timeControlStatus"
+                        context:YTKACEPlayerStateContext];
+    [self.player removeObserver:self forKeyPath:@"rate"
+                        context:YTKACEPlayerStateContext];
+    [self.player removeObserver:self forKeyPath:@"currentItem.status"
+                        context:YTKACEPlayerItemStatusContext];
     [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+
+- (void)clearSleepTimer {
+    [self.sleepTimer invalidate];
+    self.sleepTimer = nil;
+    self.sleepMinutes = 0;
+    self.sleepDate = nil;
+}
+
+// Kept in the run loop's common modes, so scrolling a list doesn't hold it back.
+- (void)startSleepTimerWithMinutes:(NSInteger)minutes {
+    [self clearSleepTimer];
+    if (minutes > 0) {
+        NSTimeInterval interval = (NSTimeInterval)minutes * 60.0;
+        __weak YTKACEDownloadPlaybackSession *weakSelf = self;
+        NSTimer *timer = [NSTimer timerWithTimeInterval:interval repeats:NO
+            block:^(__unused NSTimer *fired) {
+                [weakSelf sleepTimerFired];
+            }];
+        [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+        self.sleepTimer = timer;
+        self.sleepMinutes = minutes;
+        self.sleepDate = [NSDate dateWithTimeIntervalSinceNow:interval];
+    }
+    [self notifyChange];
+}
+
+- (void)sleepTimerFired {
+    [self clearSleepTimer];
+    YTKACEDownloadLog(@"library", @"sleep timer fired");
+    if (self.currentURL != nil) {
+        [self pause];
+    } else {
+        [self notifyChange];
+    }
 }
 
 - (void)loadURL:(NSURL *)URL
@@ -540,7 +821,10 @@ static void YTKACEStoreCompleted(NSURL *URL, NSTimeInterval duration,
     if (URL == nil) {
         return;
     }
-    if (![self.currentURL isEqual:URL]) {
+    // A file that failed is loaded again when it's picked again, in case it
+    // can be played now.
+    BOOL failed = self.player.currentItem.status == AVPlayerItemStatusFailed;
+    if (![self.currentURL isEqual:URL] || failed) {
         [self rememberPosition];
         if (self.currentURL == nil) YTKACECloseYouTubeMiniplayer();
         self.currentURL = URL;
@@ -688,6 +972,9 @@ static void YTKACEStoreCompleted(NSURL *URL, NSTimeInterval duration,
 }
 
 - (void)play {
+    self.playRequested = YES;
+    self.interrupted = NO;
+    self.resumeAfterInterruption = NO;
     YTKACEPauseYouTubePlayer();
     [self configureAudioSession];
     [self configureRemoteCommands];
@@ -699,6 +986,7 @@ static void YTKACEStoreCompleted(NSURL *URL, NSTimeInterval duration,
 }
 
 - (void)pause {
+    self.playRequested = NO;
     [self rememberPosition];
     [self.player pause];
     [self notifyChange];
@@ -764,9 +1052,20 @@ static void YTKACEStoreCompleted(NSURL *URL, NSTimeInterval duration,
 
 - (void)stop {
     [self rememberPosition];
+    self.playRequested = NO;
+    self.interrupted = NO;
+    self.resumeAfterInterruption = NO;
+    // Closing playback ends the sleep timer too; it isn't carried over to
+    // whatever plays next.
+    [self clearSleepTimer];
+    self.pauseAtEnd = NO;
     [self.player pause];
     [self.player replaceCurrentItemWithPlayerItem:nil];
     self.currentURL = nil;
+    self.nowPlayingPath = nil;
+    self.nowPlayingChannel = nil;
+    self.nowPlayingArtwork = nil;
+    self.artworkGeneration += 1;
     self.playlist = @[];
     self.sponsorSegments = @[];
     [self setPrompt:nil];
@@ -806,8 +1105,43 @@ static void YTKACEStoreCompleted(NSURL *URL, NSTimeInterval duration,
     });
 }
 
+// The channel and artwork are read once per file instead of on every update.
+// Artwork loads off the main thread and is added when it's ready; a reload
+// for the same file keeps showing the old one meanwhile.
+- (void)loadNowPlayingDetails:(BOOL)reload {
+    NSURL *URL = self.currentURL;
+    NSString *path = URL.path;
+    BOOL samePath = path != nil && [path isEqualToString:self.nowPlayingPath];
+    if (samePath && !reload) return;
+    if (!samePath) self.nowPlayingArtwork = nil;
+    self.nowPlayingPath = path;
+    self.nowPlayingChannel = URL == nil ? nil : YTKACEStoredChannelName(URL);
+    self.artworkGeneration += 1;
+    if (URL == nil) return;
+    NSUInteger generation = self.artworkGeneration;
+    __weak YTKACEDownloadPlaybackSession *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        UIImage *image = YTKACEMediaArtworkImage(URL);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            YTKACEDownloadPlaybackSession *strongSelf = weakSelf;
+            if (strongSelf == nil || strongSelf.artworkGeneration != generation) return;
+            strongSelf.nowPlayingArtwork = image == nil ? nil : [[MPMediaItemArtwork alloc]
+                initWithBoundsSize:image.size requestHandler:^UIImage *(CGSize size) {
+                    (void)size;
+                    return image;
+                }];
+            [strongSelf updateNowPlayingInfo];
+        });
+    });
+}
+
 - (void)updateNowPlayingInfo {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self updateNowPlayingInfo]; });
+        return;
+    }
     if (self.currentURL == nil) return;
+    [self loadNowPlayingDetails:NO];
     NSMutableDictionary *info = [NSMutableDictionary dictionary];
     info[MPMediaItemPropertyTitle] =
         self.currentURL.lastPathComponent.stringByDeletingPathExtension ?: @"YTKACE";
@@ -827,14 +1161,11 @@ static void YTKACEStoreCompleted(NSURL *URL, NSTimeInterval duration,
     if (isfinite(duration) && duration > 0.0) info[MPMediaItemPropertyPlaybackDuration] = @(duration);
     if (isfinite(elapsed) && elapsed >= 0.0) info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(elapsed);
     info[MPNowPlayingInfoPropertyPlaybackRate] = @(self.player.rate);
-    UIImage *image = YTKACEMediaArtworkImage(self.currentURL);
-    if (image != nil) {
-        MPMediaItemArtwork *artwork = [[MPMediaItemArtwork alloc]
-            initWithBoundsSize:image.size requestHandler:^UIImage *(CGSize size) {
-                (void)size;
-                return image;
-            }];
-        info[MPMediaItemPropertyArtwork] = artwork;
+    if (self.nowPlayingChannel.length != 0) {
+        info[MPMediaItemPropertyArtist] = self.nowPlayingChannel;
+    }
+    if (self.nowPlayingArtwork != nil) {
+        info[MPMediaItemPropertyArtwork] = self.nowPlayingArtwork;
     }
     MPNowPlayingInfoCenter.defaultCenter.nowPlayingInfo = info;
 }
@@ -1360,8 +1691,6 @@ static UIImage *YTKACEScrubberThumb(CGFloat diameter, UIColor *color) {
 @property(nonatomic, strong) UILabel *gesturesDetail;
 @property(nonatomic, strong) UILabel *autoplayDetail;
 @property(nonatomic, strong) NSTimer *hideTimer;
-@property(nonatomic, strong) NSTimer *sleepTimer;
-@property(nonatomic, assign) NSInteger sleepMinutes;
 @property(nonatomic, strong) id timeObserver;
 @property(nonatomic, strong) UILabel *subtitleLabel;
 @property(nonatomic, copy) NSArray<YTKACESubtitleCue *> *subtitleCues;
@@ -1444,7 +1773,6 @@ static BOOL YTKACECanForceOrientation(void) {
 
 - (void)dealloc {
     [self.hideTimer invalidate];
-    [self.sleepTimer invalidate];
     [self.seekIndicatorTimer invalidate];
     [NSNotificationCenter.defaultCenter removeObserver:self];
     if (self.timeObserver != nil) {
@@ -1936,9 +2264,10 @@ static BOOL YTKACECanForceOrientation(void) {
     self.speedDetail.text = [NSString stringWithFormat:@"· %.2gx", self.session.playbackRate];
     if (self.session.pauseAtEnd) {
         self.sleepDetail.text = YTKACELocalized(@"· End of track");
-    } else if (self.sleepTimer.isValid) {
-        self.sleepDetail.text = [NSString stringWithFormat:@"· %ldm",
-            (long)self.sleepMinutes];
+    } else if (self.session.sleepDate != nil) {
+        NSInteger left = (NSInteger)ceil(MAX(0.0, self.session.sleepDate.timeIntervalSinceNow) / 60.0);
+        self.sleepDetail.text = [NSString stringWithFormat:YTKACELocalized(@"· %ld min"),
+            (long)MAX(left, (NSInteger)1)];
     } else {
         self.sleepDetail.text = YTKACELocalized(@"· Off");
     }
@@ -2342,32 +2671,16 @@ static BOOL YTKACECanForceOrientation(void) {
     ];
     NSArray<NSNumber *> *minutes = @[@0, @0, @15, @30, @45, @60];
     NSUInteger selected = self.session.pauseAtEnd ? 1 : 0;
-    if (self.sleepTimer.isValid) {
-        NSUInteger match = [minutes indexOfObject:@(self.sleepMinutes)];
+    if (self.session.sleepDate != nil) {
+        NSUInteger match = [minutes indexOfObject:@(self.session.sleepMinutes)];
         if (match != NSNotFound) selected = match;
     }
     YTKACEPresentSelectionMenu(self, self.view, YTKACELocalized(@"Sleep Timer"), titles,
         selected, ^(NSUInteger index) {
-            [self.sleepTimer invalidate];
-            self.sleepTimer = nil;
-            self.sleepMinutes = 0;
             self.session.pauseAtEnd = index == 1;
-            NSInteger minute = minutes[index].integerValue;
-            if (minute > 0) {
-                self.sleepMinutes = minute;
-                self.sleepTimer = [NSTimer scheduledTimerWithTimeInterval:
-                    minute * 60.0 target:self selector:@selector(sleepTimerFired)
-                    userInfo:nil repeats:NO];
-            }
+            [self.session startSleepTimerWithMinutes:minutes[index].integerValue];
             [self refreshControls];
         });
-}
-
-- (void)sleepTimerFired {
-    [self.session pause];
-    self.sleepTimer = nil;
-    self.sleepMinutes = 0;
-    [self refreshControls];
 }
 
 - (void)toggleGestures {

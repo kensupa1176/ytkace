@@ -134,11 +134,80 @@ static NSMutableURLRequest *YTKACEUploadRequest(NSString *url, NSString *auth, N
     return request;
 }
 
+// Posts that failed, kept for their card's retry button: identifier → file,
+// info and whether the file is a copy made for the post.
+static NSMutableDictionary<NSString *, NSDictionary *> *YTKACEFailedClipUploads;
+static BOOL YTKACEFailedClipPruneScheduled;
+
+// A post whose card was dismissed can't be retried, so a copy made for it
+// goes.
+static void YTKACEPruneFailedClipUploads(void) {
+    YTKACEFailedClipPruneScheduled = NO;
+    if (YTKACEFailedClipUploads.count == 0) return;
+    NSMutableSet<NSString *> *shown = [NSMutableSet set];
+    for (NSDictionary *job in YTKACEDownloadProgressView.sharedView.jobSnapshot) {
+        id identifier = job[@"identifier"];
+        if ([identifier isKindOfClass:NSString.class]) [shown addObject:identifier];
+    }
+    for (NSString *identifier in YTKACEFailedClipUploads.allKeys) {
+        if ([shown containsObject:identifier]) continue;
+        NSDictionary *entry = YTKACEFailedClipUploads[identifier];
+        [YTKACEFailedClipUploads removeObjectForKey:identifier];
+        if ([entry[@"copy"] boolValue]) {
+            [NSFileManager.defaultManager removeItemAtURL:entry[@"file"] error:nil];
+        }
+        YTKACEDownloadLog(identifier, @"failed post dismissed");
+    }
+}
+
+static void YTKACEKeepFailedClipUpload(NSString *identifier, NSURL *file, NSDictionary *info,
+                                       BOOL copy) {
+    if (YTKACEFailedClipUploads == nil) {
+        YTKACEFailedClipUploads = [NSMutableDictionary dictionary];
+        // Checked a moment after the cards change: retrying takes the card
+        // down just before it posts again.
+        [NSNotificationCenter.defaultCenter
+            addObserverForName:YTKACEDownloadJobsDidChangeNotification object:nil
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(__unused NSNotification *note) {
+            if (YTKACEFailedClipUploads.count == 0 || YTKACEFailedClipPruneScheduled) return;
+            YTKACEFailedClipPruneScheduled = YES;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                YTKACEPruneFailedClipUploads();
+            });
+        }];
+    }
+    YTKACEFailedClipUploads[identifier] = @{@"file": file, @"info": info ?: @{}, @"copy": @(copy)};
+}
+
+BOOL YTKACERetryClipUpload(NSString *identifier) {
+    if (![identifier hasPrefix:@"upload-"]) return NO;
+    NSDictionary *entry = YTKACEFailedClipUploads[identifier];
+    [YTKACEFailedClipUploads removeObjectForKey:identifier];
+    NSURL *file = entry[@"file"];
+    if (file == nil || ![NSFileManager.defaultManager fileExistsAtPath:file.path]) {
+        YTKACEDownloadLog(identifier, @"retry post: file gone");
+        YTKACEShowNotice(YTKACELocalized(@"This clip is no longer available to post."));
+        return YES;
+    }
+    YTKACEDownloadLog(identifier, @"retrying post");
+    YTKACEUploadClip(file, entry[@"info"], [entry[@"copy"] boolValue]);
+    return YES;
+}
+
 static void YTKACEFinishUpload(NSString *identifier, NSURL *file, BOOL deleteWhenDone,
-                               NSString *videoID, NSString *failure) {
+                               NSDictionary *info, NSString *videoID, NSString *failure) {
     dispatch_async(dispatch_get_main_queue(), ^{
         YTKACEClipUploadCount = MAX(0, YTKACEClipUploadCount - 1);
-        if (deleteWhenDone) [NSFileManager.defaultManager removeItemAtURL:file error:nil];
+        // A failed post keeps its file for the card's retry button.
+        BOOL kept = videoID.length == 0 &&
+            [NSFileManager.defaultManager fileExistsAtPath:file.path];
+        if (kept) {
+            YTKACEKeepFailedClipUpload(identifier, file, info, deleteWhenDone);
+        } else if (deleteWhenDone) {
+            [NSFileManager.defaultManager removeItemAtURL:file error:nil];
+        }
         if (videoID.length != 0) {
             NSString *link = [@"https://youtu.be/" stringByAppendingString:videoID];
             UIPasteboard.generalPasteboard.string = link;
@@ -200,7 +269,7 @@ static void YTKACECreateVideo(NSString *identifier, NSURL *file, BOOL deleteWhen
         YTKACEDownloadLog(identifier, @"createvideo status=%ld privacy=%@ body=%@", (long)status, privacyName,
             data != nil ? [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(0, MIN(data.length, 600))]
                                                  encoding:NSUTF8StringEncoding] : error.localizedDescription);
-        YTKACEFinishUpload(identifier, file, deleteWhenDone,
+        YTKACEFinishUpload(identifier, file, deleteWhenDone, info,
             [videoID isKindOfClass:NSString.class] ? videoID : nil,
             [NSString stringWithFormat:@"createvideo %ld", (long)status]);
     }] resume];
@@ -218,7 +287,7 @@ void YTKACEUploadClip(NSURL *file, NSDictionary *info, BOOL deleteWhenDone) {
         NSString *auth = YTKACEAccountAuthorization();
         NSString *pageID = YTKACEAccountPageID();
         if (auth.length == 0) {
-            YTKACEFinishUpload(identifier, file, deleteWhenDone, nil,
+            YTKACEFinishUpload(identifier, file, deleteWhenDone, info, nil,
                 YTKACELocalized(@"Sign in to YouTube and play any video first."));
             return;
         }
@@ -240,7 +309,7 @@ void YTKACEUploadClip(NSURL *file, NSDictionary *info, BOOL deleteWhenDone) {
             YTKACEDownloadLog(identifier, @"scotty start status=%ld url=%d error=%@", (long)http.statusCode,
                 uploadURL.length != 0, error.localizedDescription ?: @"none");
             if (uploadURL.length == 0) {
-                YTKACEFinishUpload(identifier, file, deleteWhenDone, nil,
+                YTKACEFinishUpload(identifier, file, deleteWhenDone, info, nil,
                     [NSString stringWithFormat:@"upload start %ld", (long)http.statusCode]);
                 return;
             }
@@ -259,7 +328,7 @@ void YTKACEUploadClip(NSURL *file, NSDictionary *info, BOOL deleteWhenDone) {
                     (long)result.statusCode, [resource isKindOfClass:NSString.class],
                     failure.localizedDescription ?: @"none");
                 if (![resource isKindOfClass:NSString.class] || [resource length] == 0) {
-                    YTKACEFinishUpload(identifier, file, deleteWhenDone, nil,
+                    YTKACEFinishUpload(identifier, file, deleteWhenDone, info, nil,
                         [NSString stringWithFormat:@"upload %ld", (long)result.statusCode]);
                     return;
                 }

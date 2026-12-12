@@ -17,6 +17,16 @@ FOUNDATION_EXPORT void YTKACESaveVideoToPhotosFileWithDate(
 FOUNDATION_EXPORT void YTKACEPresentVideoListDownloadMenu(
     NSArray<NSDictionary *> *items, NSString *title, UIView *_Nullable source);
 
+// How a download queued from code ended. NoStorage: it wasn't started, as
+// there isn't room for it.
+typedef NS_ENUM(NSInteger, YTKACEDownloadOutcome) {
+    YTKACEDownloadOutcomeSaved,
+    YTKACEDownloadOutcomeFailed,
+    YTKACEDownloadOutcomeCancelled,
+    YTKACEDownloadOutcomeNoStorage
+};
+typedef void (^YTKACEDownloadResultHandler)(YTKACEDownloadOutcome outcome);
+
 @interface YTKACEDownloadCoordinator : NSObject
 + (instancetype)sharedCoordinator;
 @property(nonatomic, strong, nullable) id playerResponse;
@@ -52,6 +62,19 @@ FOUNDATION_EXPORT void YTKACEPresentVideoListDownloadMenu(
                          orderBase:(nullable NSDate *)orderBase
                          clipStart:(NSTimeInterval)clipStart
                            clipEnd:(NSTimeInterval)clipEnd;
+// The same, with `result` called once when the download ends (on the
+// thread that ended it).
+- (BOOL)enqueueDownloadForResponse:(id)response
+                           quality:(NSInteger)quality
+                         audioOnly:(BOOL)audioOnly
+                     savesToPhotos:(BOOL)savesToPhotos
+                        sharesFile:(BOOL)sharesFile
+                            folder:(nullable NSString *)folder
+                       folderIndex:(NSInteger)folderIndex
+                         orderBase:(nullable NSDate *)orderBase
+                         clipStart:(NSTimeInterval)clipStart
+                           clipEnd:(NSTimeInterval)clipEnd
+                            result:(nullable YTKACEDownloadResultHandler)result;
 - (void)beginBatchSharing;
 - (void)flushBatchSharingFromView:(nullable UIView *)sourceView;
 - (void)resolvePlaylistDestinationFromView:(nullable UIView *)sourceView

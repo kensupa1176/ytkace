@@ -33,7 +33,12 @@ extern NSNotificationName const YTKACELibraryFullPlayerWillHideNotification;
 @property(nonatomic, assign) float playbackRate;
 @property(nonatomic, copy, readonly) NSArray<NSDictionary<NSString *, id> *> *sponsorSegments;
 @property(nonatomic, copy, readonly, nullable) NSDictionary<NSString *, id> *promptedSegment;
+// The sleep timer belongs to the session, not to a player screen, so any
+// screen opened later shows the one that's running and can turn it off.
+@property(nonatomic, assign, readonly) NSInteger sleepMinutes;
+@property(nonatomic, copy, readonly, nullable) NSDate *sleepDate;
 
+- (void)startSleepTimerWithMinutes:(NSInteger)minutes;
 - (void)loadURL:(NSURL *)URL
        playlist:(NSArray<NSURL *> *)playlist
           index:(NSInteger)index;

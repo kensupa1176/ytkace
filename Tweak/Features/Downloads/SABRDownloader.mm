@@ -1447,8 +1447,21 @@ NSUInteger YTKACEPurgeDownloadScratch(BOOL includeActive) {
     [header.data appendData:[data subdataWithRange:NSMakeRange(1, data.length - 1)]];
 }
 
+// A write that fails (a full disk, mostly) ends the download with the file
+// system's error, which the coordinator turns into its own message; the old
+// write call threw instead.
+- (BOOL)writeData:(NSData *)data toTrack:(YTKACESABRTrack *)track {
+    if (track.handle == nil) return YES;
+    NSError *error = nil;
+    if ([track.handle writeData:data error:&error]) return YES;
+    YTKACEDownloadLog(self.identifier, @"write failed itag=%ld domain=%@ code=%ld",
+        (long)track.option.itag, error.domain, (long)error.code);
+    [self fail:error ?: [self error:@"The downloaded media could not be written." code:11]];
+    return NO;
+}
+
 - (void)finishHeader:(NSData *)data {
-    if (data.length < 1) return;
+    if (data.length < 1 || self.finished) return;
     const uint8_t *bytes = (const uint8_t *)data.bytes;
     NSNumber *key = @(bytes[0]);
     YTKACESABRHeader *header = self.headers[key];
@@ -1473,7 +1486,7 @@ NSUInteger YTKACEPurgeDownloadScratch(BOOL includeActive) {
     [track.segments addObject:segmentKey];
     if (header.initialization) {
         if (!track.initializationWritten) {
-            [track.handle writeData:header.data];
+            if (![self writeData:header.data toTrack:track]) return;
             track.initializationWritten = YES;
         }
         return;
@@ -1487,7 +1500,7 @@ NSUInteger YTKACEPurgeDownloadScratch(BOOL includeActive) {
     track.hasMedia = YES;
     track.mediaEnd = MAX(track.mediaEnd, segmentEnd);
     if (!beforeRange) {
-        [track.handle writeData:header.data];
+        if (![self writeData:header.data toTrack:track]) return;
         track.downloadedBytes += (int64_t)header.data.length;
     }
     track.lastSequence = MAX(track.lastSequence, header.sequence);
@@ -1630,6 +1643,8 @@ NSUInteger YTKACEPurgeDownloadScratch(BOOL includeActive) {
                 @"protection status=%ld retries=%ld data=%@", (long)protectionStatus,
                 (long)protectionRetries, YTKACESABRHex(part, 64));
         }
+        // A media write that failed has ended the download.
+        if (self.finished) return;
     }
     NSMutableArray<NSString *> *partSummary = [NSMutableArray array];
     NSArray<NSNumber *> *sortedTypes = [partCounts.allKeys

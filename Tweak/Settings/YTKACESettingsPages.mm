@@ -30,6 +30,11 @@ typedef void (^YTKACEAction)(UIViewController *controller);
 
 static const void *YTKACEItemAssociation = &YTKACEItemAssociation;
 static const void *YTKACEValueLabelAssociation = &YTKACEValueLabelAssociation;
+// Set while a slider's value moved since the finger went down, so letting go
+// says a restart is needed once instead of on every step of the drag.
+static const void *YTKACESliderMovedAssociation = &YTKACESliderMovedAssociation;
+static const UIControlEvents YTKACESliderReleaseEvents =
+    UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel;
 
 static NSArray<NSString *> *YTKACELocalizedList(NSArray<NSString *> *titles) {
     NSMutableArray *out = [NSMutableArray arrayWithCapacity:titles.count];
@@ -358,12 +363,20 @@ BOOL YTKACEPreferenceNeedsRestart(NSString *key) {
         YTKACEOLEDKey,
         @"YTKACE.Preference.Player.ClassicMiniplayer",
         YTKACEBackgroundImageKey,
+        YTKACEBackgroundBackingKey,
         YTKACEFontFamilyKey,
         YTKACEFontScaleKey,
         @"YTKACE.Preference.Appearance.SurfaceColors",
+        // The button fill, outline and blur are worked out once at launch.
+        @"YTKACE.Preference.Appearance.ButtonColor",
+        @"YTKACE.Preference.Appearance.ButtonOpacity",
         @"YTKACE.Preference.Appearance.ButtonOutline",
+        @"YTKACE.Preference.Appearance.ButtonOutlineColor",
+        @"YTKACE.Preference.Appearance.ButtonOutlineOpacity",
         @"YTKACE.Preference.Appearance.ButtonFrost",
+        @"YTKACE.Preference.Appearance.ButtonFrostStrength",
         @"YTKACE.Preference.Appearance.ButtonGradient",
+        @"YTKACE.Preference.Appearance.ButtonGradientColor",
         @"YTKACE.Preference.Appearance.ThemeColorEnabled",
         @"YTKACE.Preference.Appearance.ThemeColor",
         @"YTKACE.Preference.Navigation.PremiumLogo",
@@ -623,6 +636,7 @@ NSString *YTKACEPickerSummary(NSString *key,
     NSString *_importCategory;
     NSString *_colorKey;
     NSIndexPath *_colorPath;
+    BOOL _colorChanged;
     UIView *_backupOverlay;
     UILabel *_backupOverlayLabel;
     NSURL *_pendingBackupURL;
@@ -972,6 +986,9 @@ willDisplayHeaderView:(UIView *)view
         [slider addTarget:self
                    action:@selector(sliderChanged:)
          forControlEvents:UIControlEventValueChanged];
+        [slider addTarget:self
+                   action:@selector(sliderReleased:)
+         forControlEvents:YTKACESliderReleaseEvents];
 
         UIStackView *heading = [[UIStackView alloc] initWithArrangedSubviews:@[caption, readout]];
         heading.axis = UILayoutConstraintAxisHorizontal;
@@ -1022,6 +1039,7 @@ willDisplayHeaderView:(UIView *)view
         objc_setAssociatedObject(slider, YTKACEItemAssociation, item, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(slider, YTKACEValueLabelAssociation, valueLabel, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [slider addTarget:self action:@selector(sliderChanged:) forControlEvents:UIControlEventValueChanged];
+        [slider addTarget:self action:@selector(sliderReleased:) forControlEvents:YTKACESliderReleaseEvents];
         [accessory addSubview:slider];
         [accessory addSubview:valueLabel];
         cell.accessoryView = accessory;
@@ -1113,6 +1131,9 @@ willDisplayHeaderView:(UIView *)view
     UITableViewCell *cell = objc_getAssociatedObject(sender, YTKACEValueLabelAssociation);
     YTKACESetPreferenceObject(item[@"key"], @(sender.value));
     cell.textLabel.text = YTKACEStepperText(item, sender.value);
+    if (YTKACEPreferenceNeedsRestart(item[@"key"])) {
+        YTKACEShowRestartNotice(self);
+    }
 }
 
 - (void)sliderStepped:(UIButton *)sender {
@@ -1126,6 +1147,7 @@ willDisplayHeaderView:(UIView *)view
     shifted = MIN(upper, MAX(lower, shifted));
     slider.value = (float)shifted;
     [self sliderChanged:slider];
+    [self sliderReleased:slider];
 }
 
 - (void)sliderChanged:(UISlider *)sender {
@@ -1133,8 +1155,22 @@ willDisplayHeaderView:(UIView *)view
     UILabel *label = objc_getAssociatedObject(sender, YTKACEValueLabelAssociation);
     double step = MAX(0.01, [item[@"step"] doubleValue]);
     double value = round(round(sender.value / step) * step * 100.0) / 100.0;
+    if (fabs([YTKACEPreferenceObject(item[@"key"]) doubleValue] - value) >= 0.005) {
+        objc_setAssociatedObject(sender, YTKACESliderMovedAssociation, @YES,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     YTKACESetPreferenceObject(item[@"key"], @(value));
     label.text = YTKACESliderValueText(item, value);
+}
+
+- (void)sliderReleased:(UISlider *)sender {
+    if (objc_getAssociatedObject(sender, YTKACESliderMovedAssociation) == nil) return;
+    objc_setAssociatedObject(sender, YTKACESliderMovedAssociation, nil,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSDictionary *item = objc_getAssociatedObject(sender, YTKACEItemAssociation);
+    if (YTKACEPreferenceNeedsRestart(item[@"key"])) {
+        YTKACEShowRestartNotice(self);
+    }
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -1203,6 +1239,7 @@ willDisplayHeaderView:(UIView *)view
         picker.delegate = self;
         _colorKey = [item[@"key"] copy];
         _colorPath = indexPath;
+        _colorChanged = NO;
         [self presentViewController:picker animated:YES completion:nil];
     }
     if (controller != nil) {
@@ -1258,28 +1295,41 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         }];
 }
 
-- (void)colorPickerViewController:(UIColorPickerViewController *)viewController
-                   didSelectColor:(UIColor *)color
-                     continuously:(BOOL)continuously {
-    (void)continuously;
-    if (_colorKey.length == 0 || color == nil) return;
-    YTKACESetPreferenceObject(_colorKey, YTKACEHexFromColor(color));
+// Keeps the picked color, noting when it's not the one that was there.
+- (void)storePickedColor:(UIColor *)color {
+    NSString *hex = YTKACEHexFromColor(color);
+    id stored = YTKACEPreferenceObject(_colorKey);
+    if (![stored isKindOfClass:NSString.class] ||
+        [(NSString *)stored caseInsensitiveCompare:hex] != NSOrderedSame) {
+        _colorChanged = YES;
+    }
+    YTKACESetPreferenceObject(_colorKey, hex);
     if (_colorPath != nil) {
         [self.tableView reloadRowsAtIndexPaths:@[_colorPath]
                               withRowAnimation:UITableViewRowAnimationNone];
     }
 }
 
+- (void)colorPickerViewController:(UIColorPickerViewController *)viewController
+                   didSelectColor:(UIColor *)color
+                     continuously:(BOOL)continuously {
+    (void)viewController;
+    (void)continuously;
+    if (_colorKey.length == 0 || color == nil) return;
+    [self storePickedColor:color];
+}
+
 - (void)colorPickerViewControllerDidFinish:(UIColorPickerViewController *)viewController {
     if (_colorKey.length != 0) {
-        YTKACESetPreferenceObject(_colorKey, YTKACEHexFromColor(viewController.selectedColor));
-        if (_colorPath != nil) {
-            [self.tableView reloadRowsAtIndexPaths:@[_colorPath]
-                                  withRowAnimation:UITableViewRowAnimationNone];
+        [self storePickedColor:viewController.selectedColor];
+        // The picker covered the page until now, so it's said here, once.
+        if (_colorChanged && YTKACEPreferenceNeedsRestart(_colorKey)) {
+            YTKACEShowRestartNotice(self);
         }
     }
     _colorKey = nil;
     _colorPath = nil;
+    _colorChanged = NO;
 }
 
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
@@ -2575,6 +2625,9 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
             YTKACEActionDetail(@"Import", @"Add video, audio, Shorts, artwork, or subtitles.", importMedia)
         ],
         @[
+            YTKACEToggleDetail(@"Exclude Downloads from iCloud Backup",
+                @"Downloaded videos and audio aren't included in this iPhone's iCloud backup. They stay on the iPhone.",
+                @"YTKACE.Preference.Downloads.ExcludeFromBackup"),
             YTKACEToggleDetail(@"Clear Cache at Launch", @"Clear cache when YouTube opens, at most once a day.",
                                @"YTKACE.Preference.Downloads.ClearOnStartup"),
             YTKACEActionDetail(@"Clear Cache Now", @"Delete temporary files and YouTube's cache.", clearCache)

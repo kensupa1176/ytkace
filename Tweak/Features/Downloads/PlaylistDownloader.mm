@@ -319,6 +319,43 @@ static void YTKACESavePendingBatch(NSArray<NSDictionary *> *queue, NSUInteger in
                                    NSInteger quality, BOOL audioOnly, BOOL savesToPhotos,
                                    NSString *folder, NSDate *orderBase);
 
+// How a playlist's videos came out. Each download reports back when it ends,
+// before the queue moves on; unavailable ones never started.
+@interface YTKACEPlaylistTally : NSObject
+@property(nonatomic, assign) NSUInteger queued;
+@property(nonatomic, assign) NSUInteger saved;
+@property(nonatomic, assign) NSUInteger failed;
+@property(nonatomic, assign) NSUInteger unavailable;
+@property(nonatomic, assign) BOOL outOfStorage;
+@end
+
+@implementation YTKACEPlaylistTally
+@end
+
+static NSString *YTKACEPlaylistSummary(YTKACEPlaylistTally *tally) {
+    NSString *message;
+    if (tally.failed != 0 && tally.unavailable != 0) {
+        message = [NSString stringWithFormat:
+            YTKACELocalized(@"Downloaded %lu videos, %lu failed, %lu unavailable"),
+            (unsigned long)tally.saved, (unsigned long)tally.failed,
+            (unsigned long)tally.unavailable];
+    } else if (tally.failed != 0) {
+        message = [NSString stringWithFormat:
+            YTKACELocalized(@"Downloaded %lu videos, %lu failed"),
+            (unsigned long)tally.saved, (unsigned long)tally.failed];
+    } else if (tally.unavailable != 0) {
+        message = [NSString stringWithFormat:
+            YTKACELocalized(@"Downloaded %lu videos, %lu unavailable"),
+            (unsigned long)tally.saved, (unsigned long)tally.unavailable];
+    } else {
+        message = [NSString stringWithFormat:
+            YTKACELocalized(@"Downloaded %lu videos"), (unsigned long)tally.saved];
+    }
+    if (!tally.outOfStorage) return message;
+    return [NSString stringWithFormat:@"%@\n%@", message,
+        YTKACELocalized(@"The rest of the playlist was stopped: there isn't enough storage.")];
+}
+
 // Goes up when everything is stopped; a queue started before then ends.
 static NSUInteger YTKACEPlaylistGeneration;
 static NSArray<NSDictionary *> *YTKACEActiveQueue;
@@ -344,8 +381,7 @@ static void YTKACERunPlaylistQueue(NSArray<NSDictionary *> *queue,
                                    BOOL sharesFile,
                                    NSString *folder,
                                    NSDate *orderBase,
-                                   NSUInteger started,
-                                   NSUInteger failed,
+                                   YTKACEPlaylistTally *tally,
                                    NSUInteger generation) {
     if (generation != YTKACEPlaylistGeneration) {
         YTKACEDownloadLog(@"playlist", @"queue stopped at %lu/%lu",
@@ -354,19 +390,19 @@ static void YTKACERunPlaylistQueue(NSArray<NSDictionary *> *queue,
     }
     YTKACEActiveQueue = queue;
     YTKACEActiveQueueIndex = index;
-    if (index >= queue.count) {
+    // A video turned down for storage ends the queue: the ones after it
+    // would be turned down too.
+    if (index >= queue.count || tally.outOfStorage) {
         YTKACESetPlaylistDownloadRunning(NO);
         [NSUserDefaults.standardUserDefaults removeObjectForKey:@"YTKACE.Pending.PlaylistBatch"];
-        YTKACELiveActivityBatch(folder, queue.count, queue.count, NO);
-        YTKACEDownloadLog(@"playlist", @"queue finished started=%lu failed=%lu",
-            (unsigned long)started, (unsigned long)failed);
-        NSString *message = failed == 0
-            ? [NSString stringWithFormat:
-                YTKACELocalized(@"Downloaded %lu videos"), (unsigned long)started]
-            : [NSString stringWithFormat:
-                YTKACELocalized(@"Downloaded %lu videos, %lu unavailable"),
-                (unsigned long)started, (unsigned long)failed];
-        if (started == 0 && failed != 0) {
+        YTKACELiveActivityBatch(folder, MIN(index, queue.count), queue.count, NO);
+        YTKACEDownloadLog(@"playlist",
+            @"queue finished at %lu/%lu queued=%lu saved=%lu failed=%lu unavailable=%lu storage=%d",
+            (unsigned long)index, (unsigned long)queue.count, (unsigned long)tally.queued,
+            (unsigned long)tally.saved, (unsigned long)tally.failed,
+            (unsigned long)tally.unavailable, tally.outOfStorage);
+        NSString *message = YTKACEPlaylistSummary(tally);
+        if (tally.queued == 0 && tally.unavailable != 0) {
             YTKACEDiscardRestoredRequest();
             message = YTKACELocalized(
                 @"Play any video once to refresh downloads, then try again.");
@@ -396,15 +432,33 @@ static void YTKACERunPlaylistQueue(NSArray<NSDictionary *> *queue,
                                 sharesFile:sharesFile
                                     folder:folder
                                folderIndex:[item[@"position"] integerValue]
-                                 orderBase:orderBase];
+                                 orderBase:orderBase
+                                 clipStart:0.0
+                                   clipEnd:0.0
+                                    result:^(YTKACEDownloadOutcome outcome) {
+                // The queue reads the tally on the main queue.
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (outcome == YTKACEDownloadOutcomeSaved) {
+                        tally.saved += 1;
+                    } else if (outcome == YTKACEDownloadOutcomeFailed) {
+                        tally.failed += 1;
+                    } else if (outcome == YTKACEDownloadOutcomeNoStorage) {
+                        tally.outOfStorage = YES;
+                    }
+                });
+            }];
+        }
+        if (queued) {
+            tally.queued += 1;
+        } else {
+            tally.unavailable += 1;
         }
         YTKACEDownloadLog(@"playlist", @"item %lu/%lu video=%@ queued=%d error=%@",
             (unsigned long)(index + 1), (unsigned long)queue.count, videoID,
             queued, error.localizedDescription ?: @"none");
         YTKACEWaitForIdleDownloads(0, ^{
             YTKACERunPlaylistQueue(queue, index + 1, quality, audioOnly,
-                savesToPhotos, sharesFile, folder, orderBase, started + (queued ? 1 : 0),
-                failed + (queued ? 0 : 1), generation);
+                savesToPhotos, sharesFile, folder, orderBase, tally, generation);
         });
     });
 }
@@ -451,8 +505,8 @@ static void YTKACEStartPlaylistDownload(NSArray<NSDictionary *> *items,
             NSUInteger generation = YTKACEPlaylistGeneration;
             YTKACEWaitForIdleDownloads(0, ^{
                 YTKACERunPlaylistQueue(queue, 0, quality, audioOnly,
-                                       savesToPhotos, sharesFile, folder, orderBase, 0, 0,
-                                       generation);
+                                       savesToPhotos, sharesFile, folder, orderBase,
+                                       [YTKACEPlaylistTally new], generation);
             });
         }];
 }
@@ -540,7 +594,7 @@ static void YTKACEResumePendingDownloads(NSDictionary *batch, NSArray<NSDictiona
         YTKACEWaitForIdleDownloads(0, ^{
             YTKACERunPlaylistQueue(queue, index, [batch[@"quality"] integerValue],
                                    [batch[@"audioOnly"] boolValue], [batch[@"photos"] boolValue],
-                                   NO, folder, orderBase, 0, 0, generation);
+                                   NO, folder, orderBase, [YTKACEPlaylistTally new], generation);
             YTKACEResumeSingles(singles, 0);
         });
         return;

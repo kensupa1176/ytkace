@@ -22,6 +22,7 @@
 #import <AVKit/AVKit.h>
 #import <UIKit/UIKit.h>
 #import <Photos/Photos.h>
+#import <errno.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -61,6 +62,15 @@
 @property(nonatomic, assign) NSTimeInterval clipEnd;
 @property(nonatomic, assign) BOOL uploadsClip;
 @property(nonatomic, copy, nullable) NSString *clipSourceTitle;
+// Each method falls back to the other once: Direct when SABR gives up, SABR
+// when Direct does. sabrError keeps SABR's reason for the card.
+@property(nonatomic, assign) BOOL triedDirect;
+@property(nonatomic, assign) BOOL sabrFailed;
+@property(nonatomic, strong, nullable) NSError *sabrError;
+// Called once with how the download ended, for whatever queued it.
+@property(nonatomic, copy, nullable) YTKACEDownloadResultHandler resultHandler;
+// When it was launched, so the oldest retry entries go first.
+@property(nonatomic, assign) NSUInteger launchOrder;
 @end
 
 extern double YTKACESponsorActiveTime(void);
@@ -71,6 +81,20 @@ id YTKACESponsorActiveController(void);
 
 static BOOL YTKACEJobIsClip(YTKACEDownloadJob *job) {
     return job.clipEnd > job.clipStart;
+}
+
+// A full disk, however it came back: from the file system, wrapped in
+// another error, or as FFmpeg's code for it.
+static BOOL YTKACEErrorIsOutOfSpace(NSError *error) {
+    for (NSUInteger depth = 0; error != nil && depth < 8; depth++) {
+        if ([error.domain isEqualToString:NSPOSIXErrorDomain] && error.code == ENOSPC) return YES;
+        if ([error.domain isEqualToString:NSCocoaErrorDomain] &&
+            error.code == NSFileWriteOutOfSpaceError) return YES;
+        if ([error.domain isEqualToString:@"YTKACEFFmpeg"] && error.code == -ENOSPC) return YES;
+        id underlying = error.userInfo[NSUnderlyingErrorKey];
+        error = [underlying isKindOfClass:NSError.class] ? (NSError *)underlying : nil;
+    }
+    return NO;
 }
 
 static const void *YTKACEShortsFullscreenKey = &YTKACEShortsFullscreenKey;
@@ -237,15 +261,27 @@ void YTKACESetShortsNewFullscreen(UIView *container, BOOL fullscreen) {
 @property(nonatomic, copy, nullable) NSArray<YTKACEStreamOption *> *directOptions;
 @property(nonatomic, copy, nullable) NSString *directOptionsVideoID;
 @property(nonatomic, assign) BOOL forceSABRNext;
+@property(nonatomic, copy, nullable) YTKACEDownloadResultHandler pendingResult;
+@property(nonatomic, assign) NSUInteger launchCount;
 - (void)resolveSaveDestinationFromView:(nullable UIView *)sourceView
                                   then:(dispatch_block_t)continuation;
 - (void)showAudioLanguagesForVideo:(nullable YTKACEStreamOption *)videoOption
                          audioOnly:(BOOL)audioOnly
                           category:(NSString *)category;
-- (void)beginSABRDownloadVideo:(nullable YTKACEStreamOption *)videoOption
+- (BOOL)beginSABRDownloadVideo:(nullable YTKACEStreamOption *)videoOption
                          audio:(YTKACEStreamOption *)audioOption
                      audioOnly:(BOOL)audioOnly
                       category:(NSString *)category;
+- (BOOL)hasStorageForJob:(YTKACEDownloadJob *)job;
+- (void)reportOutcome:(YTKACEDownloadOutcome)outcome
+               forJob:(YTKACEDownloadJob *)job;
+- (void)failJob:(YTKACEDownloadJob *)job
+          title:(NSString *)title
+          error:(nullable NSError *)error;
+- (void)rememberRetryableJob:(YTKACEDownloadJob *)job;
+- (BOOL)startDirectFallbackForJob:(YTKACEDownloadJob *)job
+                            error:(nullable NSError *)error;
+- (void)startDirectJob:(YTKACEDownloadJob *)job;
 - (void)presentShareSheetForURL:(NSURL *)url;
 - (void)launchJob:(YTKACEDownloadJob *)job;
 - (void)retryJobWithIdentifier:(NSString *)identifier;
@@ -453,6 +489,7 @@ void YTKACESaveVideoToPhotosFileWithDate(NSURL *url, NSDate *date,
                 job.cancelled = YES;
                 [YTKACEDownloadProgressView.sharedView finishJob:identifier
                     success:NO message:YTKACELocalized(@"Cancelled")];
+                [weakSelf reportOutcome:YTKACEDownloadOutcomeCancelled forJob:job];
                 [weakSelf.activeJobs removeObjectForKey:identifier];
                 YTKACEDownloadLog(identifier, @"cancelled before start");
                 return;
@@ -502,6 +539,13 @@ void YTKACESaveVideoToPhotosFileWithDate(NSURL *url, NSDate *date,
 - (NSString *)failureMessageForError:(NSError *)error
                                   job:(YTKACEDownloadJob *)job {
     NSString *detail = error.localizedDescription ?: YTKACELocalized(@"The download did not complete.");
+    // Before the merge's own message: FFmpeg reports a full disk as a
+    // failed merge too.
+    if (YTKACEErrorIsOutOfSpace(error)) {
+        return job.audioOnly
+            ? YTKACELocalized(@"There isn't enough storage to finish this download. Free up some space, then try again.")
+            : YTKACELocalized(@"There isn't enough storage to finish this download. Free up some space or pick a lower quality, then try again.");
+    }
     if (error.code == NSURLErrorCancelled) return YTKACELocalized(@"The download was cancelled.");
     if ([error.domain isEqualToString:@"YTKACESABR"]) {
         switch (error.code) {
@@ -1660,10 +1704,14 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
         sourceView:self.downloadSourceView actions:actions];
 }
 
-- (void)beginSABRDownloadVideo:(YTKACEStreamOption *)videoOption
+// NO when the formats are unavailable and nothing was started. A download
+// turned down for storage still counts as handled: its result says so.
+- (BOOL)beginSABRDownloadVideo:(YTKACEStreamOption *)videoOption
                          audio:(YTKACEStreamOption *)audioOption
                      audioOnly:(BOOL)audioOnly
                       category:(NSString *)category {
+    YTKACEDownloadResultHandler result = self.pendingResult;
+    self.pendingResult = nil;
     if (videoOption == nil) {
         videoOption = [YTKACEStreamResolver
             videoOptionsFromPlayerResponse:self.playerResponse].firstObject;
@@ -1671,7 +1719,7 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     if (videoOption == nil || audioOption == nil) {
         [self showAlertWithTitle:YTKACELocalized(@"Download unavailable")
                          message:YTKACELocalized(@"The selected formats are unavailable.")];
-        return;
+        return NO;
     }
     id response = self.playerResponse;
     YTKACEDownloadJob *job = [YTKACEDownloadJob new];
@@ -1691,22 +1739,69 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     job.folder = self.pendingFolder;
     job.folderIndex = self.pendingFolderIndex;
     job.orderBase = self.pendingOrderBase;
+    job.resultHandler = result;
     // Taken now: choosing captions may wait for a tap, and the range must not
     // be lost in between.
     [self applyPendingClipToJob:job];
     job.useDirect = YTKACEDirectDownloadsEnabled() && !self.forceSABRNext;
+    // An audio language picked "via SABR" isn't one Direct has, so Direct
+    // isn't tried if SABR gives up on it.
+    job.triedDirect = self.forceSABRNext;
     self.forceSABRNext = NO;
     if (!job.useDirect && self.directOptions.count != 0 &&
         ![self prepareSABRFallbackForJob:job]) {
         [self showAlertWithTitle:YTKACELocalized(@"Download unavailable")
                          message:YTKACELocalized(@"The selected formats are unavailable.")];
-        return;
+        return NO;
+    }
+    if (![self hasStorageForJob:job]) {
+        [self reportOutcome:YTKACEDownloadOutcomeNoStorage forJob:job];
+        return YES;
     }
     YTKACEDownloadLog(job.identifier, @"destination photos=%d share=%d",
         job.savesToPhotos, job.sharesFile);
     [self chooseCaptionsForJob:job then:^{
         [self launchJob:job];
     }];
+    return YES;
+}
+
+// A download needs room for its streams and then for the merged copy made
+// from them: about twice what it fetches. When the sizes are known and that
+// much isn't free, it isn't started.
+- (BOOL)hasStorageForJob:(YTKACEDownloadJob *)job {
+    int64_t audioBytes = (int64_t)job.audioOption.contentLength;
+    int64_t videoBytes = job.audioOnly ? 0 : (int64_t)job.videoOption.contentLength;
+    if (audioBytes <= 0 || (!job.audioOnly && videoBytes <= 0)) return YES;
+    double bytes = (double)(audioBytes + videoBytes);
+    if (YTKACEJobIsClip(job)) {
+        // A range fetches about its share of the video.
+        const double duration = [YTKACEStreamResolver durationFromPlayerResponse:job.playerResponse];
+        if (!isfinite(duration) || duration <= 0.0) return YES;
+        bytes *= MIN(1.0, (job.clipEnd - job.clipStart) / duration);
+    }
+    const int64_t needed = (int64_t)(bytes * 2.2);
+    NSURL *downloads = [YTKACEApplicationSupportDirectory()
+        URLByAppendingPathComponent:@"Downloads" isDirectory:YES];
+    [NSFileManager.defaultManager createDirectoryAtURL:downloads
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    NSNumber *available = nil;
+    if (![downloads getResourceValue:&available
+                              forKey:NSURLVolumeAvailableCapacityForImportantUsageKey
+                               error:nil] || available == nil) {
+        return YES;
+    }
+    const int64_t freeBytes = available.longLongValue;
+    if (freeBytes >= needed) return YES;
+    YTKACEDownloadLog(job.identifier, @"not enough storage needed=%lld free=%lld",
+        needed, freeBytes);
+    NSString *shortfall = [NSByteCountFormatter stringFromByteCount:needed - freeBytes
+        countStyle:NSByteCountFormatterCountStyleFile];
+    [self showAlertWithTitle:[NSString stringWithFormat:
+            YTKACELocalized(@"Not enough storage. About %@ more is needed."), shortfall]
+        message:job.audioOnly ? YTKACELocalized(@"Free up some space, then try again.")
+            : YTKACELocalized(@"Free up some space or pick a lower quality.")];
+    return NO;
 }
 
 - (void)showClipRangeFromView:(UIView *)anchor {
@@ -1795,9 +1890,7 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
 - (void)launchJob:(YTKACEDownloadJob *)job {
     [self applyPendingClipToJob:job];
     {
-        if (self.retryableJobs == nil) self.retryableJobs = [NSMutableDictionary dictionary];
-        if (self.retryableJobs.count >= 24) [self.retryableJobs removeAllObjects];
-        self.retryableJobs[job.identifier] = job;
+        [self rememberRetryableJob:job];
         self.activeJobs[job.identifier] = job;
         // Playlist batches keep their own place; single downloads are
         // remembered here in case YouTube is closed mid-download.
@@ -1829,13 +1922,38 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     }
 }
 
+// Kept so a failed download's card can start it again. Saved and cancelled
+// ones leave when they end; past the limit, the oldest that isn't running
+// goes first.
+- (void)rememberRetryableJob:(YTKACEDownloadJob *)job {
+    if (self.retryableJobs == nil) self.retryableJobs = [NSMutableDictionary dictionary];
+    self.launchCount += 1;
+    job.launchOrder = self.launchCount;
+    while (self.retryableJobs.count >= 24) {
+        YTKACEDownloadJob *oldest = nil;
+        BOOL oldestRunning = NO;
+        for (YTKACEDownloadJob *candidate in self.retryableJobs.allValues) {
+            const BOOL running = self.activeJobs[candidate.identifier] != nil;
+            if (oldest == nil || (oldestRunning && !running) ||
+                (running == oldestRunning && candidate.launchOrder < oldest.launchOrder)) {
+                oldest = candidate;
+                oldestRunning = running;
+            }
+        }
+        if (oldest == nil) break;
+        [self.retryableJobs removeObjectForKey:oldest.identifier];
+    }
+    self.retryableJobs[job.identifier] = job;
+}
+
 - (void)retryJobWithIdentifier:(NSString *)identifier {
+    // A failed post goes up again; it isn't a download.
+    if (YTKACERetryClipUpload(identifier)) return;
     YTKACEDownloadJob *old = self.retryableJobs[identifier];
     if (old == nil) {
         YTKACEShowNotice(YTKACELocalized(@"Download unavailable"));
         return;
     }
-    [self.retryableJobs removeObjectForKey:identifier];
     YTKACEDownloadJob *job = [YTKACEDownloadJob new];
     job.identifier = NSUUID.UUID.UUIDString;
     job.title = old.title;
@@ -1860,6 +1978,17 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     job.uploadsClip = old.uploadsClip;
     job.clipSourceTitle = old.clipSourceTitle;
     YTKACEDownloadLog(job.identifier, @"retry of %@", identifier);
+    if (![self hasStorageForJob:job]) {
+        // The tap took the card away; it comes back so the download can be
+        // retried once there's room. The job stays in retryableJobs.
+        [YTKACEDownloadProgressView.sharedView beginJob:identifier
+            title:old.title ?: @"" thumbnailURL:old.thumbnailURL];
+        [YTKACEDownloadProgressView.sharedView finishJob:identifier success:NO
+            message:[self failureMessageForError:[NSError errorWithDomain:NSPOSIXErrorDomain
+                code:ENOSPC userInfo:nil] job:old]];
+        return;
+    }
+    [self.retryableJobs removeObjectForKey:identifier];
     [self launchJob:job];
 }
 
@@ -1989,6 +2118,23 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
                          orderBase:(NSDate *)orderBase
                          clipStart:(NSTimeInterval)clipStart
                            clipEnd:(NSTimeInterval)clipEnd {
+    return [self enqueueDownloadForResponse:response quality:quality audioOnly:audioOnly
+                              savesToPhotos:savesToPhotos sharesFile:sharesFile folder:folder
+                                folderIndex:folderIndex orderBase:orderBase clipStart:clipStart
+                                    clipEnd:clipEnd result:nil];
+}
+
+- (BOOL)enqueueDownloadForResponse:(id)response
+                           quality:(NSInteger)quality
+                         audioOnly:(BOOL)audioOnly
+                     savesToPhotos:(BOOL)savesToPhotos
+                        sharesFile:(BOOL)sharesFile
+                            folder:(NSString *)folder
+                       folderIndex:(NSInteger)folderIndex
+                         orderBase:(NSDate *)orderBase
+                         clipStart:(NSTimeInterval)clipStart
+                           clipEnd:(NSTimeInterval)clipEnd
+                            result:(YTKACEDownloadResultHandler)result {
     if (response == nil) return NO;
     YTKACEStreamOption *audio =
         [YTKACEStreamResolver audioOptionsFromPlayerResponse:response].firstObject;
@@ -2023,8 +2169,10 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
         ? @{@"videoID": videoID, @"start": @(clipStart), @"end": @(clipEnd), @"upload": @NO,
             @"time": @(NSDate.date.timeIntervalSince1970)}
         : nil;
-    [self beginSABRDownloadVideo:video audio:audio audioOnly:audioOnly
-                        category:audioOnly ? @"Audio" : @"Video"];
+    self.pendingResult = result;
+    const BOOL started = [self beginSABRDownloadVideo:video audio:audio audioOnly:audioOnly
+                                             category:audioOnly ? @"Audio" : @"Video"];
+    self.pendingResult = nil;
     self.pendingClip = previousClip;
     self.playerResponse = previousResponse;
     self.pendingSavesToPhotos = previousPhotos;
@@ -2032,7 +2180,7 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     self.pendingFolder = nil;
     self.pendingFolderIndex = 0;
     self.pendingOrderBase = nil;
-    return YES;
+    return started;
 }
 
 - (YTKACEStreamOption *)fallbackVideoForJob:(YTKACEDownloadJob *)job {
@@ -2114,18 +2262,14 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
             startTime:job.clipStart endTime:job.clipEnd
             completion:^(NSError *remuxError) {
                 if (remuxError != nil) {
-                    [YTKACEDownloadProgressView.sharedView
-                        finishJob:job.identifier success:NO message:YTKACELocalized(@"Failed")];
                     YTKACEDownloadLog(job.identifier,
                         @"audio remux failed error=%@",
                         remuxError.localizedDescription);
                     [NSFileManager.defaultManager
                         removeItemAtURL:audioURL.URLByDeletingLastPathComponent
                         error:nil];
-                    [self showAlertWithTitle:YTKACELocalized(@"Download failed")
-                        message:[self failureMessageForError:remuxError
-                            job:job]];
-                    [self.activeJobs removeObjectForKey:job.identifier];
+                    [self failJob:job title:YTKACELocalized(@"Download failed")
+                            error:remuxError];
                     return;
                 }
                 [NSFileManager.defaultManager removeItemAtURL:audioURL error:nil];
@@ -2173,6 +2317,7 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
 
 - (void)startDirectJob:(YTKACEDownloadJob *)job {
     if (job.cancelled) return;
+    job.triedDirect = YES;
     __weak YTKACEDownloadCoordinator *weakSelf = self;
     job.directTask = [YTKACEDirectDownloader downloadVideoID:job.videoID
         videoOption:job.audioOnly ? nil : job.videoOption audioOption:job.audioOption
@@ -2196,17 +2341,29 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
                 error.code == NSURLErrorCancelled) {
                 [YTKACEDownloadProgressView.sharedView finishJob:job.identifier
                     success:NO message:YTKACELocalized(@"Cancelled")];
+                [strongSelf reportOutcome:YTKACEDownloadOutcomeCancelled forJob:job];
                 [strongSelf.activeJobs removeObjectForKey:job.identifier];
+                return;
+            }
+            if (job.sabrFailed) {
+                // Direct was the second try. A full disk is the reason that
+                // matters; otherwise SABR's says more than a failed request.
+                YTKACEDownloadLog(job.identifier, @"direct failed error=%@ after sabr",
+                    error.localizedDescription ?: @"incomplete");
+                NSError *reason = (YTKACEErrorIsOutOfSpace(error) || job.sabrError == nil)
+                    ? error : job.sabrError;
+                [strongSelf failJob:job title:YTKACELocalized(@"Download failed") error:reason];
+                return;
+            }
+            if (YTKACEErrorIsOutOfSpace(error)) {
+                YTKACEDownloadLog(job.identifier, @"direct failed: out of storage");
+                [strongSelf failJob:job title:YTKACELocalized(@"Download failed") error:error];
                 return;
             }
             YTKACEDownloadLog(job.identifier, @"direct failed error=%@ fallback=sabr",
                 error.localizedDescription ?: @"incomplete");
             if (![strongSelf prepareSABRFallbackForJob:job]) {
-                [YTKACEDownloadProgressView.sharedView finishJob:job.identifier
-                    success:NO message:YTKACELocalized(@"Failed")];
-                [strongSelf showAlertWithTitle:YTKACELocalized(@"Download failed")
-                    message:[strongSelf failureMessageForError:error job:job]];
-                [strongSelf.activeJobs removeObjectForKey:job.identifier];
+                [strongSelf failJob:job title:YTKACELocalized(@"Download failed") error:error];
                 return;
             }
             job.useDirect = NO;
@@ -2256,21 +2413,84 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
                         });
                     return;
                 }
-                NSString *message = error.code == NSURLErrorCancelled
-                    ? YTKACELocalized(@"Cancelled") : YTKACELocalized(@"Failed");
-                [YTKACEDownloadProgressView.sharedView finishJob:job.identifier
-                    success:NO message:message];
                 YTKACEDownloadLog(job.identifier, @"job failed error=%@",
                     error.localizedDescription ?: @"incomplete stream");
-                if (error.code != NSURLErrorCancelled) {
-                    [weakSelf showAlertWithTitle:YTKACELocalized(@"Download failed")
-                        message:[weakSelf failureMessageForError:error job:job]];
+                YTKACEDownloadCoordinator *strongSelf = weakSelf;
+                if (error.code == NSURLErrorCancelled) {
+                    [YTKACEDownloadProgressView.sharedView finishJob:job.identifier
+                        success:NO message:YTKACELocalized(@"Cancelled")];
+                    [strongSelf reportOutcome:YTKACEDownloadOutcomeCancelled forJob:job];
+                    [strongSelf.activeJobs removeObjectForKey:job.identifier];
+                    return;
                 }
-                [weakSelf.activeJobs removeObjectForKey:job.identifier];
+                if ([strongSelf startDirectFallbackForJob:job error:error]) return;
+                if (strongSelf != nil) {
+                    [strongSelf failJob:job title:YTKACELocalized(@"Download failed") error:error];
+                } else {
+                    [YTKACEDownloadProgressView.sharedView finishJob:job.identifier
+                        success:NO message:YTKACELocalized(@"Failed")];
+                }
                 return;
             }
             [weakSelf completeJob:job videoURL:videoURL audioURL:audioURL];
         }];
+}
+
+// SABR gave up after its own retries (TV client, lower qualities): Direct
+// gets one try when it may have the same formats, as SABR does for Direct.
+// The direct downloader looks the formats up itself and stops at once when
+// they aren't there. An audio track picked by its ID needs Direct's own
+// list to show it, so another language can't come down in its place.
+- (BOOL)startDirectFallbackForJob:(YTKACEDownloadJob *)job error:(NSError *)error {
+    if (job.triedDirect || job.cancelled || job.videoID.length == 0 ||
+        YTKACEErrorIsOutOfSpace(error)) {
+        return NO;
+    }
+    NSArray<YTKACEStreamOption *> *listed =
+        [job.videoID isEqualToString:self.directOptionsVideoID] ? self.directOptions : nil;
+    if (listed != nil && listed.count == 0) return NO;
+    NSString *track = job.audioOption.audioTrackID;
+    if (track.length != 0) {
+        BOOL offered = NO;
+        for (YTKACEStreamOption *option in listed) {
+            if (option.audioOnly && [option.audioTrackID isEqualToString:track]) {
+                offered = YES;
+                break;
+            }
+        }
+        if (!offered) return NO;
+    }
+    job.sabrFailed = YES;
+    job.sabrError = error;
+    job.useDirect = YES;
+    YTKACEDownloadLog(job.identifier, @"sabr gave up, trying direct once");
+    [YTKACEDownloadProgressView.sharedView updateJob:job.identifier
+        stage:YTKACELocalized(@"Trying another method") progress:0.0
+        downloadedBytes:0 totalBytes:0];
+    [self startDirectJob:job];
+    return YES;
+}
+
+// Whatever queued the download hears how it ended, once. Saved and
+// cancelled downloads can't be retried, so they're let go of here.
+- (void)reportOutcome:(YTKACEDownloadOutcome)outcome forJob:(YTKACEDownloadJob *)job {
+    if (outcome != YTKACEDownloadOutcomeFailed) {
+        [self.retryableJobs removeObjectForKey:job.identifier];
+    }
+    YTKACEDownloadResultHandler handler = job.resultHandler;
+    job.resultHandler = nil;
+    if (handler != nil) handler(outcome);
+}
+
+// A download that won't finish. Its card, and the library's row for it,
+// keep the reason; the notice gives it in full.
+- (void)failJob:(YTKACEDownloadJob *)job title:(NSString *)title error:(NSError *)error {
+    NSString *message = [self failureMessageForError:error job:job];
+    [YTKACEDownloadProgressView.sharedView finishJob:job.identifier success:NO
+        message:[message stringByReplacingOccurrencesOfString:@"\n" withString:@" "]];
+    [self showAlertWithTitle:title message:message];
+    [self reportOutcome:YTKACEDownloadOutcomeFailed forJob:job];
+    [self.activeJobs removeObjectForKey:job.identifier];
 }
 
 - (NSString *)safeFilename:(NSString *)filename {
@@ -2440,12 +2660,9 @@ static NSArray<NSDictionary *> *YTKACEClipCues(NSArray<NSDictionary *> *cues,
     NSURL *temporaryDirectory = URL.URLByDeletingLastPathComponent;
     [NSFileManager.defaultManager removeItemAtURL:temporaryDirectory error:nil];
     if (error != nil) {
-        [YTKACEDownloadProgressView.sharedView finishJob:job.identifier
-            success:NO message:YTKACELocalized(@"Failed")];
         YTKACEDownloadLog(job.identifier, @"save failed error=%@",
             error.localizedDescription);
-        [self showAlertWithTitle:YTKACELocalized(@"Save failed")
-            message:[self failureMessageForError:error job:job]];
+        [self failJob:job title:YTKACELocalized(@"Save failed") error:error];
     } else {
         __weak YTKACEDownloadCoordinator *weakSelf = self;
         [self attachSubtitlesForJob:job destination:destination then:^{
@@ -2482,11 +2699,10 @@ static NSArray<NSDictionary *> *YTKACEClipCues(NSArray<NSDictionary *> *cues,
                     [strongSelf presentShareSheetForURL:destination];
                 }
             }
+            [strongSelf reportOutcome:YTKACEDownloadOutcomeSaved forJob:job];
             [strongSelf.activeJobs removeObjectForKey:job.identifier];
         }];
-        return;
     }
-    [self.activeJobs removeObjectForKey:job.identifier];
 }
 
 - (void)squareArtworkForJob:(YTKACEDownloadJob *)job
@@ -2656,16 +2872,14 @@ static NSArray<NSDictionary *> *YTKACEClipCues(NSArray<NSDictionary *> *cues,
     [YTKACEFFmpegMuxer remuxVideoURL:videoURL audioURL:audioURL
         outputURL:output startTime:job.clipStart endTime:job.clipEnd completion:^(NSError *error) {
             if (error != nil) {
-                [YTKACEDownloadProgressView.sharedView finishJob:job.identifier
-                    success:NO message:YTKACELocalized(@"Failed")];
                 YTKACEDownloadLog(job.identifier, @"merge failed error=%@",
                     error.localizedDescription);
-                [weakSelf showAlertWithTitle:YTKACELocalized(@"Merge failed")
-                    message:[weakSelf failureMessageForError:error job:job]];
                 [NSFileManager.defaultManager removeItemAtURL:output error:nil];
                 [NSFileManager.defaultManager
                     removeItemAtURL:videoURL.URLByDeletingLastPathComponent error:nil];
-                [weakSelf.activeJobs removeObjectForKey:job.identifier];
+                [weakSelf failJob:job title:YTKACEErrorIsOutOfSpace(error)
+                    ? YTKACELocalized(@"Download failed") : YTKACELocalized(@"Merge failed")
+                            error:error];
                 return;
             }
             [NSFileManager.defaultManager removeItemAtURL:videoURL error:nil];

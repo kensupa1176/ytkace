@@ -11,5 +11,8 @@ FOUNDATION_EXPORT NSString *YTKACEClipTimeText(NSTimeInterval seconds);
 // start, end. The file is removed afterwards when deleteWhenDone.
 FOUNDATION_EXPORT void YTKACEUploadClip(NSURL *file, NSDictionary *info, BOOL deleteWhenDone);
 FOUNDATION_EXPORT BOOL YTKACEClipUploadsActive(void);
+// The retry button of a failed post's card: posts the clip again. NO when
+// identifier isn't a post's, so it's retried as a download instead.
+FOUNDATION_EXPORT BOOL YTKACERetryClipUpload(NSString *identifier);
 
 NS_ASSUME_NONNULL_END

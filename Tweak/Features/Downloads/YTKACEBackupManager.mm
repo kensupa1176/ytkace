@@ -1,15 +1,44 @@
 #import "YTKACEBackupManager.h"
 #import "DownloadLog.h"
+#import "../../Runtime/Localization.h"
 #import "../../Runtime/Preferences.h"
 
 #import <CoreText/CoreText.h>
 #include <zlib.h>
 
 static NSString * const YTKACEBackupErrorDomain = @"YTKACEBackup";
+static NSString * const YTKACEBackupFormatKey = @"YTKACEBackupFormat";
+static NSString * const YTKACEBackupArgumentKey = @"YTKACEBackupArgument";
 
 static NSError *YTKACEBackupError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:YTKACEBackupErrorDomain code:code
         userInfo:@{NSLocalizedDescriptionKey: message ?: @"Backup failed"}];
+}
+
+// A message with one value in it keeps its English format, so it can still
+// be localized once it reaches the main queue.
+static NSError *YTKACEBackupFormattedError(NSInteger code,
+                                           NSString *format,
+                                           NSString *argument) {
+    NSString *value = argument ?: @"";
+    return [NSError errorWithDomain:YTKACEBackupErrorDomain code:code userInfo:@{
+        NSLocalizedDescriptionKey: [NSString stringWithFormat:format, value],
+        YTKACEBackupFormatKey: format,
+        YTKACEBackupArgumentKey: value
+    }];
+}
+
+// Messages stay English while the work runs: a restore can change the
+// language setting, and YTKACELocalized isn't safe to call off the main
+// queue while that happens. This runs on the main queue.
+static NSError *YTKACELocalizedBackupError(NSError *error) {
+    if (error == nil || ![error.domain isEqualToString:YTKACEBackupErrorDomain]) return error;
+    NSMutableDictionary *info = [error.userInfo mutableCopy] ?: [NSMutableDictionary dictionary];
+    NSString *format = info[YTKACEBackupFormatKey];
+    info[NSLocalizedDescriptionKey] = format.length != 0
+        ? [NSString stringWithFormat:YTKACELocalized(format), info[YTKACEBackupArgumentKey] ?: @""]
+        : YTKACELocalized(error.localizedDescription);
+    return [NSError errorWithDomain:error.domain code:error.code userInfo:info];
 }
 
 static NSError *YTKACEBackupException(NSException *exception) {
@@ -421,19 +450,51 @@ static uint64_t YTKACEBackupSize(NSArray<NSDictionary *> *entries) {
     return total;
 }
 
-static BOOL YTKACEHasBackupSpace(NSURL *URL,
-                                 uint64_t required,
-                                 NSError **error) {
+// How many more bytes the volume holding URL needs before `required` bytes
+// fit with `reserve` to spare; 0 when they fit or the free space is unknown.
+static uint64_t YTKACEFreeSpaceShortfall(NSURL *URL, uint64_t required, uint64_t reserve) {
     NSNumber *available = nil;
     [URL getResourceValue:&available
                    forKey:NSURLVolumeAvailableCapacityForImportantUsageKey
                     error:nil];
-    if (available == nil) return YES;
-    uint64_t reserve = 128ULL * 1024ULL * 1024ULL;
-    if (required <= UINT64_MAX - reserve &&
-        available.unsignedLongLongValue >= required + reserve) return YES;
+    if (available == nil) return 0;
+    uint64_t needed = required <= UINT64_MAX - reserve ? required + reserve : UINT64_MAX;
+    uint64_t capacity = available.unsignedLongLongValue;
+    return capacity >= needed ? 0 : needed - capacity;
+}
+
+static BOOL YTKACEHasBackupSpace(NSURL *URL,
+                                 uint64_t required,
+                                 NSError **error) {
+    if (YTKACEFreeSpaceShortfall(URL, required, 128ULL * 1024ULL * 1024ULL) == 0) return YES;
     if (error != NULL) {
         *error = YTKACEBackupError(14, @"Not enough free space to create the backup");
+    }
+    return NO;
+}
+
+// A restore unpacks the whole backup next to the library before anything
+// in it changes. Entries are stored, not compressed, so that takes about
+// the size of the ZIP; moving the files into place afterwards takes nothing.
+static BOOL YTKACEHasRestoreSpace(NSURL *backup,
+                                  NSURL *destination,
+                                  NSError **error) {
+    NSNumber *size = nil;
+    [backup getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
+    uint64_t bytes = size.unsignedLongLongValue;
+    // The room to spare grows with the backup, so a settings-only one still
+    // restores on a nearly full iPhone.
+    uint64_t reserve = MIN(128ULL * 1024ULL * 1024ULL, MAX(8ULL * 1024ULL * 1024ULL, bytes));
+    uint64_t shortfall = YTKACEFreeSpaceShortfall(destination, bytes, reserve);
+    if (shortfall == 0) return YES;
+    YTKACEDownloadLog(@"backup", @"restore refused: backup is %llu bytes, %llu more needed",
+                      size.unsignedLongLongValue, shortfall);
+    if (error != NULL) {
+        NSString *amount = [NSByteCountFormatter
+            stringFromByteCount:(long long)MIN(shortfall, (uint64_t)INT64_MAX)
+                     countStyle:NSByteCountFormatterCountStyleFile];
+        *error = YTKACEBackupFormattedError(14,
+            @"Not enough free space to restore the backup. Free up %@ and try again.", amount);
     }
     return NO;
 }
@@ -485,7 +546,11 @@ static BOOL YTKACEExtractStoredZip(NSURL *URL, NSURL *destination, NSError **err
     if (input == nil) return NO;
     NSFileManager *manager = NSFileManager.defaultManager;
     while (true) {
-        NSData *fixed = [input readDataOfLength:30];
+        NSData *fixed = YTKACEReadData(input, 30, error);
+        if (fixed == nil) {
+            [input closeFile];
+            return NO;
+        }
         if (fixed.length == 0) break;
         if (fixed.length < 4) {
             if (error != NULL) *error = YTKACEBackupError(7, @"The backup is incomplete");
@@ -582,8 +647,11 @@ static BOOL YTKACEExtractStoredZip(NSURL *URL, NSURL *destination, NSError **err
             return NO;
         }
         NSURL *outputURL = [destination URLByAppendingPathComponent:clean];
-        [manager createDirectoryAtURL:outputURL.URLByDeletingLastPathComponent
-          withIntermediateDirectories:YES attributes:nil error:nil];
+        if (![manager createDirectoryAtURL:outputURL.URLByDeletingLastPathComponent
+               withIntermediateDirectories:YES attributes:nil error:error]) {
+            [input closeFile];
+            return NO;
+        }
         [manager createFileAtPath:outputURL.path contents:nil attributes:nil];
         NSFileHandle *output = [NSFileHandle fileHandleForWritingToURL:outputURL error:error];
         if (output == nil) {
@@ -630,11 +698,27 @@ static BOOL YTKACEExtractStoredZip(NSURL *URL, NSURL *destination, NSError **err
     return YES;
 }
 
-static void YTKACERestoreDownloads(NSURL *source, NSURL *destination) {
+// A restore never deletes anything up front. The backup is unpacked beside
+// the library first; then each file is moved in, and whatever it replaces is
+// moved aside and kept until every file is in place. If any step fails, the
+// files already moved are taken back out and the old ones return.
+
+// Where each unpacked download goes: its path below the Video, Audio or
+// Shorts folder it was saved in.
+static BOOL YTKACEPlanDownloads(NSURL *source,
+                                NSURL *destination,
+                                NSMutableArray<NSDictionary *> *plan,
+                                NSError **error) {
     NSFileManager *manager = NSFileManager.defaultManager;
+    __block NSError *enumerationError = nil;
     NSDirectoryEnumerator<NSURL *> *items = [manager enumeratorAtURL:source
         includingPropertiesForKeys:@[NSURLIsDirectoryKey]
-                           options:0 errorHandler:nil];
+                           options:0
+                      errorHandler:^BOOL(NSURL *failedURL, NSError *failure) {
+        (void)failedURL;
+        enumerationError = failure;
+        return NO;
+    }];
     for (NSURL *URL in items) {
         NSNumber *directory = nil;
         [URL getResourceValue:&directory forKey:NSURLIsDirectoryKey error:nil];
@@ -658,46 +742,184 @@ static void YTKACERestoreDownloads(NSURL *source, NSURL *destination) {
         for (NSUInteger index = categoryIndex + 1; index < components.count; index++) {
             target = [target URLByAppendingPathComponent:components[index]];
         }
-        [manager createDirectoryAtURL:target.URLByDeletingLastPathComponent
-          withIntermediateDirectories:YES attributes:nil error:nil];
-        [manager removeItemAtURL:target error:nil];
-        NSDate *modified = YTKACEModificationDate(URL);
-        if ([manager copyItemAtURL:URL toURL:target error:nil] && modified != nil) {
-            [target setResourceValue:modified forKey:NSURLContentModificationDateKey error:nil];
-        }
+        [plan addObject:@{@"source": URL, @"target": target, @"font": @NO}];
     }
+    if (enumerationError == nil) return YES;
+    if (error != NULL) *error = enumerationError;
+    return NO;
 }
 
 // The background picture and the imported fonts go back where YTKACE keeps
-// them; the fonts are registered so they can be used without a restart.
-static void YTKACERestoreAssets(NSURL *assets) {
+// them; the fonts are registered once they are in place, so they can be used
+// without a restart.
+static BOOL YTKACEPlanAssets(NSURL *assets,
+                             NSURL *root,
+                             NSMutableArray<NSDictionary *> *plan,
+                             NSError **error) {
     NSFileManager *manager = NSFileManager.defaultManager;
-    NSURL *root = YTKACEApplicationSupportDirectory();
     NSURL *background = [assets URLByAppendingPathComponent:@"Background.jpg"];
-    BOOL restoredBackground = NO;
     if ([manager fileExistsAtPath:background.path]) {
-        NSURL *target = [root URLByAppendingPathComponent:@"Background.jpg"];
-        [manager removeItemAtURL:target error:nil];
-        restoredBackground = [manager copyItemAtURL:background toURL:target error:nil];
+        [plan addObject:@{
+            @"source": background,
+            @"target": [root URLByAppendingPathComponent:@"Background.jpg"],
+            @"font": @NO
+        }];
     }
     NSURL *fonts = [assets URLByAppendingPathComponent:@"Fonts" isDirectory:YES];
+    if (![manager fileExistsAtPath:fonts.path]) return YES;
+    NSArray<NSURL *> *items = [manager contentsOfDirectoryAtURL:fonts includingPropertiesForKeys:nil
+                                                        options:NSDirectoryEnumerationSkipsHiddenFiles
+                                                          error:error];
+    if (items == nil) return NO;
     NSURL *fontsTarget = [root URLByAppendingPathComponent:@"Fonts" isDirectory:YES];
-    NSUInteger restoredFonts = 0;
-    for (NSURL *font in [manager contentsOfDirectoryAtURL:fonts includingPropertiesForKeys:nil
-                                                  options:NSDirectoryEnumerationSkipsHiddenFiles error:nil]) {
-        [manager createDirectoryAtURL:fontsTarget withIntermediateDirectories:YES attributes:nil error:nil];
-        NSURL *target = [fontsTarget URLByAppendingPathComponent:font.lastPathComponent];
-        if ([manager fileExistsAtPath:target.path]) {
-            CTFontManagerUnregisterFontsForURL((__bridge CFURLRef)target, kCTFontManagerScopeProcess, NULL);
-            [manager removeItemAtURL:target error:nil];
+    for (NSURL *font in items) {
+        [plan addObject:@{
+            @"source": font,
+            @"target": [fontsTarget URLByAppendingPathComponent:font.lastPathComponent],
+            @"font": @YES
+        }];
+    }
+    return YES;
+}
+
+// Moves one unpacked file into the library. Whatever is already there is
+// moved to `aside` first and recorded in `placed`, so it can be put back.
+static BOOL YTKACEPlaceRestoredItem(NSDictionary *item,
+                                    NSURL *aside,
+                                    NSMutableArray<NSMutableDictionary *> *placed,
+                                    NSError **error) {
+    NSFileManager *manager = NSFileManager.defaultManager;
+    NSURL *target = item[@"target"];
+    BOOL font = [item[@"font"] boolValue];
+    if (![manager createDirectoryAtURL:target.URLByDeletingLastPathComponent
+           withIntermediateDirectories:YES attributes:nil error:error]) {
+        return NO;
+    }
+    NSMutableDictionary *record = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"target": target, @"font": @(font), @"placed": @NO
+    }];
+    if ([manager fileExistsAtPath:target.path]) {
+        if (![manager createDirectoryAtURL:aside.URLByDeletingLastPathComponent
+               withIntermediateDirectories:YES attributes:nil error:error]) {
+            return NO;
         }
-        if ([manager copyItemAtURL:font toURL:target error:nil]) {
-            CTFontManagerRegisterFontsForURL((__bridge CFURLRef)target, kCTFontManagerScopeProcess, NULL);
-            restoredFonts++;
+        if (font) {
+            CTFontManagerUnregisterFontsForURL((__bridge CFURLRef)target,
+                                               kCTFontManagerScopeProcess, NULL);
+        }
+        if (![manager moveItemAtURL:target toURL:aside error:error]) {
+            if (font) {
+                CTFontManagerRegisterFontsForURL((__bridge CFURLRef)target,
+                                                 kCTFontManagerScopeProcess, NULL);
+            }
+            return NO;
+        }
+        record[@"aside"] = aside;
+    }
+    [placed addObject:record];
+    if (![manager moveItemAtURL:item[@"source"] toURL:target error:error]) return NO;
+    record[@"placed"] = @YES;
+    return YES;
+}
+
+// Takes the restored files back out, last first, and returns the files they
+// replaced. Returns NO when an old file could not go back; it then stays
+// where it was moved aside instead of being deleted.
+static BOOL YTKACEUndoRestoredItems(NSMutableArray<NSMutableDictionary *> *placed) {
+    NSFileManager *manager = NSFileManager.defaultManager;
+    BOOL returned = YES;
+    for (NSMutableDictionary *record in placed.reverseObjectEnumerator) {
+        NSURL *target = record[@"target"];
+        NSURL *aside = record[@"aside"];
+        NSError *failure = nil;
+        if ([record[@"placed"] boolValue] && ![manager removeItemAtURL:target error:&failure]) {
+            YTKACEDownloadLog(@"backup", @"undo: could not take out %@: %@", target.path, failure);
+            if (aside != nil) returned = NO;
+            continue;
+        }
+        if (aside == nil) continue;
+        if (![manager moveItemAtURL:aside toURL:target error:&failure]) {
+            YTKACEDownloadLog(@"backup", @"undo: could not put back %@: %@", target.path, failure);
+            returned = NO;
+            continue;
+        }
+        if ([record[@"font"] boolValue]) {
+            CTFontManagerRegisterFontsForURL((__bridge CFURLRef)target,
+                                             kCTFontManagerScopeProcess, NULL);
         }
     }
-    YTKACEDownloadLog(@"backup", @"restored background=%d fonts=%lu", restoredBackground,
-                      (unsigned long)restoredFonts);
+    return returned;
+}
+
+// Puts an unpacked backup in place, then applies its settings. Files it
+// replaces wait in `replaced`; *keepReplaced is set when some of them could
+// not be put back after a failure, so the caller must not delete them.
+static BOOL YTKACEInstallBackup(NSURL *unpacked,
+                                NSURL *replaced,
+                                BOOL *changed,
+                                BOOL *keepReplaced,
+                                NSError **error) {
+    NSFileManager *manager = NSFileManager.defaultManager;
+    NSURL *root = YTKACEApplicationSupportDirectory();
+    // Read first, so a damaged settings file stops the restore while the
+    // library is still untouched.
+    NSURL *settingsURL = [unpacked URLByAppendingPathComponent:@"SettingsBackup.plist"];
+    NSDictionary *settings = [NSDictionary dictionaryWithContentsOfURL:settingsURL];
+    if (settings == nil && [manager fileExistsAtPath:settingsURL.path]) {
+        if (error != NULL) {
+            *error = YTKACEBackupError(15, @"The settings in the backup could not be read");
+        }
+        return NO;
+    }
+    NSMutableArray<NSDictionary *> *plan = [NSMutableArray array];
+    NSURL *downloads = [unpacked URLByAppendingPathComponent:@"Downloads" isDirectory:YES];
+    if ([manager fileExistsAtPath:downloads.path] &&
+        !YTKACEPlanDownloads(downloads,
+                             [root URLByAppendingPathComponent:@"Downloads" isDirectory:YES],
+                             plan, error)) {
+        return NO;
+    }
+    if (!YTKACEPlanAssets([unpacked URLByAppendingPathComponent:@"Assets" isDirectory:YES],
+                          root, plan, error)) {
+        return NO;
+    }
+    NSMutableArray<NSMutableDictionary *> *placed = [NSMutableArray array];
+    for (NSUInteger index = 0; index < plan.count; index++) {
+        NSDictionary *item = plan[index];
+        NSURL *target = item[@"target"];
+        // A numbered folder per file keeps each replaced file's own name.
+        NSURL *aside = [[replaced URLByAppendingPathComponent:
+                [NSString stringWithFormat:@"%lu", (unsigned long)index] isDirectory:YES]
+            URLByAppendingPathComponent:target.lastPathComponent];
+        NSError *failure = nil;
+        if (YTKACEPlaceRestoredItem(item, aside, placed, &failure)) continue;
+        YTKACEDownloadLog(@"backup", @"restore stopped at %@: %@", target.path, failure);
+        BOOL returned = YTKACEUndoRestoredItems(placed);
+        *changed = placed.count != 0;
+        *keepReplaced = !returned;
+        if (error == NULL) return NO;
+        if (returned) {
+            *error = YTKACEBackupError(16,
+                @"Some files could not be put in place, so nothing was restored. Your existing files were kept.");
+        } else {
+            NSString *folder = YTKACERelativePath(replaced, root.URLByDeletingLastPathComponent);
+            *error = YTKACEBackupFormattedError(17,
+                @"The backup could not be restored, and some existing files could not be put back. They were kept in %@.", folder ?: replaced.path);
+        }
+        return NO;
+    }
+    NSUInteger replacedCount = 0;
+    for (NSMutableDictionary *record in placed) {
+        if (record[@"aside"] != nil) replacedCount++;
+        if (![record[@"font"] boolValue]) continue;
+        NSURL *font = record[@"target"];
+        CTFontManagerRegisterFontsForURL((__bridge CFURLRef)font, kCTFontManagerScopeProcess, NULL);
+    }
+    *changed = placed.count != 0;
+    YTKACEApplyBackupSettings(settings);
+    YTKACEDownloadLog(@"backup", @"restored %lu files, %lu of them replaced",
+                      (unsigned long)placed.count, (unsigned long)replacedCount);
+    return YES;
 }
 
 @implementation YTKACEBackupManager
@@ -740,7 +962,9 @@ static void YTKACERestoreAssets(NSURL *assets) {
                 URL = nil;
             }
             if (error != nil) URL = nil;
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(URL, error); });
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(URL, YTKACELocalizedBackupError(error));
+            });
         }
     });
 }
@@ -748,36 +972,53 @@ static void YTKACERestoreAssets(NSURL *assets) {
 + (void)restoreBackupFromURL:(NSURL *)URL
                   completion:(YTKACEBackupRestoreCompletion)completion {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSFileManager *manager = NSFileManager.defaultManager;
-        NSError *error = nil;
-        NSURL *temporary = [YTKACEApplicationSupportDirectory()
-            URLByAppendingPathComponent:[@"Restore-" stringByAppendingString:NSUUID.UUID.UUIDString]
-                             isDirectory:YES];
-        [manager createDirectoryAtURL:temporary withIntermediateDirectories:YES
-                           attributes:nil error:nil];
-        if (YTKACEExtractStoredZip(URL, temporary, &error)) {
-            NSURL *restoredDownloads = [temporary URLByAppendingPathComponent:@"Downloads"
-                                                                   isDirectory:YES];
-            NSURL *downloads = [YTKACEApplicationSupportDirectory()
-                URLByAppendingPathComponent:@"Downloads" isDirectory:YES];
-            if ([manager fileExistsAtPath:restoredDownloads.path]) {
-                [manager createDirectoryAtURL:downloads withIntermediateDirectories:YES
-                                   attributes:nil error:nil];
-                YTKACERestoreDownloads(restoredDownloads, downloads);
+        @autoreleasepool {
+            NSFileManager *manager = NSFileManager.defaultManager;
+            NSError *error = nil;
+            NSURL *root = YTKACEApplicationSupportDirectory();
+            // The backup is unpacked and checked here, beside the library and
+            // on the same volume, before any file in the library changes.
+            NSURL *temporary = [root
+                URLByAppendingPathComponent:[@"Restore-" stringByAppendingString:NSUUID.UUID.UUIDString]
+                                isDirectory:YES];
+            NSURL *unpacked = [temporary URLByAppendingPathComponent:@"Backup" isDirectory:YES];
+            NSURL *replaced = [temporary URLByAppendingPathComponent:@"Replaced" isDirectory:YES];
+            BOOL restored = NO;
+            BOOL changed = NO;
+            BOOL keepReplaced = NO;
+            @try {
+                restored = YTKACEHasRestoreSpace(URL, root, &error) &&
+                    [manager createDirectoryAtURL:unpacked withIntermediateDirectories:YES
+                                       attributes:nil error:&error] &&
+                    YTKACEExtractStoredZip(URL, unpacked, &error) &&
+                    YTKACEInstallBackup(unpacked, replaced, &changed, &keepReplaced, &error);
+            } @catch (NSException *exception) {
+                error = YTKACEBackupException(exception);
+                restored = NO;
+                // Files may already have been moved aside; never delete them.
+                keepReplaced = [manager fileExistsAtPath:replaced.path];
+                changed = YES;
             }
-            NSDictionary *settings = [NSDictionary dictionaryWithContentsOfURL:
-                [temporary URLByAppendingPathComponent:@"SettingsBackup.plist"]];
-            YTKACEApplyBackupSettings(settings);
-            YTKACERestoreAssets([temporary URLByAppendingPathComponent:@"Assets" isDirectory:YES]);
+            if (!restored && error == nil) error = YTKACEBackupError(0, @"Restore Failed");
+            // After a restore that worked, the files it replaced go with the
+            // folder. Ones that could not be put back after a failure stay.
+            [manager removeItemAtURL:keepReplaced ? unpacked : temporary error:nil];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (restored || changed) {
+                    [NSNotificationCenter.defaultCenter
+                        postNotificationName:@"YTKACEDownloadLibraryChanged" object:nil];
+                }
+                if (restored) {
+                    // The restored settings may turn the iCloud backup exclusion
+                    // of the downloads on or off; it follows them now.
+                    [NSNotificationCenter.defaultCenter
+                        postNotificationName:YTKACEPreferencesDidChangeNotification
+                                      object:nil
+                                    userInfo:@{@"key": @"YTKACE.Preference.Downloads.ExcludeFromBackup"}];
+                }
+                completion(restored ? nil : YTKACELocalizedBackupError(error));
+            });
         }
-        [manager removeItemAtURL:temporary error:nil];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (error == nil) {
-                [NSNotificationCenter.defaultCenter
-                    postNotificationName:@"YTKACEDownloadLibraryChanged" object:nil];
-            }
-            completion(error);
-        });
     });
 }
 

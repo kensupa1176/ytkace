@@ -1,5 +1,6 @@
 #import "Preferences.h"
 #import "Localization.h"
+#import "../Features/Downloads/DownloadLog.h"
 #import "../Features/Downloads/SABRDownloader.h"
 
 #import <UIKit/UIKit.h>
@@ -19,9 +20,14 @@ NSString * const YTKACESleepTimerKey = @"YTKACE.Preference.Player.SleepTimer";
 NSString * const YTKACEPreferencesDidChangeNotification =
     @"YTKACEPreferencesDidChangeNotification";
 
+static NSString * const YTKACEDownloadsExcludedFromBackupKey =
+    @"YTKACE.Preference.Downloads.ExcludeFromBackup";
+
 static NSUserDefaults *YTKACEDefaults(void) {
     return NSUserDefaults.standardUserDefaults;
 }
+
+static void YTKACEWatchDownloadsBackupExclusion(void);
 
 static void YTKACEAnnouncePreferenceChange(NSString *key) {
     if (key.length == 0) return;
@@ -222,6 +228,7 @@ void YTKACERegisterDefaults(void) {
         @"YTKACE.Preference.SponsorBlock.SkipAlertSeconds": @4.0,
         @"YTKACE.Preference.SponsorBlock.UnskipAlertSeconds": @4.0,
         @"YTKACE.Preference.Downloads.ClearOnStartup": @NO,
+        YTKACEDownloadsExcludedFromBackupKey: @NO,
         @"YTKACE.Preference.Tabs.Hidden.Create": @YES,
         @"YTKACE.Preference.Tabs.Hidden.Music": @YES,
         @"YTKACE.Preference.Tabs.Hidden.Live": @YES,
@@ -287,6 +294,7 @@ void YTKACERegisterDefaults(void) {
         }
     }
     YTKACEPurgeDownloadScratch(NO);
+    YTKACEWatchDownloadsBackupExclusion();
 }
 
 NSInteger YTKACEDownloadPlacement(void) {
@@ -477,12 +485,17 @@ NSUInteger YTKACEPurgeSystemCaches(void) {
     return freed;
 }
 
+// Documents/YTKACE, without the move from the old location that the first
+// YTKACEApplicationSupportDirectory() call makes.
+static NSURL *YTKACEStorageRootURL(void) {
+    NSURL *documents = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory
+                                                             inDomains:NSUserDomainMask].firstObject;
+    return [documents URLByAppendingPathComponent:@"YTKACE" isDirectory:YES];
+}
+
 NSURL *YTKACEApplicationSupportDirectory(void) {
     NSFileManager *manager = NSFileManager.defaultManager;
-    NSURL *documents = [manager URLsForDirectory:NSDocumentDirectory
-                                        inDomains:NSUserDomainMask].firstObject;
-    NSURL *directory = [documents URLByAppendingPathComponent:@"YTKACE"
-                                                   isDirectory:YES];
+    NSURL *directory = YTKACEStorageRootURL();
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         NSURL *support = [manager URLsForDirectory:NSApplicationSupportDirectory
@@ -523,4 +536,54 @@ NSURL *YTKACEApplicationSupportDirectory(void) {
         YTKACERepairDownloads(directory);
     });
     return directory;
+}
+
+// Downloads can be left out of iCloud and computer backups. The flag sits on
+// the Downloads folder and covers everything in it; it's set at launch and
+// whenever the setting changes, and taken off again when the setting is off.
+static void YTKACEApplyDownloadsBackupExclusion(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        queue = dispatch_queue_create("YTKACE.BackupExclusion", DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(queue, ^{
+        const BOOL exclude = [YTKACEDefaults() boolForKey:YTKACEDownloadsExcludedFromBackupKey];
+        NSFileManager *manager = NSFileManager.defaultManager;
+        NSURL *downloads = [YTKACEStorageRootURL() URLByAppendingPathComponent:@"Downloads"
+                                                                   isDirectory:YES];
+        if (exclude) {
+            [manager createDirectoryAtURL:downloads withIntermediateDirectories:YES
+                               attributes:nil error:nil];
+        } else if (![manager fileExistsAtPath:downloads.path]) {
+            return;
+        }
+        NSNumber *current = nil;
+        [downloads getResourceValue:&current forKey:NSURLIsExcludedFromBackupKey error:nil];
+        if (current != nil && current.boolValue == exclude) return;
+        NSError *error = nil;
+        if ([downloads setResourceValue:@(exclude) forKey:NSURLIsExcludedFromBackupKey
+                                  error:&error]) {
+            YTKACEDownloadLog(@"backup", @"downloads excluded from backup=%d", exclude);
+        } else {
+            YTKACEDownloadLog(@"backup", @"backup exclusion failed error=%@",
+                error.localizedDescription ?: @"unknown");
+        }
+    });
+}
+
+static void YTKACEWatchDownloadsBackupExclusion(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        [NSNotificationCenter.defaultCenter
+            addObserverForName:YTKACEPreferencesDidChangeNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification *note) {
+            if ([note.userInfo[@"key"] isEqual:YTKACEDownloadsExcludedFromBackupKey]) {
+                YTKACEApplyDownloadsBackupExclusion();
+            }
+        }];
+    });
+    YTKACEApplyDownloadsBackupExclusion();
 }

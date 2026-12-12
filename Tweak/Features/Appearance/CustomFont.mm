@@ -21,10 +21,13 @@ static IMP OriginalTextStyleFont;
 static IMP OriginalTraitTextStyleFont;
 
 // Read once at launch, so fonts YouTube already made stay consistent.
+// With no font picked (or one that's missing) the family stays nil and only
+// the size changes.
 static NSString *YTKACEFontFamily;
 static CGFloat YTKACEFontScale = 1.0;
 static NSArray<NSDictionary *> *YTKACEFontFaces;
 static NSCache<NSString *, UIFont *> *YTKACEFontCache;
+static BOOL YTKACEFontHooksOn;
 // Building a replacement goes through UIFont again; don't replace twice.
 static __thread NSUInteger YTKACEFontDepth;
 
@@ -139,10 +142,29 @@ static UIFont *YTKACEBuildFont(UIFont *font) {
     return result;
 }
 
+// A resized system font is still one of YouTube's fonts, so a bold copy made
+// from it would be resized again. Sizes made here sit 1/4096 pt past a
+// 1/16 pt step, where no size YouTube asks for does, and are let through.
+static CGFloat YTKACEMarkedFontSize(CGFloat size) {
+    return (CGFloat)(round((double)size * 16.0) / 16.0 + 1.0 / 4096.0);
+}
+
+static BOOL YTKACEFontSizeMarked(CGFloat size) {
+    double units = (double)size * 4096.0;
+    return fabs(units - round(units)) < 0.01 && llround(units) % 256 == 1;
+}
+
+// No font of its own: YouTube's fonts keep their face and only change size.
+static UIFont *YTKACEResizeFont(UIFont *font) {
+    CGFloat size = font.pointSize;
+    if (size <= 0.0 || YTKACEFontSizeMarked(size) || !YTKACEFontReplaceable(font)) return font;
+    return [font fontWithSize:YTKACEMarkedFontSize(size * YTKACEFontScale)] ?: font;
+}
+
 static UIFont *YTKACEReplaceFont(UIFont *font) {
-    if (font == nil || YTKACEFontFamily == nil || YTKACEFontDepth != 0) return font;
+    if (font == nil || !YTKACEFontHooksOn || YTKACEFontDepth != 0) return font;
     YTKACEFontDepth++;
-    UIFont *result = YTKACEBuildFont(font);
+    UIFont *result = YTKACEFontFamily != nil ? YTKACEBuildFont(font) : YTKACEResizeFont(font);
     YTKACEFontDepth--;
     return result ?: font;
 }
@@ -306,25 +328,26 @@ void YTKACEInstallCustomFontHooks(void) {
         CTFontManagerRegisterFontsForURL((__bridge CFURLRef)URL,
                                          kCTFontManagerScopeProcess, NULL);
     }
-    id family = YTKACEPreferenceObject(YTKACEFontFamilyKey);
-    if (![family isKindOfClass:NSString.class] || [family length] == 0) return;
-    NSArray<NSDictionary *> *faces = YTKACELoadFontFaces(family);
-    if (faces.count == 0) {
-        YTKACERequestMissingFont(family);
-        return;
-    }
     double scale = [YTKACEPreferenceObject(YTKACEFontScaleKey) doubleValue];
     YTKACEFontScale = scale >= 50.0 && scale <= 200.0 ? (CGFloat)(scale / 100.0) : 1.0;
-    YTKACEFontFaces = faces;
-    YTKACEFontCache = [NSCache new];
-    YTKACEFontFamily = [family copy];
+    id family = YTKACEPreferenceObject(YTKACEFontFamilyKey);
+    NSArray<NSDictionary *> *faces = nil;
+    if ([family isKindOfClass:NSString.class] && [family length] != 0) {
+        faces = YTKACELoadFontFaces(family);
+        if (faces.count == 0) YTKACERequestMissingFont(family);
+    }
+    // Without a font of its own only the size changes; at 100% that's nothing.
+    if (faces.count == 0 && fabs(YTKACEFontScale - 1.0) < 0.001) return;
+    if (faces.count != 0) {
+        YTKACEFontFaces = faces;
+        YTKACEFontCache = [NSCache new];
+        YTKACEFontFamily = [family copy];
+    }
     YTKACEInstallFontHook(@"fontWithName:size:", (IMP)YTKACENamedFont, &OriginalNamedFont);
     YTKACEInstallFontHook(@"fontWithDescriptor:size:", (IMP)YTKACEDescriptorFont,
                           &OriginalDescriptorFont);
-    if (OriginalNamedFont == NULL || OriginalDescriptorFont == NULL) {
-        YTKACEFontFamily = nil;
-        return;
-    }
+    if (OriginalNamedFont == NULL || OriginalDescriptorFont == NULL) return;
+    YTKACEFontHooksOn = YES;
     YTKACEInstallFontHook(@"systemFontOfSize:", (IMP)YTKACESystemFont, &OriginalSystemFont);
     YTKACEInstallFontHook(@"boldSystemFontOfSize:", (IMP)YTKACEBoldSystemFont,
                           &OriginalBoldSystemFont);

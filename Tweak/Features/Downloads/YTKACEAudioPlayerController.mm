@@ -172,11 +172,14 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
 @property(nonatomic, strong) UILabel *speedDetail;
 @property(nonatomic, strong) UILabel *sleepDetail;
 @property(nonatomic, strong) UILabel *autoplayDetail;
-@property(nonatomic, strong) NSTimer *sleepTimer;
 @property(nonatomic, strong) id timeObserver;
 @property(nonatomic, assign) BOOL scrubbing;
-@property(nonatomic, assign) NSInteger sleepMinutes;
 @property(nonatomic, copy) NSURL *artworkURL;
+// What the queue list last showed. Play and pause changes come in often, so
+// the list is only reloaded when the queue or the current track changed, and
+// a row being dragged isn't reloaded under the finger.
+@property(nonatomic, copy) NSArray<NSURL *> *shownQueue;
+@property(nonatomic, copy) NSURL *shownQueueURL;
 // The artwork keeps its own shape, and shrinks while the queue is half open
 // so the title, progress bar and controls stay above it.
 @property(nonatomic, strong) NSLayoutConstraint *artworkAspect;
@@ -255,7 +258,6 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
 
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self];
-    [self.sleepTimer invalidate];
     if (self.timeObserver != nil) {
         [self.session.player removeTimeObserver:self.timeObserver];
     }
@@ -818,14 +820,20 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
         self.session.playbackRate];
     if (self.session.pauseAtEnd) {
         self.sleepDetail.text = YTKACELocalized(@"· End of track");
-    } else if (self.sleepTimer.isValid) {
+    } else if (self.session.sleepDate != nil) {
+        NSInteger left = (NSInteger)ceil(MAX(0.0, self.session.sleepDate.timeIntervalSinceNow) / 60.0);
         self.sleepDetail.text = [NSString stringWithFormat:YTKACELocalized(@"· %ld min"),
-            (long)self.sleepMinutes];
+            (long)MAX(left, (NSInteger)1)];
     } else {
         self.sleepDetail.text = YTKACELocalized(@"· Off");
     }
     self.autoplayDetail.text = YTKACELocalized(self.session.autoplayEnabled ? @"· On" : @"· Off");
-    [self.queueTable reloadData];
+    BOOL sameTrack = URL == self.shownQueueURL || [URL isEqual:self.shownQueueURL];
+    if (!sameTrack || ![playlist isEqualToArray:self.shownQueue]) {
+        self.shownQueue = playlist;
+        self.shownQueueURL = URL;
+        [self.queueTable reloadData];
+    }
     [self refreshTime];
 }
 
@@ -1098,32 +1106,16 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
     ];
     NSArray<NSNumber *> *minutes = @[@0, @0, @15, @30, @45, @60];
     NSUInteger selected = self.session.pauseAtEnd ? 1 : 0;
-    if (self.sleepTimer.isValid) {
-        NSUInteger match = [minutes indexOfObject:@(self.sleepMinutes)];
+    if (self.session.sleepDate != nil) {
+        NSUInteger match = [minutes indexOfObject:@(self.session.sleepMinutes)];
         if (match != NSNotFound) selected = match;
     }
     YTKACEPresentSelectionMenu(self, self.optionsCard, YTKACELocalized(@"Sleep Timer"), titles,
         selected, ^(NSUInteger index) {
-            [self.sleepTimer invalidate];
-            self.sleepTimer = nil;
-            self.sleepMinutes = 0;
             self.session.pauseAtEnd = index == 1;
-            NSInteger minute = minutes[index].integerValue;
-            if (minute > 0) {
-                self.sleepMinutes = minute;
-                self.sleepTimer = [NSTimer scheduledTimerWithTimeInterval:
-                    minute * 60.0 target:self selector:@selector(sleepFired)
-                    userInfo:nil repeats:NO];
-            }
+            [self.session startSleepTimerWithMinutes:minutes[index].integerValue];
             [self refresh];
         });
-}
-
-- (void)sleepFired {
-    self.sleepMinutes = 0;
-    self.sleepTimer = nil;
-    [self.session pause];
-    [self refresh];
 }
 
 - (void)toggleAutoplay {
