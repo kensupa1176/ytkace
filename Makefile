@@ -42,6 +42,8 @@ YTKACE_FILES = \
 	Tweak/Features/Downloads/DownloadHooks.mm \
 	Tweak/Features/Downloads/PlaylistDownloader.mm \
 	Tweak/Features/Downloads/PlaylistHiddenVideos.mm \
+	Tweak/Features/Downloads/WaybackLookup.mm \
+	Tweak/Features/Downloads/PlaylistHiddenSection.mm \
 	Tweak/Features/Downloads/YTKACEDownloadPlayerController.mm \
 	Tweak/Features/Downloads/YTKACEAudioPlayerController.mm \
 	Tweak/Features/Downloads/GlobalDownloadMiniPlayer.mm \

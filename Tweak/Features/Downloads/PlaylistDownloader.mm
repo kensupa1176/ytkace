@@ -967,12 +967,16 @@ NSString *YTKACEAccountPageID(void) {
     return YTKACEPlayerOnBehalfOfUser();
 }
 
+// The most pages a read goes through (the download's own cap).
+static NSUInteger const YTKACEPlaylistPageCap = 200;
+
 // `hidden` asks for the entries YouTube hides too (yt-dlp's "show unavailable
 // videos"): only the first request carries it, the continuations keep it.
+// `maxPages` (at most the cap) is how many pages are read.
 // `completeOut`: the list ran to its end (not cut by a failure or the cap).
 static NSArray<NSDictionary *> *YTKACEFetchPlaylistPages(NSString *playlistID, NSString *authHeader, BOOL hidden,
-                                                         BOOL (^cancelled)(void), NSUInteger *pagesOut,
-                                                         BOOL *completeOut) {
+                                                         NSUInteger maxPages, BOOL (^cancelled)(void),
+                                                         NSUInteger *pagesOut, BOOL *completeOut) {
     NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     NSString *continuation = nil;
@@ -990,7 +994,7 @@ static NSArray<NSDictionary *> *YTKACEFetchPlaylistPages(NSString *playlistID, N
     NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
     NSUInteger page = 0;
     BOOL complete = NO;
-    for (; page < 200; page++) {
+    for (; page < maxPages; page++) {
         if (cancelled != nil && cancelled()) {
             YTKACEDownloadLog(@"playlist", @"page %lu cancelled", (unsigned long)page);
             break;
@@ -1070,39 +1074,52 @@ static NSArray<NSDictionary *> *YTKACEFetchPlaylistPages(NSString *playlistID, N
     return items;
 }
 
-static void YTKACEFetchFullPlaylist(NSString *playlistID, BOOL hidden, BOOL (^cancelled)(void),
+// `maxPages` 0 reads up to the cap.
+// `partialIsFailure`: a read cut short by a failed page (not by maxPages)
+// comes back as nil, so a caller that keeps the result doesn't keep half of it.
+static void YTKACEFetchFullPlaylist(NSString *playlistID, BOOL hidden, NSUInteger maxPages, BOOL partialIsFailure,
+                                    BOOL (^cancelled)(void),
                                     void (^completion)(NSArray<NSDictionary *> *items, BOOL complete)) {
     if (playlistID.length == 0) {
         completion(nil, NO);
         return;
     }
+    NSUInteger limit = maxPages == 0 ? YTKACEPlaylistPageCap : MIN(maxPages, YTKACEPlaylistPageCap);
     BOOL personal = [playlistID isEqualToString:@"WL"] || [playlistID isEqualToString:@"LL"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSUInteger pages = 0;
         BOOL complete = NO;
         NSArray<NSDictionary *> *items = personal ? @[] :
-            YTKACEFetchPlaylistPages(playlistID, nil, hidden, cancelled, &pages, &complete);
+            YTKACEFetchPlaylistPages(playlistID, nil, hidden, limit, cancelled, &pages, &complete);
         if (items.count == 0 && !(cancelled != nil && cancelled())) {
             NSString *header = YTKACEPlaylistAuthHeader();
             YTKACEDebugLog(@"playlist", @"auth personal=%d header=%d player=%d request=%d page=%d", personal,
                               header.length != 0, YTKACELatestPlayerAuthorization != nil,
                               YTKACERequestAuthorization != nil, YTKACEPlayerOnBehalfOfUser().length != 0);
-            if (header.length != 0) items = YTKACEFetchPlaylistPages(playlistID, header, hidden, cancelled,
+            if (header.length != 0) items = YTKACEFetchPlaylistPages(playlistID, header, hidden, limit, cancelled,
                                                                      &pages, &complete);
             else YTKACEDownloadLog(@"playlist", @"no auth header player=%d request=%d",
                                    YTKACELatestPlayerAuthorization != nil, YTKACERequestAuthorization != nil);
         }
         YTKACEDownloadLog(@"playlist", @"fetched %lu items in %lu pages for %@ hidden=%d complete=%d",
                           (unsigned long)items.count, (unsigned long)pages, playlistID, hidden, complete);
+        BOOL cut = !complete && pages < limit;
+        NSArray<NSDictionary *> *result = items.count == 0 || (partialIsFailure && cut) ? nil : items;
         dispatch_async(dispatch_get_main_queue(), ^{
-            completion(items.count != 0 ? items : nil, items.count != 0 && complete);
+            completion(result, result != nil && complete);
         });
     });
 }
 
 void YTKACEFetchPlaylistEntries(NSString *playlistID, BOOL includeHidden, BOOL (^cancelled)(void),
                                 void (^completion)(NSArray<NSDictionary *> *items, BOOL complete)) {
-    YTKACEFetchFullPlaylist(playlistID, includeHidden, cancelled, completion);
+    YTKACEFetchFullPlaylist(playlistID, includeHidden, 0, NO, cancelled, completion);
+}
+
+void YTKACEFetchPlaylistEntriesLimited(NSString *playlistID, BOOL includeHidden, NSUInteger maxPages,
+                                       BOOL (^cancelled)(void),
+                                       void (^completion)(NSArray<NSDictionary *> *items, BOOL complete)) {
+    YTKACEFetchFullPlaylist(playlistID, includeHidden, maxPages, YES, cancelled, completion);
 }
 
 static void YTKACEShowPlaylistMenu(UIView *source, NSArray<NSDictionary *> *items,
@@ -1113,7 +1130,7 @@ static void YTKACEPresentPlaylistMenu(UIView *source) {
     NSString *playlistID = [YTKACECurrentPlaylistID copy];
     YTKACEShowNotice(YTKACELocalized(@"Loading playlist…"));
     __weak UIView *weakSource = source;
-    YTKACEFetchFullPlaylist(playlistID, NO, nil, ^(NSArray<NSDictionary *> *full, BOOL complete) {
+    YTKACEFetchFullPlaylist(playlistID, NO, 0, NO, nil, ^(NSArray<NSDictionary *> *full, BOOL complete) {
         YTKACEShowPlaylistMenu(weakSource, full.count >= loaded.count ? full : loaded, playlistID,
                                complete ? full : nil);
     });
@@ -1424,6 +1441,7 @@ static void YTKACEBrowseDisappear(UIViewController *receiver, SEL selector,
         ((void (*)(id, SEL, BOOL))OriginalBrowseDisappear)(receiver, selector,
                                                             animated);
     }
+    YTKACEPlaylistHiddenSectionDisappear(receiver);
     if (YTKACEPlaylistBrowseController != nil &&
         YTKACEPlaylistBrowseController != receiver) {
         return;
@@ -1441,6 +1459,8 @@ static void YTKACEBrowseAppear(UIViewController *receiver, SEL selector,
     }
     id value = YTKACEPlaylistValue(receiver, @"browseIdentifier");
     NSString *browseID = [value isKindOfClass:NSString.class] ? value : nil;
+    YTKACEPlaylistHiddenSectionAppear(receiver,
+        [browseID hasPrefix:@"VL"] ? [browseID substringFromIndex:2] : nil);
     if (browseID.length == 0) return;
     if ([browseID hasPrefix:@"VL"]) {
         YTKACECurrentPlaylistID = [browseID substringFromIndex:2];
@@ -1537,4 +1557,5 @@ void YTKACEInstallPlaylistDownloaderHooks(void) {
     YTKACEInstallInstanceHook(@"YTBrowseViewController", @"viewWillDisappear:",
                               (IMP)YTKACEBrowseDisappear,
                               &OriginalBrowseDisappear);
+    YTKACEInstallPlaylistHiddenSection();
 }

@@ -1409,3 +1409,10 @@
 "No hidden videos in this playlist." = "Nenhum vídeo oculto nesta playlist.";
 "Couldn't load this playlist." = "Não foi possível carregar esta playlist.";
 "Try Again" = "Tentar novamente";
+"Hidden videos (%lu)" = "Vídeos ocultos (%lu)";
+"Hidden videos (%lu+)" = "Vídeos ocultos (%lu+)";
+"See All" = "Ver tudo";
+"Hidden Videos in Playlists" = "Vídeos ocultos nas playlists";
+"Shows a playlist's private, deleted and unlisted videos at the top of it." = "Mostra no topo de uma playlist os vídeos privados, excluídos e não listados dela.";
+"from Wayback" = "da Wayback Machine";
+"Open Archived Page" = "Abrir página arquivada";

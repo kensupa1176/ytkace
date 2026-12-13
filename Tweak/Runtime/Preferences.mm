@@ -101,6 +101,7 @@ void YTKACERegisterDefaults(void) {
         @"YTKACE.Preference.Shorts.ShareHidden": @NO,
         @"YTKACE.Preference.Shorts.SaveHidden": @NO,
         @"YTKACE.Preference.Downloads.PlaylistEnabled": @NO,
+        @"YTKACE.Preference.Playlists.HiddenSection": @YES,
         @"YTKACE.Preference.Downloads.Placement": @0,
         @"YTKACE.Preference.Shorts.CommentsHidden": @NO,
         @"YTKACE.Preference.Shorts.LikeHidden": @NO,

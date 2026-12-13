@@ -14,6 +14,7 @@
 #import "../UI/Notice.h"
 #import "../Features/Downloads/YTKACEBackupManager.h"
 #import "../Features/Downloads/YTKACEMediaImporter.h"
+#import "../Features/Downloads/WaybackLookup.h"
 #import "../Features/SponsorBlock/SponsorPreferences.h"
 #import "../Features/SponsorBlock/DeArrow.h"
 #import "../Features/Appearance/BackgroundImage.h"
@@ -2140,7 +2141,10 @@ static NSDictionary *YTKACEFeedDefinition(void) {
                                @"YTKACE.Preference.Feed.MixesHidden"),
             YTKACEToggleDetail(@"Remove Playables",
                                @"Removes playable games from the feed.",
-                               @"YTKACE.Preference.Feed.PlayablesHidden")
+                               @"YTKACE.Preference.Feed.PlayablesHidden"),
+            YTKACEToggleDetail(@"Hidden Videos in Playlists",
+                               @"Shows a playlist's private, deleted and unlisted videos at the top of it.",
+                               @"YTKACE.Preference.Playlists.HiddenSection")
         ],
         @[
             YTKACEToggle(@"Remove Play on Different Device", @"YTKACE.Preference.Menu.CastHidden", @"", @""),
@@ -2535,6 +2539,7 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
             freed += size.unsignedIntegerValue;
         }
         [manager removeItemAtURL:cache error:nil];
+        YTKACEWaybackForgetAll();
         freed += YTKACEPurgeDownloadScratch(YES);
         freed += YTKACEPurgeSystemCaches();
         NSString *summary = freed == 0

@@ -3,6 +3,7 @@
 #import "../../UI/Notice.h"
 #import "../Interface/OpenLink.h"
 #import "DownloadLog.h"
+#import "WaybackLookup.h"
 
 #import <SafariServices/SafariServices.h>
 #import <UIKit/UIKit.h>
@@ -18,7 +19,7 @@ static NSString *YTKACEHiddenWatchLink(NSString *videoID) {
     return [@"https://www.youtube.com/watch?v=" stringByAppendingString:videoID];
 }
 
-static NSString *YTKACEHiddenStatusName(YTKACEPlaylistEntryStatus status) {
+NSString *YTKACEHiddenStatusName(YTKACEPlaylistEntryStatus status) {
     switch (status) {
         case YTKACEPlaylistEntryPrivate: return YTKACELocalized(@"Private");
         case YTKACEPlaylistEntryDeleted: return YTKACELocalized(@"Deleted");
@@ -30,7 +31,7 @@ static NSString *YTKACEHiddenStatusName(YTKACEPlaylistEntryStatus status) {
     return @"";
 }
 
-static NSString *YTKACEHiddenStatusSymbol(YTKACEPlaylistEntryStatus status) {
+NSString *YTKACEHiddenStatusSymbol(YTKACEPlaylistEntryStatus status) {
     switch (status) {
         case YTKACEPlaylistEntryPrivate: return @"lock.fill";
         case YTKACEPlaylistEntryDeleted: return @"trash.fill";
@@ -42,7 +43,7 @@ static NSString *YTKACEHiddenStatusSymbol(YTKACEPlaylistEntryStatus status) {
     return @"play.rectangle";
 }
 
-static UIColor *YTKACEHiddenStatusColor(YTKACEPlaylistEntryStatus status) {
+UIColor *YTKACEHiddenStatusColor(YTKACEPlaylistEntryStatus status) {
     switch (status) {
         case YTKACEPlaylistEntryPrivate: return UIColor.systemOrangeColor;
         case YTKACEPlaylistEntryDeleted: return UIColor.systemRedColor;
@@ -69,6 +70,119 @@ static UIViewController *YTKACEHiddenTopController(void) {
         controller = controller.presentedViewController;
     }
     return controller;
+}
+
+static BOOL YTKACEHiddenArchivable(NSDictionary *entry) {
+    YTKACEPlaylistEntryStatus status = (YTKACEPlaylistEntryStatus)[entry[@"status"] integerValue];
+    return status == YTKACEPlaylistEntryPrivate || status == YTKACEPlaylistEntryDeleted ||
+        status == YTKACEPlaylistEntryPrivateOrDeleted || status == YTKACEPlaylistEntryUnavailable;
+}
+
+NSDictionary *YTKACEHiddenArchiveInfo(NSDictionary *entry, dispatch_block_t ready) {
+    NSString *videoID = entry[@"videoId"];
+    if (videoID.length == 0 || !YTKACEHiddenArchivable(entry)) return nil;
+    // An empty answer is a remembered "nothing archived".
+    NSDictionary *info = YTKACEWaybackCachedInfo(videoID);
+    if (info != nil) return info.count != 0 ? info : nil;
+    YTKACEWaybackLookup(videoID, ^(NSDictionary *found) {
+        if (found.count != 0 && ready != nil) ready();
+    });
+    return nil;
+}
+
+void YTKACEHiddenArchiveThumbnail(NSString *URLString, void (^done)(UIImage *image)) {
+    static NSCache<NSString *, UIImage *> *cache;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        cache = [NSCache new];
+        cache.countLimit = 80;
+    });
+    UIImage *cached = URLString.length != 0 ? [cache objectForKey:URLString] : nil;
+    if (cached != nil) {
+        done(cached);
+        return;
+    }
+    NSURL *URL = URLString.length != 0 ? [NSURL URLWithString:URLString] : nil;
+    if (URL == nil) return;
+    [[NSURLSession.sharedSession dataTaskWithURL:URL
+        completionHandler:^(NSData *data, __unused NSURLResponse *response, __unused NSError *error) {
+        UIImage *image = data.length != 0 ? [UIImage imageWithData:data] : nil;
+        if (image == nil) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [cache setObject:image forKey:URLString];
+            done(image);
+        });
+    }] resume];
+}
+
+// A table cell's image: the archived thumbnail at a fixed 16:9 size.
+static UIImage *YTKACEHiddenCellThumbnail(UIImage *image) {
+    CGSize size = CGSizeMake(64.0, 36.0);
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size];
+    return [renderer imageWithActions:^(__unused UIGraphicsImageRendererContext *context) {
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0.0, 0.0, size.width, size.height)
+                                    cornerRadius:6.0] addClip];
+        CGFloat scale = MAX(size.width / MAX(image.size.width, 1.0), size.height / MAX(image.size.height, 1.0));
+        CGSize drawn = CGSizeMake(image.size.width * scale, image.size.height * scale);
+        [image drawInRect:CGRectMake((size.width - drawn.width) / 2.0, (size.height - drawn.height) / 2.0,
+                                     drawn.width, drawn.height)];
+    }];
+}
+
+void YTKACEPresentHiddenVideoActions(NSDictionary *entry, UIViewController *presenter, UIView *anchor,
+                                     dispatch_block_t opener) {
+    NSString *videoID = entry[@"videoId"];
+    if (videoID.length == 0) return;
+    if (presenter == nil) presenter = YTKACEHiddenTopController();
+    if (presenter == nil) return;
+    NSString *link = YTKACEHiddenWatchLink(videoID);
+    NSDictionary *archive = YTKACEHiddenArchiveInfo(entry, nil);
+    NSString *archivedTitle = archive[@"title"];
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:[entry[@"titled"] boolValue] ? entry[@"title"] : archivedTitle
+                         message:videoID
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+    [sheet addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Copy Link")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *action) {
+        UIPasteboard.generalPasteboard.string = link;
+        YTKACEShowNotice(YTKACELocalized(@"Link copied"));
+    }]];
+    if (opener != nil) {
+        [sheet addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Open")
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(__unused UIAlertAction *action) {
+            opener();
+        }]];
+    }
+    __weak UIViewController *weakPresenter = presenter;
+    NSURL *snapshot = [archive[@"snapshotURL"] length] != 0 ? [NSURL URLWithString:archive[@"snapshotURL"]] : nil;
+    if (snapshot != nil) {
+        [sheet addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Open Archived Page")
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(__unused UIAlertAction *action) {
+            UIViewController *from = weakPresenter ?: YTKACEHiddenTopController();
+            if (from == nil) return;
+            [from presentViewController:[[SFSafariViewController alloc] initWithURL:snapshot]
+                               animated:YES
+                             completion:nil];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Search Wayback Machine")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *action) {
+        NSURL *URL = [NSURL URLWithString:[@"https://web.archive.org/web/*/" stringByAppendingString:link]];
+        UIViewController *from = weakPresenter ?: YTKACEHiddenTopController();
+        if (URL == nil || from == nil) return;
+        [from presentViewController:[[SFSafariViewController alloc] initWithURL:URL] animated:YES completion:nil];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Cancel")
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    UIView *source = anchor.window != nil ? anchor : presenter.view;
+    sheet.popoverPresentationController.sourceView = source;
+    sheet.popoverPresentationController.sourceRect = source.bounds;
+    [presenter presentViewController:sheet animated:YES completion:nil];
 }
 
 // Asked between pages off the main queue, so the reads stop once the sheet
@@ -337,14 +451,6 @@ typedef NS_ENUM(NSInteger, YTKACEHiddenLoadState) {
     }];
 }
 
-- (void)searchWaybackForVideo:(NSString *)videoID {
-    NSURL *URL = [NSURL URLWithString:[@"https://web.archive.org/web/*/"
-        stringByAppendingString:YTKACEHiddenWatchLink(videoID)]];
-    if (URL == nil) return;
-    SFSafariViewController *safari = [[SFSafariViewController alloc] initWithURL:URL];
-    [self presentViewController:safari animated:YES completion:nil];
-}
-
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     (void)tableView;
     return self.state == YTKACEHiddenLoaded && self.entries.count != 0 ? 1 : 0;
@@ -368,17 +474,29 @@ typedef NS_ENUM(NSInteger, YTKACEHiddenLoadState) {
     NSDictionary *entry = self.entries[(NSUInteger)indexPath.row];
     YTKACEPlaylistEntryStatus status = (YTKACEPlaylistEntryStatus)[entry[@"status"] integerValue];
     NSString *videoID = entry[@"videoId"];
-    // Without a title from YouTube, the video ID takes its place.
+    // What the Wayback Machine kept, for one YouTube no longer describes; the
+    // row is drawn again when it arrives.
+    __weak YTKACEPlaylistHiddenController *weakSelf = self;
+    NSDictionary *archive = YTKACEHiddenArchiveInfo(entry, ^{
+        [weakSelf reloadEntry:videoID];
+    });
+    NSString *archivedTitle = [archive[@"title"] length] != 0 ? archive[@"title"] : nil;
+    // Without a title from YouTube (or the archive), the video ID takes its place.
     BOOL titled = [entry[@"titled"] boolValue];
-    cell.textLabel.text = titled ? entry[@"title"] : videoID;
-    cell.textLabel.font = titled ? [UIFont preferredFontForTextStyle:UIFontTextStyleBody]
+    BOOL named = titled || archivedTitle != nil;
+    cell.textLabel.text = titled ? entry[@"title"] : (archivedTitle ?: videoID);
+    cell.textLabel.font = named ? [UIFont preferredFontForTextStyle:UIFontTextStyleBody]
         : [UIFont monospacedSystemFontOfSize:15.0 weight:UIFontWeightRegular];
     UIColor *color = YTKACEHiddenStatusColor(status);
+    NSString *statusText = YTKACEHiddenStatusName(status);
+    if (archive != nil) {
+        statusText = [NSString stringWithFormat:@"%@ · %@", statusText, YTKACELocalized(@"from Wayback")];
+    }
     NSMutableAttributedString *detail = [[NSMutableAttributedString alloc]
-        initWithString:YTKACEHiddenStatusName(status)
+        initWithString:statusText
             attributes:@{NSForegroundColorAttributeName: color,
                          NSFontAttributeName: [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold]}];
-    NSString *place = titled
+    NSString *place = named
         ? [NSString stringWithFormat:@"  #%@ · %@", entry[@"position"], videoID]
         : [NSString stringWithFormat:@"  #%@", entry[@"position"]];
     [detail appendAttributedString:[[NSAttributedString alloc] initWithString:place attributes:@{
@@ -388,43 +506,38 @@ typedef NS_ENUM(NSInteger, YTKACEHiddenLoadState) {
     cell.detailTextLabel.attributedText = detail;
     cell.imageView.image = [UIImage systemImageNamed:YTKACEHiddenStatusSymbol(status)];
     cell.imageView.tintColor = color;
+    NSString *thumbnail = archive[@"thumbnailURL"];
+    if (thumbnail.length != 0) {
+        __weak UITableViewCell *weakCell = cell;
+        YTKACEHiddenArchiveThumbnail(thumbnail, ^(UIImage *image) {
+            UITableViewCell *strongCell = weakCell;
+            NSIndexPath *shown = strongCell != nil ? [tableView indexPathForCell:strongCell] : nil;
+            if (shown == nil || ![self.entries[(NSUInteger)shown.row][@"videoId"] isEqualToString:videoID]) return;
+            strongCell.imageView.image = YTKACEHiddenCellThumbnail(image);
+            [strongCell setNeedsLayout];
+        });
+    }
     return cell;
+}
+
+// Draws one entry's row again (once the archive answered for it).
+- (void)reloadEntry:(NSString *)videoID {
+    for (NSIndexPath *path in self.tableView.indexPathsForVisibleRows) {
+        if ((NSUInteger)path.row >= self.entries.count) continue;
+        if (![self.entries[(NSUInteger)path.row][@"videoId"] isEqualToString:videoID]) continue;
+        [self.tableView reloadRowsAtIndexPaths:@[path] withRowAnimation:UITableViewRowAnimationNone];
+        return;
+    }
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     NSDictionary *entry = self.entries[(NSUInteger)indexPath.row];
     NSString *videoID = entry[@"videoId"];
-    NSString *link = YTKACEHiddenWatchLink(videoID);
-    UIAlertController *sheet = [UIAlertController
-        alertControllerWithTitle:[entry[@"titled"] boolValue] ? entry[@"title"] : nil
-                         message:videoID
-                  preferredStyle:UIAlertControllerStyleActionSheet];
     __weak YTKACEPlaylistHiddenController *weakSelf = self;
-    [sheet addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Copy Link")
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(__unused UIAlertAction *action) {
-        UIPasteboard.generalPasteboard.string = link;
-        YTKACEShowNotice(YTKACELocalized(@"Link copied"));
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Open")
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(__unused UIAlertAction *action) {
+    YTKACEPresentHiddenVideoActions(entry, self, [tableView cellForRowAtIndexPath:indexPath], ^{
         [weakSelf openVideo:videoID];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Search Wayback Machine")
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(__unused UIAlertAction *action) {
-        [weakSelf searchWaybackForVideo:videoID];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Cancel")
-                                              style:UIAlertActionStyleCancel
-                                            handler:nil]];
-    UIView *anchor = [tableView cellForRowAtIndexPath:indexPath];
-    if (anchor == nil) anchor = self.view;
-    sheet.popoverPresentationController.sourceView = anchor;
-    sheet.popoverPresentationController.sourceRect = anchor.bounds;
-    [self presentViewController:sheet animated:YES completion:nil];
+    });
 }
 
 @end
