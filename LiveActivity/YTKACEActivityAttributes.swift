@@ -22,6 +22,12 @@ struct YTKACEActivityAttributes: ActivityAttributes {
         var playing: Bool
         var start: Date?
         var end: Date?
+        // The artwork as a small JPEG (16:9 for a video, square for music),
+        // a colour from it as "RRGGBB", already made to read on dark
+        // backgrounds, and the channel. Left out by an older YTKACE.
+        var art: Data? = nil
+        var tint: String? = nil
+        var channel: String? = nil
     }
 
     // "download" or "playing".

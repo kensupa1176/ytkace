@@ -26,18 +26,42 @@ public final class YTKACELiveActivityBridge: NSObject {
         return existing
     }
 
+    // ActivityKit turns down an update over 4 KB, counted as JSON with the
+    // artwork in base64; past this the artwork is left out.
+    private static let contentLimit = 3800
+
     // A negative item means there's no separate video progress.
     @objc(updateKind:header:title:subtitle:progress:item:paused:skip:speed:done:total:finished:playing:start:end:)
     public static func update(kind: String, header: String, title: String, subtitle: String,
                               progress: Double, item: Double, paused: Bool, skip: Int, speed: Double,
                               done: Int, total: Int, finished: Bool, playing: Bool,
                               start: Date?, end: Date?) -> Bool {
-        let state = YTKACEActivityAttributes.ContentState(
+        update(kind: kind, header: header, title: title, subtitle: subtitle, progress: progress,
+               item: item, paused: paused, skip: skip, speed: speed, done: done, total: total,
+               finished: finished, playing: playing, start: start, end: end,
+               art: nil, tint: nil, channel: nil)
+    }
+
+    // The same with the artwork (a JPEG), its colour ("RRGGBB") and the channel.
+    @objc(updateKind:header:title:subtitle:progress:item:paused:skip:speed:done:total:finished:playing:start:end:art:tint:channel:)
+    public static func update(kind: String, header: String, title: String, subtitle: String,
+                              progress: Double, item: Double, paused: Bool, skip: Int, speed: Double,
+                              done: Int, total: Int, finished: Bool, playing: Bool,
+                              start: Date?, end: Date?, art: Data?, tint: String?,
+                              channel: String?) -> Bool {
+        var state = YTKACEActivityAttributes.ContentState(
             header: header, title: title, subtitle: subtitle, progress: progress,
             item: item >= 0 ? item : nil, paused: paused,
             skip: skip > 0 ? skip : nil, speed: speed > 0 ? speed : nil,
             done: done, total: total, finished: finished, playing: playing,
-            start: start, end: end)
+            start: start, end: end,
+            art: art?.isEmpty == false ? art : nil,
+            tint: tint?.isEmpty == false ? tint : nil,
+            channel: channel?.isEmpty == false ? channel : nil)
+        if state.art != nil, let size = try? JSONEncoder().encode(state).count, size > contentLimit {
+            state.art = nil
+            lastError = "\(kind): artwork left out, the update came to \(size) bytes"
+        }
         let content = ActivityContent(state: state, staleDate: nil)
         if let activity = current(kind) {
             Task { await activity.update(content) }

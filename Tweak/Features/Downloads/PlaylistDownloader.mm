@@ -6,6 +6,7 @@
 #import "DownloadCoordinator.h"
 #import "DownloadLog.h"
 #import "DownloadControl.h"
+#import "PlaylistHiddenVideos.h"
 #import "SABRDownloader.h"
 
 #import <UIKit/UIKit.h>
@@ -714,40 +715,133 @@ static void YTKACEAddPlaylistToken(NSMutableArray<NSString *> *tokens, id token,
     else [tokens addObject:token];
 }
 
+// The value at a path of keys and array indexes, or nil where the JSON has
+// another shape.
+static id YTKACEPlaylistJSONPath(id node, NSArray *path) {
+    for (id step in path) {
+        if ([step isKindOfClass:NSString.class] && [node isKindOfClass:NSDictionary.class]) {
+            node = ((NSDictionary *)node)[step];
+        } else if ([step isKindOfClass:NSNumber.class] && [node isKindOfClass:NSArray.class] &&
+                   [step unsignedIntegerValue] < ((NSArray *)node).count) {
+            node = ((NSArray *)node)[[step unsignedIntegerValue]];
+        } else {
+            return nil;
+        }
+    }
+    return node;
+}
+
+// A privacy badge on an entry ("unlisted" or "private"). YouTube shows them
+// to the playlist's owner. Menus and commands are left out: they name other
+// things, like the playlists a video can be saved to.
+static NSString *YTKACEPlaylistPrivacyMark(id node, BOOL inBadge, NSUInteger depth) {
+    if (depth > 16) return nil;
+    if ([node isKindOfClass:NSString.class]) {
+        NSString *text = node;
+        if ([text isEqualToString:@"PRIVACY_UNLISTED"]) return @"unlisted";
+        if ([text isEqualToString:@"PRIVACY_PRIVATE"]) return @"private";
+        if (!inBadge) return nil;
+        NSString *lower = text.lowercaseString;
+        if ([lower isEqualToString:@"unlisted"] || [text isEqualToString:@"限定公開"]) return @"unlisted";
+        if ([lower isEqualToString:@"private"] || [text isEqualToString:@"非公開"]) return @"private";
+        return nil;
+    }
+    if ([node isKindOfClass:NSArray.class]) {
+        for (id child in (NSArray *)node) {
+            NSString *mark = YTKACEPlaylistPrivacyMark(child, inBadge, depth + 1);
+            if (mark != nil) return mark;
+        }
+        return nil;
+    }
+    if (![node isKindOfClass:NSDictionary.class]) return nil;
+    for (id key in (NSDictionary *)node) {
+        if (![key isKindOfClass:NSString.class]) continue;
+        NSString *name = [key lowercaseString];
+        if ([name containsString:@"menu"] || [name containsString:@"command"] ||
+            [name containsString:@"endpoint"] || [name containsString:@"ontap"] ||
+            [name containsString:@"tracking"] || [name containsString:@"logging"]) {
+            continue;
+        }
+        NSString *mark = YTKACEPlaylistPrivacyMark(((NSDictionary *)node)[key],
+            inBadge || [name containsString:@"badge"], depth + 1);
+        if (mark != nil) return mark;
+    }
+    return nil;
+}
+
+// What an entry's renderer says about it. Other clients name private and
+// deleted videos ("[Private video]") and set isPlayable to false; the iOS
+// client leaves their title out. Entries hidden for other reasons can look
+// like any other; the sheet finds those by what the normal list leaves out.
+static NSDictionary *YTKACEPlaylistEntryState(id title, BOOL unplayable, id thumbnail, id badges) {
+    NSString *given = [title isKindOfClass:NSString.class] ? [title stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet] : @"";
+    NSString *mark = YTKACEPlaylistPrivacyMark(badges, NO, 0);
+    BOOL noThumbnail = [thumbnail isKindOfClass:NSString.class] &&
+        [(NSString *)thumbnail containsString:@"no_thumbnail"];
+    YTKACEPlaylistEntryStatus status = YTKACEPlaylistEntryAvailable;
+    if ([given isEqualToString:@"[Private video]"] || [given isEqualToString:@"[非公開動画]"]) {
+        status = YTKACEPlaylistEntryPrivate;
+    } else if ([given isEqualToString:@"[Deleted video]"] || [given isEqualToString:@"[削除された動画]"]) {
+        status = YTKACEPlaylistEntryDeleted;
+    } else if (given.length == 0) {
+        status = YTKACEPlaylistEntryPrivateOrDeleted;
+    } else if ([mark isEqualToString:@"private"]) {
+        status = YTKACEPlaylistEntryPrivate;
+    } else if (unplayable || noThumbnail) {
+        status = YTKACEPlaylistEntryUnavailable;
+    } else if ([mark isEqualToString:@"unlisted"]) {
+        status = YTKACEPlaylistEntryUnlisted;
+    }
+    return @{@"status": @(status), @"titled": @(given.length != 0)};
+}
+
+static void YTKACEAddPlaylistItem(NSMutableArray<NSDictionary *> *items, NSString *videoID,
+                                  id title, id author, NSDictionary *state) {
+    NSMutableDictionary *item = [@{
+        @"videoId": videoID,
+        @"title": [title isKindOfClass:NSString.class] && [title length] != 0 ? title : videoID,
+        @"author": [author isKindOfClass:NSString.class] ? author : @"",
+        @"thumbnail": [NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/hqdefault.jpg", videoID]
+    } mutableCopy];
+    if (state != nil) [item addEntriesFromDictionary:state];
+    [items addObject:[item copy]];
+}
+
+// `annotate` adds what each entry's renderer says about it (see
+// YTKACEPlaylistEntryState).
 static void YTKACECollectPlaylistJSON(id node, NSMutableArray<NSDictionary *> *items, NSMutableSet<NSString *> *seen,
-                                      NSMutableArray<NSString *> *tokens, BOOL inList, NSUInteger depth) {
+                                      NSMutableArray<NSString *> *tokens, BOOL inList, BOOL annotate, NSUInteger depth) {
     if (depth > 40) return;
     if ([node isKindOfClass:NSArray.class]) {
-        for (id child in node) YTKACECollectPlaylistJSON(child, items, seen, tokens, inList, depth + 1);
+        for (id child in node) YTKACECollectPlaylistJSON(child, items, seen, tokens, inList, annotate, depth + 1);
         return;
     }
     if (![node isKindOfClass:NSDictionary.class]) return;
     if (node[@"compactVideoModel"] != nil) return;
     NSDictionary *context = node[@"videoWithContextModel"];
     if ([context isKindOfClass:NSDictionary.class]) {
-        id url = nil;
-        id title = nil;
-        id author = nil;
-        @try {
-            NSDictionary *videoData = context[@"videoWithContextData"][@"videoData"];
-            url = videoData[@"dragAndDropUrl"];
-            NSDictionary *meta = videoData[@"lockupMetadata"][@"lockupMetadataViewModel"];
-            title = meta[@"title"][@"content"];
-            author = meta[@"metadata"][@"contentMetadataViewModel"][@"metadataRows"][0][@"metadataParts"][0][@"text"][@"content"];
-        } @catch (__unused NSException *exception) {
-        }
+        NSDictionary *videoData = YTKACEPlaylistJSONPath(context, @[@"videoWithContextData", @"videoData"]);
+        NSDictionary *meta = YTKACEPlaylistJSONPath(videoData, @[@"lockupMetadata", @"lockupMetadataViewModel"]);
+        id url = YTKACEPlaylistJSONPath(videoData, @[@"dragAndDropUrl"]);
+        id title = YTKACEPlaylistJSONPath(meta, @[@"title", @"content"]);
+        id author = YTKACEPlaylistJSONPath(meta, @[@"metadata", @"contentMetadataViewModel", @"metadataRows", @0,
+                                                  @"metadataParts", @0, @"text", @"content"]);
         NSString *videoID = nil;
         for (NSURLQueryItem *item in [url isKindOfClass:NSString.class] ? [NSURLComponents componentsWithString:url].queryItems : @[]) {
             if ([item.name isEqualToString:@"v"]) videoID = item.value;
         }
         if (videoID.length == 11 && ![seen containsObject:videoID]) {
             [seen addObject:videoID];
-            [items addObject:@{
-                @"videoId": videoID,
-                @"title": [title isKindOfClass:NSString.class] ? title : videoID,
-                @"author": [author isKindOfClass:NSString.class] ? author : @"",
-                @"thumbnail": [NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/hqdefault.jpg", videoID]
-            }];
+            NSDictionary *state = nil;
+            if (annotate) {
+                // The lockup's own "can't be played" styling.
+                BOOL errorStyle = [YTKACEPlaylistJSONPath(meta, @[@"lockupMetadataPrivate", @"applyErrorStyling"])
+                    isEqual:@YES];
+                state = YTKACEPlaylistEntryState(title, errorStyle,
+                    YTKACEPlaylistJSONPath(videoData, @[@"thumbnail", @"image", @"sources", @0, @"url"]), videoData);
+            }
+            YTKACEAddPlaylistItem(items, videoID, title, author, state);
         }
         return;
     }
@@ -761,21 +855,19 @@ static void YTKACECollectPlaylistJSON(id node, NSMutableArray<NSDictionary *> *i
         NSString *videoID = lockup[@"contentId"];
         if ([lockup[@"contentType"] isEqual:@"LOCKUP_CONTENT_TYPE_VIDEO"] && [videoID isKindOfClass:NSString.class] &&
             ![seen containsObject:videoID]) {
-            NSDictionary *meta = lockup[@"metadata"][@"lockupMetadataViewModel"];
-            id title = nil;
-            id author = nil;
-            @try {
-                title = meta[@"title"][@"content"];
-                author = meta[@"metadata"][@"contentMetadataViewModel"][@"metadataRows"][0][@"metadataParts"][0][@"text"][@"content"];
-            } @catch (__unused NSException *exception) {
-            }
+            NSDictionary *meta = YTKACEPlaylistJSONPath(lockup, @[@"metadata", @"lockupMetadataViewModel"]);
+            id title = YTKACEPlaylistJSONPath(meta, @[@"title", @"content"]);
+            id author = YTKACEPlaylistJSONPath(meta, @[@"metadata", @"contentMetadataViewModel", @"metadataRows", @0,
+                                                      @"metadataParts", @0, @"text", @"content"]);
             [seen addObject:videoID];
-            [items addObject:@{
-                @"videoId": videoID,
-                @"title": [title isKindOfClass:NSString.class] ? title : videoID,
-                @"author": [author isKindOfClass:NSString.class] ? author : @"",
-                @"thumbnail": [NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/hqdefault.jpg", videoID]
-            }];
+            NSDictionary *state = nil;
+            if (annotate) {
+                state = YTKACEPlaylistEntryState(title, NO,
+                    YTKACEPlaylistJSONPath(lockup, @[@"contentImage", @"thumbnailViewModel", @"image",
+                                                     @"sources", @0, @"url"]),
+                    @[lockup[@"contentImage"] ?: @{}, lockup[@"metadata"] ?: @{}]);
+            }
+            YTKACEAddPlaylistItem(items, videoID, title, author, state);
         }
         return;
     }
@@ -789,17 +881,21 @@ static void YTKACECollectPlaylistJSON(id node, NSMutableArray<NSDictionary *> *i
         YTKACEAddPlaylistToken(tokens, token, inList);
         return;
     }
-    NSDictionary *video = node[@"playlistVideoRenderer"];
+    NSDictionary *video = node[@"playlistVideoRenderer"] ?: node[@"playlistPanelVideoRenderer"];
     if ([video isKindOfClass:NSDictionary.class]) {
         NSString *videoID = video[@"videoId"];
         if ([videoID isKindOfClass:NSString.class] && ![seen containsObject:videoID]) {
             [seen addObject:videoID];
-            [items addObject:@{
-                @"videoId": videoID,
-                @"title": YTKACEPlaylistRunsText(video[@"title"]) ?: videoID,
-                @"author": YTKACEPlaylistRunsText(video[@"shortBylineText"]) ?: @"",
-                @"thumbnail": [NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/hqdefault.jpg", videoID]
-            }];
+            NSString *title = YTKACEPlaylistRunsText(video[@"title"]);
+            NSDictionary *state = nil;
+            if (annotate) {
+                BOOL unplayable = [video[@"isPlayable"] isEqual:@NO] || video[@"unplayableText"] != nil;
+                state = YTKACEPlaylistEntryState(title, unplayable,
+                    YTKACEPlaylistJSONPath(video, @[@"thumbnail", @"thumbnails", @0, @"url"]), video);
+            }
+            YTKACEAddPlaylistItem(items, videoID, title,
+                YTKACEPlaylistRunsText(video[@"shortBylineText"]) ?:
+                    YTKACEPlaylistRunsText(video[@"longBylineText"]), state);
         }
         return;
     }
@@ -813,7 +909,7 @@ static void YTKACECollectPlaylistJSON(id node, NSMutableArray<NSDictionary *> *i
         @"playlistVideoListRenderer", @"playlistVideoListContinuation"]];
     for (NSString *key in (NSDictionary *)node) {
         BOOL childInList = inList || ([key isKindOfClass:NSString.class] && [listKeys containsObject:key]);
-        YTKACECollectPlaylistJSON(((NSDictionary *)node)[key], items, seen, tokens, childInList, depth + 1);
+        YTKACECollectPlaylistJSON(((NSDictionary *)node)[key], items, seen, tokens, childInList, annotate, depth + 1);
     }
 }
 
@@ -871,7 +967,12 @@ NSString *YTKACEAccountPageID(void) {
     return YTKACEPlayerOnBehalfOfUser();
 }
 
-static NSArray<NSDictionary *> *YTKACEFetchPlaylistPages(NSString *playlistID, NSString *authHeader, NSUInteger *pagesOut) {
+// `hidden` asks for the entries YouTube hides too (yt-dlp's "show unavailable
+// videos"): only the first request carries it, the continuations keep it.
+// `completeOut`: the list ran to its end (not cut by a failure or the cap).
+static NSArray<NSDictionary *> *YTKACEFetchPlaylistPages(NSString *playlistID, NSString *authHeader, BOOL hidden,
+                                                         BOOL (^cancelled)(void), NSUInteger *pagesOut,
+                                                         BOOL *completeOut) {
     NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     NSString *continuation = nil;
@@ -888,7 +989,12 @@ static NSArray<NSDictionary *> *YTKACEFetchPlaylistPages(NSString *playlistID, N
     config.HTTPShouldSetCookies = NO;
     NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
     NSUInteger page = 0;
+    BOOL complete = NO;
     for (; page < 200; page++) {
+        if (cancelled != nil && cancelled()) {
+            YTKACEDownloadLog(@"playlist", @"page %lu cancelled", (unsigned long)page);
+            break;
+        }
         NSMutableDictionary *client = [@{@"clientName": @"IOS", @"clientVersion": version, @"deviceMake": @"Apple",
             @"deviceModel": @"iPhone16,2", @"osName": @"iPhone", @"osVersion": @"18.6", @"hl": @"en", @"gl": @"US"} mutableCopy];
         if (visitor.length != 0) client[@"visitorData"] = visitor;
@@ -897,6 +1003,7 @@ static NSArray<NSDictionary *> *YTKACEFetchPlaylistPages(NSString *playlistID, N
         NSMutableDictionary *body = [@{@"context": context} mutableCopy];
         if (page == 0) body[@"browseId"] = [playlistID hasPrefix:@"VL"] ? playlistID : [@"VL" stringByAppendingString:playlistID];
         else body[@"continuation"] = continuation;
+        if (page == 0 && hidden) body[@"params"] = @"wgYCCAA=";
         NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:
             [NSURL URLWithString:@"https://youtubei.googleapis.com/youtubei/v1/browse?prettyPrint=false"]];
         request.HTTPMethod = @"POST";
@@ -929,7 +1036,7 @@ static NSArray<NSDictionary *> *YTKACEFetchPlaylistPages(NSString *playlistID, N
         if ([newVisitor isKindOfClass:NSString.class] && [newVisitor length] != 0) visitor = newVisitor;
         NSUInteger before = items.count;
         NSMutableArray<NSString *> *tokens = [NSMutableArray array];
-        YTKACECollectPlaylistJSON(json, items, seen, tokens, NO, 0);
+        YTKACECollectPlaylistJSON(json, items, seen, tokens, NO, hidden, 0);
         BOOL added = items.count != before;
         if (added) [fallbacks removeAllObjects];
         for (NSString *token in tokens.reverseObjectEnumerator) {
@@ -952,52 +1059,71 @@ static NSArray<NSDictionary *> *YTKACEFetchPlaylistPages(NSString *playlistID, N
         if (continuation.length == 0 || empty >= 2) {
             YTKACEDownloadLog(@"playlist", @"page %lu end items=%lu", (unsigned long)page, (unsigned long)items.count);
             page++;
+            complete = YES;
             break;
         }
         [tried addObject:continuation];
     }
     [session finishTasksAndInvalidate];
     if (pagesOut != NULL) *pagesOut = page;
+    if (completeOut != NULL) *completeOut = complete;
     return items;
 }
 
-static void YTKACEFetchFullPlaylist(NSString *playlistID, void (^completion)(NSArray<NSDictionary *> *items)) {
+static void YTKACEFetchFullPlaylist(NSString *playlistID, BOOL hidden, BOOL (^cancelled)(void),
+                                    void (^completion)(NSArray<NSDictionary *> *items, BOOL complete)) {
     if (playlistID.length == 0) {
-        completion(nil);
+        completion(nil, NO);
         return;
     }
     BOOL personal = [playlistID isEqualToString:@"WL"] || [playlistID isEqualToString:@"LL"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSUInteger pages = 0;
-        NSArray<NSDictionary *> *items = personal ? @[] : YTKACEFetchPlaylistPages(playlistID, nil, &pages);
-        if (items.count == 0) {
+        BOOL complete = NO;
+        NSArray<NSDictionary *> *items = personal ? @[] :
+            YTKACEFetchPlaylistPages(playlistID, nil, hidden, cancelled, &pages, &complete);
+        if (items.count == 0 && !(cancelled != nil && cancelled())) {
             NSString *header = YTKACEPlaylistAuthHeader();
             YTKACEDebugLog(@"playlist", @"auth personal=%d header=%d player=%d request=%d page=%d", personal,
                               header.length != 0, YTKACELatestPlayerAuthorization != nil,
                               YTKACERequestAuthorization != nil, YTKACEPlayerOnBehalfOfUser().length != 0);
-            if (header.length != 0) items = YTKACEFetchPlaylistPages(playlistID, header, &pages);
+            if (header.length != 0) items = YTKACEFetchPlaylistPages(playlistID, header, hidden, cancelled,
+                                                                     &pages, &complete);
             else YTKACEDownloadLog(@"playlist", @"no auth header player=%d request=%d",
                                    YTKACELatestPlayerAuthorization != nil, YTKACERequestAuthorization != nil);
         }
-        YTKACEDownloadLog(@"playlist", @"fetched %lu items in %lu pages for %@", (unsigned long)items.count,
-                          (unsigned long)pages, playlistID);
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(items.count != 0 ? items : nil); });
+        YTKACEDownloadLog(@"playlist", @"fetched %lu items in %lu pages for %@ hidden=%d complete=%d",
+                          (unsigned long)items.count, (unsigned long)pages, playlistID, hidden, complete);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(items.count != 0 ? items : nil, items.count != 0 && complete);
+        });
     });
 }
 
-static void YTKACEShowPlaylistMenu(UIView *source, NSArray<NSDictionary *> *items);
+void YTKACEFetchPlaylistEntries(NSString *playlistID, BOOL includeHidden, BOOL (^cancelled)(void),
+                                void (^completion)(NSArray<NSDictionary *> *items, BOOL complete)) {
+    YTKACEFetchFullPlaylist(playlistID, includeHidden, cancelled, completion);
+}
+
+static void YTKACEShowPlaylistMenu(UIView *source, NSArray<NSDictionary *> *items,
+                                   NSString *playlistID, NSArray<NSDictionary *> *full);
 
 static void YTKACEPresentPlaylistMenu(UIView *source) {
     NSArray<NSDictionary *> *loaded = YTKACECurrentPlaylistItems();
+    NSString *playlistID = [YTKACECurrentPlaylistID copy];
     YTKACEShowNotice(YTKACELocalized(@"Loading playlist…"));
     __weak UIView *weakSource = source;
-    YTKACEFetchFullPlaylist(YTKACECurrentPlaylistID, ^(NSArray<NSDictionary *> *full) {
-        YTKACEShowPlaylistMenu(weakSource, full.count >= loaded.count ? full : loaded);
+    YTKACEFetchFullPlaylist(playlistID, NO, nil, ^(NSArray<NSDictionary *> *full, BOOL complete) {
+        YTKACEShowPlaylistMenu(weakSource, full.count >= loaded.count ? full : loaded, playlistID,
+                               complete ? full : nil);
     });
 }
 
+// `playlistID` (playlists only) adds the hidden videos; `full` is the whole
+// playlist as YouTube normally lists it, which they're told apart from.
 static void YTKACEShowVideoListMenu(UIView *source, NSArray<NSDictionary *> *items,
-                                    NSString *title, NSString *name) {
+                                    NSString *title, NSString *name,
+                                    NSString *playlistID, NSArray<NSDictionary *> *full) {
     YTKACEBatchFolder = [title copy];
     YTKACEDownloadCoordinator *coordinator =
         YTKACEDownloadCoordinator.sharedCoordinator;
@@ -1037,6 +1163,12 @@ static void YTKACEShowVideoListMenu(UIView *source, NSArray<NSDictionary *> *ite
                                                         animated:YES
                                                       completion:nil];
         }]];
+    if (playlistID.length != 0) {
+        [actions addObject:[coordinator nativeSheetAction:
+            YTKACELocalized(@"Hidden videos") icon:@"eye.slash" handler:^{
+                YTKACEPresentPlaylistHiddenVideos(playlistID, full, source);
+            }]];
+    }
     [coordinator presentPlaylistSheetWithTitle:title
         subtitle:[NSString stringWithFormat:YTKACELocalized(@"%lu videos"),
             (unsigned long)items.count]
@@ -1044,7 +1176,8 @@ static void YTKACEShowVideoListMenu(UIView *source, NSArray<NSDictionary *> *ite
         actions:actions];
 }
 
-static void YTKACEShowPlaylistMenu(UIView *source, NSArray<NSDictionary *> *items) {
+static void YTKACEShowPlaylistMenu(UIView *source, NSArray<NSDictionary *> *items,
+                                   NSString *playlistID, NSArray<NSDictionary *> *full) {
     if (items.count == 0) {
         YTKACEShowNotice(YTKACELocalized(
             @"Scroll the playlist once so YTKACE can read it, then try again."));
@@ -1053,7 +1186,8 @@ static void YTKACEShowPlaylistMenu(UIView *source, NSArray<NSDictionary *> *item
     const BOOL named = YTKACECurrentPlaylistTitle.length != 0;
     YTKACEShowVideoListMenu(source, items,
         named ? YTKACECurrentPlaylistTitle : YTKACELocalized(@"Playlist"),
-        named ? YTKACECurrentPlaylistTitle : YTKACELocalized(@"playlist"));
+        named ? YTKACECurrentPlaylistTitle : YTKACELocalized(@"playlist"),
+        playlistID, full);
 }
 
 void YTKACEPresentVideoListDownloadMenu(NSArray<NSDictionary *> *items,
@@ -1075,7 +1209,7 @@ void YTKACEPresentVideoListDownloadMenu(NSArray<NSDictionary *> *items,
         YTKACEShowNotice(YTKACELocalized(@"No videos selected"));
         return;
     }
-    YTKACEShowVideoListMenu(source, list, title, title);
+    YTKACEShowVideoListMenu(source, list, title, title, nil, nil);
 }
 
 @interface YTKACEPlaylistButtonTarget : NSObject

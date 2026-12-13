@@ -1397,3 +1397,15 @@
 "This file can't be played" = "Este arquivo não pode ser reproduzido";
 "Exclude Downloads from iCloud Backup" = "Excluir downloads do backup do iCloud";
 "Downloaded videos and audio aren't included in this iPhone's iCloud backup. They stay on the iPhone." = "Vídeos e áudios baixados não entram no backup do iCloud deste iPhone. Eles continuam no iPhone.";
+"Hidden videos" = "Vídeos ocultos";
+"Deleted" = "Excluído";
+"Private or deleted" = "Privado ou excluído";
+"Unavailable" = "Indisponível";
+"Copy All Links" = "Copiar todos os links";
+"Copy Link" = "Copiar link";
+"Link copied" = "Link copiado";
+"%lu links copied" = "%lu links copiados";
+"Search Wayback Machine" = "Pesquisar na Wayback Machine";
+"No hidden videos in this playlist." = "Nenhum vídeo oculto nesta playlist.";
+"Couldn't load this playlist." = "Não foi possível carregar esta playlist.";
+"Try Again" = "Tentar novamente";
