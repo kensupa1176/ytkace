@@ -676,7 +676,7 @@ static NSDate *YTKACEWaybackDate(NSString *timestamp) {
     components.minute = values[4];
     components.second = values[5];
     NSCalendar *calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
-    calendar.timeZone = [NSTimeZone timeZoneWithSecondsFromGMT:0];
+    calendar.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0];
     return [calendar dateFromComponents:components];
 }
 
