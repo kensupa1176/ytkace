@@ -5,6 +5,32 @@ NS_ASSUME_NONNULL_BEGIN
 typedef void (^YTKACEClipRangeHandler)(NSTimeInterval start, NSTimeInterval end,
                                        BOOL audioOnly, BOOL upload);
 
+// The range sheet's trimmer bar, also used where a background clip is chosen.
+// Set start and end, then setNeedsLayout; `changed` follows the handles.
+@interface YTKACEClipTimeline : UIControl
+@property(nonatomic, assign) NSTimeInterval duration;
+@property(nonatomic, assign) NSTimeInterval start;
+@property(nonatomic, assign) NSTimeInterval end;
+// Where the playhead is drawn; below zero hides it.
+@property(nonatomic, assign) NSTimeInterval position;
+@property(nonatomic, assign) NSInteger activeHandle;
+@property(nonatomic, copy, nullable) NSArray<NSNumber *> *chapterStarts;
+@property(nonatomic, copy, nullable) void (^changed)(NSInteger handle, BOOL finished);
+@property(nonatomic, copy, nullable) void (^windowChanged)(void);
+// 0 start handle, 1 end handle, 2 the whole range, 3 the zoomed part (on the
+// overview); -1 when nothing is held.
+@property(nonatomic, assign) NSInteger dragging;
+// How much slower than the finger a held handle moves: 1, 0.5, 0.25 or 0.1.
+@property(nonatomic, assign) CGFloat fineScale;
+- (BOOL)zoomed;
+- (BOOL)canZoom;
+- (NSTimeInterval)windowStart;
+- (NSTimeInterval)windowLength;
+- (void)zoomAroundHandle:(NSInteger)handle;
+- (void)showWholeVideo;
+- (void)reveal:(NSTimeInterval)time;
+@end
+
 // Download a Range: a sheet with the video's timeline. Two handles mark the
 // start and end; when the video is the one playing, moving them seeks the
 // player above the sheet so the frame shows, and the range can be previewed.

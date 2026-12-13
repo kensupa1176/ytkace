@@ -49,6 +49,7 @@ YTKACE_FILES = \
 	Tweak/Features/Downloads/GlobalDownloadMiniPlayer.mm \
 	Tweak/Features/Appearance/OLEDHooks.mm \
 	Tweak/Features/Appearance/BackgroundImage.mm \
+	Tweak/Features/Appearance/BackgroundEditor.mm \
 	Tweak/Features/Appearance/CustomFont.mm \
 	Tweak/Features/Appearance/LaunchAnimation.mm \
 	Tweak/Features/Appearance/ColorThemes.mm \
@@ -144,7 +145,7 @@ YTKACE_CFLAGS += -Wno-module-import-in-extern-c
 YTKACE_CFLAGS += -I$(THEOS_PROJECT_DIR)/Vendor/FFmpeg/include
 YTKACE_CFLAGS += -I$(THEOS_PROJECT_DIR)/Vendor/DuoKit
 YTKACE_CCFLAGS = -std=c++17
-YTKACE_FRAMEWORKS = Foundation UIKit JavaScriptCore AVFoundation AVKit AudioToolbox Photos QuartzCore MediaPlayer PhotosUI CoreImage CoreText Security SystemConfiguration UniformTypeIdentifiers VideoToolbox CoreMedia SafariServices
+YTKACE_FRAMEWORKS = Foundation UIKit JavaScriptCore AVFoundation AVKit AudioToolbox Photos QuartzCore MediaPlayer PhotosUI CoreImage CoreText CoreVideo ImageIO Security SystemConfiguration UniformTypeIdentifiers VideoToolbox CoreMedia SafariServices
 YTKACE_LIBRARIES = z icucore
 YTKACE_LDFLAGS = -Wl,-install_name,@rpath/YTKACE.dylib
 YTKACE_LDFLAGS += $(THEOS_PROJECT_DIR)/Vendor/FFmpeg/lib/libavformat.a

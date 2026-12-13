@@ -41,20 +41,7 @@ static const CGFloat YTKACEClipOverviewHeight = 6.0;
 // Videos up to this long are fine-grained enough on the whole bar.
 static const NSTimeInterval YTKACEClipZoomableDuration = 30.0;
 
-@interface YTKACEClipTimeline : UIControl
-@property(nonatomic, assign) NSTimeInterval duration;
-@property(nonatomic, assign) NSTimeInterval start;
-@property(nonatomic, assign) NSTimeInterval end;
-@property(nonatomic, assign) NSTimeInterval position;
-@property(nonatomic, assign) NSInteger activeHandle;
-@property(nonatomic, copy) NSArray<NSNumber *> *chapterStarts;
-@property(nonatomic, copy) void (^changed)(NSInteger handle, BOOL finished);
-@property(nonatomic, copy) void (^windowChanged)(void);
-// 0 start handle, 1 end handle, 2 the whole range, 3 the zoomed part (on the
-// overview); -1 when nothing is held.
-@property(nonatomic, assign) NSInteger dragging;
-// How much slower than the finger a held handle moves: 1, 0.5, 0.25 or 0.1.
-@property(nonatomic, assign) CGFloat fineScale;
+@interface YTKACEClipTimeline ()
 // The part of the video the bar shows; the whole video unless zoomed.
 @property(nonatomic, assign) NSTimeInterval zoomLength;
 @property(nonatomic, assign) NSTimeInterval windowOrigin;
@@ -74,13 +61,6 @@ static const NSTimeInterval YTKACEClipZoomableDuration = 30.0;
 @property(nonatomic, strong) UIView *overviewSelection;
 @property(nonatomic, strong) UIView *overviewWindow;
 @property(nonatomic, strong) NSMutableArray<UIView *> *ticks;
-- (BOOL)zoomed;
-- (BOOL)canZoom;
-- (NSTimeInterval)windowStart;
-- (NSTimeInterval)windowLength;
-- (void)zoomAroundHandle:(NSInteger)handle;
-- (void)showWholeVideo;
-- (void)reveal:(NSTimeInterval)time;
 @end
 
 @implementation YTKACEClipTimeline

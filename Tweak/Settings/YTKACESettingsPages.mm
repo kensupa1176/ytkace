@@ -2362,18 +2362,29 @@ static NSDictionary *YTKACEGeneralDefinition(void) {
             YTKACEToggleDetail(@"Background Image",
                 @"Show your own picture behind YouTube's pages. Text Backing applies after restarting YouTube.",
                 YTKACEBackgroundImageKey),
-            YTKACEActionDetail(@"Choose Image", @"Pick a picture from your photo library.",
+            YTKACEActionDetail(@"Choose Image",
+                @"A picture, GIF, Live Photo or video from your photo library.",
                                ^(UIViewController *controller) {
                 YTKACEPickBackgroundImage(controller, ^(BOOL needsRestart) {
                     [((UITableViewController *)controller).tableView reloadData];
                     if (needsRestart) YTKACEShowRestartNotice(controller);
                 });
             }),
+            YTKACEActionDetail(@"Adjust Visible Area",
+                @"Choose which part fills the screen and, for a moving background, which seconds loop.",
+                               ^(UIViewController *controller) {
+                YTKACEAdjustBackground(controller);
+            }),
             YTKACEActionDetail(@"Remove Image", @"", ^(UIViewController *controller) {
                 BOOL needsRestart = YTKACERemoveBackgroundImage();
                 [((UITableViewController *)controller).tableView reloadData];
                 if (needsRestart) YTKACEShowRestartNotice(controller);
             }),
+            YTKACEToggleDetail(@"Animate Background",
+                @"Plays a GIF, Live Photo or video background. Pauses in Low Power Mode and while YouTube is in the background.",
+                YTKACEBackgroundAnimateKey),
+            YTKACEToggleDetail(@"Pause While Watching", @"Stops the moving background while a video is open.",
+                               YTKACEBackgroundPauseWatchingKey),
             YTKACEPercentSlider(@"Image Fade", YTKACEBackgroundFadeKey, 0.0, 90.0, 5.0, 0.0),
             YTKACEPercentSlider(@"Image Blur", YTKACEBackgroundBlurKey, 0.0, 100.0, 10.0, 0.0),
             YTKACEPercentSlider(@"Text Backing", YTKACEBackgroundBackingKey, 0.0, 90.0, 5.0, 0.0)

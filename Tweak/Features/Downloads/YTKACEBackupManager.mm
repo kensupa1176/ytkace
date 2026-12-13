@@ -510,10 +510,13 @@ static NSArray<NSDictionary *> *YTKACEBackupEntries(BOOL includeDownloads, NSErr
     NSMutableArray<NSDictionary *> *entries = [NSMutableArray arrayWithObject:@{
         @"url": settingsURL, @"name": @"SettingsBackup.plist"
     }];
-    // Files the settings point at: the background picture and imported fonts.
-    NSURL *background = [root URLByAppendingPathComponent:@"Background.jpg"];
-    if ([manager fileExistsAtPath:background.path]) {
-        [entries addObject:@{@"url": background, @"name": @"Assets/Background.jpg"}];
+    // Files the settings point at: the background picture (and the movie of a
+    // moving one) and imported fonts.
+    for (NSString *name in @[@"Background.jpg", @"Background.mov"]) {
+        NSURL *background = [root URLByAppendingPathComponent:name];
+        if ([manager fileExistsAtPath:background.path]) {
+            [entries addObject:@{@"url": background, @"name": [@"Assets" stringByAppendingPathComponent:name]}];
+        }
     }
     NSURL *fonts = [root URLByAppendingPathComponent:@"Fonts" isDirectory:YES];
     for (NSURL *font in [manager contentsOfDirectoryAtURL:fonts includingPropertiesForKeys:nil
@@ -757,11 +760,14 @@ static BOOL YTKACEPlanAssets(NSURL *assets,
                              NSMutableArray<NSDictionary *> *plan,
                              NSError **error) {
     NSFileManager *manager = NSFileManager.defaultManager;
-    NSURL *background = [assets URLByAppendingPathComponent:@"Background.jpg"];
-    if ([manager fileExistsAtPath:background.path]) {
+    // A movie left from before is only played when the restored settings say
+    // the background moves.
+    for (NSString *name in @[@"Background.jpg", @"Background.mov"]) {
+        NSURL *background = [assets URLByAppendingPathComponent:name];
+        if (![manager fileExistsAtPath:background.path]) continue;
         [plan addObject:@{
             @"source": background,
-            @"target": [root URLByAppendingPathComponent:@"Background.jpg"],
+            @"target": [root URLByAppendingPathComponent:name],
             @"font": @NO
         }];
     }
