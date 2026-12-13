@@ -400,6 +400,12 @@ static void YTKACEUpdateBackdropPlayback(void) {
 
 static void YTKACELoopBackdropVideo(void) {
     AVPlayer *player = YTKACEBackdropPlayer;
+    // A seek with a completion handler throws until the item is ready.
+    if (player.currentItem.status != AVPlayerItemStatusReadyToPlay) {
+        [player seekToTime:YTKACEBackdropLoopStart toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+        if (YTKACEBackdropShouldPlay()) [player play];
+        return;
+    }
     [player seekToTime:YTKACEBackdropLoopStart
        toleranceBefore:kCMTimeZero
         toleranceAfter:kCMTimeZero

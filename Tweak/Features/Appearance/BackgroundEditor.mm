@@ -7,6 +7,7 @@
 
 // A moving background loops at most a minute.
 static const NSTimeInterval YTKACEBackgroundClipLimit = 60.0;
+static void *YTKACEEditorItemStatusContext = &YTKACEEditorItemStatusContext;
 
 @implementation YTKACEPlayerView
 
@@ -364,7 +365,9 @@ UIView *YTKACEBackgroundShowBusy(UIView *host, NSString *text) {
 @property(nonatomic, strong) UIButton *zoomButton;
 @property(nonatomic, strong) UILabel *fineLabel;
 @property(nonatomic, strong) AVPlayer *player;
+@property(nonatomic, strong) AVPlayerItem *item;
 @property(nonatomic, strong) id timeObserver;
+@property(nonatomic, assign) BOOL ready;
 @property(nonatomic, assign) BOOL playing;
 @property(nonatomic, assign) BOOL seeking;
 @property(nonatomic, assign) NSTimeInterval pendingSeek;
@@ -405,6 +408,7 @@ UIView *YTKACEBackgroundShowBusy(UIView *host, NSString *text) {
 }
 
 - (void)dealloc {
+    [_item removeObserver:self forKeyPath:@"status" context:YTKACEEditorItemStatusContext];
     if (_timeObserver != nil) [_player removeTimeObserver:_timeObserver];
     [NSNotificationCenter.defaultCenter removeObserver:self];
     [_player pause];
@@ -557,6 +561,12 @@ static UILabel *YTKACEEditorLabel(UIFont *font, UIColor *color) {
     [self.panel addSubview:self.fineLabel];
 
     AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:YTKACEPictureOnlyAsset(self.video)];
+    self.item = item;
+    // Seeking waits until the item is ready; it starts playing then.
+    [item addObserver:self
+           forKeyPath:@"status"
+              options:NSKeyValueObservingOptionInitial | NSKeyValueObservingOptionNew
+              context:YTKACEEditorItemStatusContext];
     self.player = [AVPlayer playerWithPlayerItem:item];
     self.player.muted = YES;
     self.player.allowsExternalPlayback = NO;
@@ -573,7 +583,23 @@ static UILabel *YTKACEEditorLabel(UIFont *font, UIColor *color) {
                                              object:item];
     self.playing = YES;
     [self refreshLabels];
-    [self restart];
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
+                       context:(void *)context {
+    if (context != YTKACEEditorItemStatusContext) {
+        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+        return;
+    }
+    __weak YTKACEBackgroundEditorController *weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        YTKACEBackgroundEditorController *editor = weakSelf;
+        if (editor == nil || editor.ready || editor.item.status != AVPlayerItemStatusReadyToPlay) return;
+        editor.ready = YES;
+        [editor restart];
+    });
 }
 
 - (void)viewDidLayoutSubviews {
@@ -760,7 +786,7 @@ static UILabel *YTKACEEditorLabel(UIFont *font, UIColor *color) {
 }
 
 - (void)seekPending {
-    if (self.pendingSeek < 0.0) return;
+    if (self.pendingSeek < 0.0 || !self.ready) return;
     NSTimeInterval time = self.pendingSeek;
     self.pendingSeek = -1.0;
     self.seeking = YES;
@@ -779,7 +805,7 @@ static UILabel *YTKACEEditorLabel(UIFont *font, UIColor *color) {
 
 // Plays the range from its start, when playing.
 - (void)restart {
-    if (self.player == nil) return;
+    if (self.player == nil || !self.ready) return;
     self.pendingSeek = -1.0;
     self.seeking = YES;
     __weak YTKACEBackgroundEditorController *weakSelf = self;
@@ -793,7 +819,7 @@ static UILabel *YTKACEEditorLabel(UIFont *font, UIColor *color) {
             editor.seeking = NO;
             if (editor.pendingSeek >= 0.0) {
                 [editor seekPending];
-            } else if (done && editor.playing && editor.timeline.dragging < 0) {
+            } else if (done && editor.playing && editor.timeline.dragging < 0 && editor.busyView == nil) {
                 [editor.player play];
             }
         });
