@@ -2,6 +2,9 @@
 #import "Localization.h"
 #import "../Features/Downloads/DownloadLog.h"
 #import "../Features/Downloads/SABRDownloader.h"
+// The sound effects' keys come from their own header, so the names registered
+// here and the ones AudioEffects.mm reads can never drift apart.
+#import "../Features/Playback/AudioEffects.h"
 
 #import <UIKit/UIKit.h>
 
@@ -200,6 +203,20 @@ void YTKACERegisterDefaults(void) {
         @"YTKACE.Preference.Player.PitchFollowsSpeed": @NO,
         @"YTKACE.Preference.Library.PitchSemitones": @0.0,
         @"YTKACE.Preference.Downloads.PitchMode": @0,
+        @"YTKACE.Preference.Player.EffectsButton": @NO,
+        // Every effect starts off: the equalizer and the reverb have no preset
+        // chosen, the dials sit flat, the width is untouched and nothing spins.
+        YTKACEEqualizerPresetKey: @0,
+        YTKACEEqualizerBassKey: @0.0,
+        YTKACEEqualizerMidKey: @0.0,
+        YTKACEEqualizerTrebleKey: @0.0,
+        YTKACEReverbPresetKey: @0,
+        YTKACEReverbMixKey: @50.0,
+        YTKACELevellerKey: @0,
+        YTKACEStereoWidthKey: @100.0,
+        YTKACESpinSecondsKey: @0.0,
+        YTKACEVocalReduceKey: @0.0,
+        YTKACESafeBoostKey: @NO,
         @"YTKACE.Preference.Playback.DoubleTapSeconds": @10.0,
         @"YTKACE.Preference.Gestures.HoldSeekSeconds": @10.0,
         @"YTKACE.Preference.Gestures.VolumeSide": @2,

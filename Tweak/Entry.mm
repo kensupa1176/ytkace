@@ -5,6 +5,7 @@
 #import "Features/Playback/YouTubeVolume.h"
 #import "Features/Playback/PitchShift.h"
 #import "Features/Playback/PitchControls.h"
+#import "Features/Playback/EffectsMenu.h"
 #import "Runtime/Preferences.h"
 
 #import <UIKit/UIKit.h>
@@ -82,6 +83,7 @@ static void YTKACEInstallModules(void) {
     YTKACEInstallYouTubeVolumeHooks();
     YTKACEInstallPitchHooks();
     YTKACEInstallPitchControls();
+    YTKACEInstallEffectsControls();
     YTKACEInstallOverlayVisibilityHooks();
     YTKACEInstallContentVisibilityHooks();
     YTKACEInstallNavigationVisibilityHooks();

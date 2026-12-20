@@ -8,6 +8,36 @@
 
 static NSString *const YTKACEAudioEffectDomain = @"YTKACEAudioEffect";
 
+// Frames read at a time when the samples have to be touched before the graph
+// sees them, and how far ahead of the player those reads are kept. A round
+// renders at most 4096 frames, which the speed turns into at most four times
+// that many read, so three seconds of lead is far more than enough.
+static const AVAudioFrameCount YTKACEEffectReadChunk = 32768;
+static const AVAudioFramePosition YTKACEEffectReadAhead = 131072;
+
+YTKACEEffectSettings YTKACEDownloadEffectsOff(void) {
+    YTKACEEffectSettings effects = {};
+    effects.stereoWidth = 100.0;
+    return effects;
+}
+
+static double YTKACEEffectClamp(double value, double low, double high, double fallback) {
+    if (!isfinite(value)) return fallback;
+    return MIN(MAX(value, low), high);
+}
+
+// Brings a caller's dials into the ranges AudioEffects.h promises, so a stray
+// value can't reach the units.
+static YTKACEEffectSettings YTKACEEffectsChecked(YTKACEEffectSettings effects) {
+    effects.bass = YTKACEEffectClamp(effects.bass, -12.0, 12.0, 0.0);
+    effects.mid = YTKACEEffectClamp(effects.mid, -12.0, 12.0, 0.0);
+    effects.treble = YTKACEEffectClamp(effects.treble, -12.0, 12.0, 0.0);
+    effects.reverbMix = YTKACEEffectClamp(effects.reverbMix, 0.0, 100.0, 0.0);
+    effects.stereoWidth = YTKACEEffectClamp(effects.stereoWidth, 0.0, 200.0, 100.0);
+    effects.vocalReduce = YTKACEEffectClamp(effects.vocalReduce, 0.0, 100.0, 0.0);
+    return effects;
+}
+
 // Keeps what AVFoundation said and the error under it, so a full disk is
 // still told apart from other failures.
 static NSError *YTKACEAudioEffectError(NSInteger code, NSString *stage, NSError *underlying) {
@@ -73,10 +103,121 @@ static BOOL YTKACEDropLeadingFrames(AVAudioPCMBuffer *buffer, AVAudioFrameCount 
     return YES;
 }
 
+// The three dials in dB, the same curve per preset as playback's
+// (AudioEffects.mm, YTKACEEffectsEqualizerCurve): a download taken from what is
+// playing has to sound like what was playing.
+static void YTKACEEffectCurve(YTKACEEffectSettings effects, double *bass, double *mid,
+                              double *treble) {
+    *bass = 0.0;
+    *mid = 0.0;
+    *treble = 0.0;
+    switch (effects.equalizerPreset) {
+        case 1: *bass = 6.0; *mid = -1.0; break;                    // more bass
+        case 2: *mid = -1.0; *treble = 6.0; break;                  // more treble
+        case 3: *bass = -3.0; *mid = 4.0; *treble = 2.0; break;     // clearer voice
+        case 4: *bass = -9.0; *mid = 3.0; *treble = -9.0; break;    // radio
+        case 5: *bass = effects.bass; *mid = effects.mid; *treble = effects.treble; break;
+        default: break;
+    }
+}
+
+// Three bands standing in for the dials: a low shelf, a parametric middle and a
+// high shelf, where playback puts them. nil when they add up to nothing.
+static AVAudioUnitEQ *YTKACEEffectEqualizer(YTKACEEffectSettings effects, double sampleRate) {
+    double bass = 0.0;
+    double mid = 0.0;
+    double treble = 0.0;
+    YTKACEEffectCurve(effects, &bass, &mid, &treble);
+    if (fabs(bass) < 0.01 && fabs(mid) < 0.01 && fabs(treble) < 0.01) return nil;
+    // A band above the stream's own top end is refused, and a low-rate stream
+    // (HE-AAC) has a low top end.
+    const double ceiling = sampleRate * 0.45;
+    const double gains[3] = { bass, mid, treble };
+    const double frequencies[3] = { 120.0, 1500.0, 8000.0 };
+    const AVAudioUnitEQFilterType types[3] = {
+        AVAudioUnitEQFilterTypeLowShelf,
+        AVAudioUnitEQFilterTypeParametric,
+        AVAudioUnitEQFilterTypeHighShelf,
+    };
+    AVAudioUnitEQ *eq = [[AVAudioUnitEQ alloc] initWithNumberOfBands:3];
+    eq.globalGain = 0.0f;
+    for (NSUInteger band = 0; band < 3; band++) {
+        AVAudioUnitEQFilterParameters *parameters = eq.bands[band];
+        parameters.filterType = types[band];
+        parameters.frequency = (float)MIN(frequencies[band], ceiling);
+        // An octave around 1.5 kHz is about where a voice's body sits.
+        if (band == 1) parameters.bandwidth = 1.0f;
+        parameters.gain = (float)gains[band];
+        parameters.bypass = fabs(gains[band]) < 0.01 ? YES : NO;
+    }
+    return eq;
+}
+
+// A factory room, blended by the mix. The rooms are the ones that ring for
+// about as long as playback's three (0.8 s, 2.2 s, 5 s). nil when it's off.
+static AVAudioUnitReverb *YTKACEEffectReverb(YTKACEEffectSettings effects) {
+    if (effects.reverbPreset <= 0 || effects.reverbMix < 0.01) return nil;
+    AVAudioUnitReverbPreset preset = AVAudioUnitReverbPresetMediumHall;
+    switch (effects.reverbPreset) {
+        case 1: preset = AVAudioUnitReverbPresetMediumRoom; break;
+        case 2: preset = AVAudioUnitReverbPresetMediumHall; break;
+        case 3: preset = AVAudioUnitReverbPresetCathedral; break;
+        default: break;
+    }
+    AVAudioUnitReverb *reverb = [AVAudioUnitReverb new];
+    [reverb loadFactoryPreset:preset];
+    reverb.wetDryMix = (float)effects.reverbMix;
+    return reverb;
+}
+
+// Reads the next chunk, quietens the middle and sets the width, and hands it to
+// the player. `finished` is set once the file has nothing more to give; the
+// return is nil unless something went wrong.
+static NSError *YTKACEFeedEffectPlayer(AVAudioFile *reader, AVAudioPlayerNode *player,
+                                       YTKACEEffectSettings effects,
+                                       AVAudioFramePosition *scheduled, BOOL *finished) {
+    AVAudioFormat *format = reader.processingFormat;
+    AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format
+                                                             frameCapacity:YTKACEEffectReadChunk];
+    if (buffer == nil) {
+        *finished = YES;
+        return YTKACEAudioEffectError(11, @"Prepare buffer", nil);
+    }
+    NSError *readError = nil;
+    if (![reader readIntoBuffer:buffer frameCount:YTKACEEffectReadChunk error:&readError]) {
+        *finished = YES;
+        return YTKACEAudioEffectError(12, @"Read audio", readError);
+    }
+    const AVAudioFrameCount read = buffer.frameLength;
+    if (read == 0) {
+        *finished = YES;
+        return nil;
+    }
+    float *const *planes = buffer.floatChannelData;
+    if (planes != NULL) {
+        const UInt32 channels = (UInt32)format.channelCount;
+        // Both before the pitch: a phase vocoder makes no promise to keep the
+        // channels in step, and these two live on what the two have in common.
+        if (effects.vocalReduce > 0.5) {
+            YTKACEApplyVocalReduce(planes, read, channels, effects.vocalReduce, format.sampleRate);
+        }
+        if (fabs(effects.stereoWidth - 100.0) >= 0.01) {
+            YTKACEApplyStereoWidth(planes, read, channels, effects.stereoWidth);
+        }
+    }
+    [player scheduleBuffer:buffer completionHandler:nil];
+    *scheduled += read;
+    return nil;
+}
+
 // player -> varispeed (speed, pitch moving with it) -> time pitch (pitch
-// only) -> mixer, rendered offline as fast as it goes and written as AAC.
+// only) -> equalizer -> reverb -> mixer, rendered offline as fast as it goes
+// and written as AAC. The voice-quieting and the width are arithmetic on the
+// samples with no unit to put in the graph, so they go on the frames as they
+// are read, which is also where they have to be: in front of the pitch.
 static NSError *YTKACERenderAudioEffect(NSURL *inputURL, NSURL *outputURL,
                                         double semitones, double speed,
+                                        YTKACEEffectSettings effects,
                                         YTKACEFFmpegProgress progress,
                                         YTKACEAudioEffectCancelled cancelled) {
     NSError *error = nil;
@@ -124,8 +265,25 @@ static NSError *YTKACERenderAudioEffect(NSURL *inputURL, NSURL *outputURL,
         [engine connect:last to:timePitch format:format];
         last = timePitch;
     }
+    AVAudioUnitEQ *equalizer = YTKACEEffectEqualizer(effects, sampleRate);
+    if (equalizer != nil) {
+        [engine attachNode:equalizer];
+        [engine connect:last to:equalizer format:format];
+        last = equalizer;
+    }
+    // Last, so it is the room the whole of the rest is heard in.
+    AVAudioUnitReverb *reverb = YTKACEEffectReverb(effects);
+    if (reverb != nil) {
+        [engine attachNode:reverb];
+        [engine connect:last to:reverb format:format];
+        last = reverb;
+    }
     [engine connect:last to:engine.mainMixerNode format:format];
-    [player scheduleFile:reader atTime:nil completionHandler:nil];
+    // Only the two that work on the samples need the reads in our hands; with
+    // neither of them on, the player reads the file itself as it always did.
+    const BOOL feeds = format.channelCount == 2 &&
+        (effects.vocalReduce > 0.5 || fabs(effects.stereoWidth - 100.0) >= 0.01);
+    if (!feeds) [player scheduleFile:reader atTime:nil completionHandler:nil];
     if (![engine startAndReturnError:&error]) {
         return YTKACEAudioEffectError(5, @"Start rendering", error);
     }
@@ -136,6 +294,8 @@ static NSError *YTKACERenderAudioEffect(NSURL *inputURL, NSURL *outputURL,
     NSTimeInterval latency = 0.0;
     if (varispeed != nil) latency += varispeed.latency;
     if (timePitch != nil) latency += timePitch.latency;
+    if (equalizer != nil) latency += equalizer.latency;
+    if (reverb != nil) latency += reverb.latency;
     const AVAudioFramePosition delay = isfinite(latency) && latency > 0.0
         ? (AVAudioFramePosition)llround(latency * sampleRate) : 0;
     const AVAudioFramePosition expected = MAX((AVAudioFramePosition)1,
@@ -148,6 +308,8 @@ static NSError *YTKACERenderAudioEffect(NSURL *inputURL, NSURL *outputURL,
         ? YTKACEAudioEffectError(6, @"Prepare buffer", nil) : nil;
     AVAudioFramePosition skip = delay;
     AVAudioFramePosition written = 0;
+    AVAudioFramePosition scheduled = 0;
+    BOOL readAll = feeds ? NO : YES;
     NSUInteger stalls = 0;
     double reported = 0.0;
     // A pool a round: an hour of audio is tens of thousands of rounds.
@@ -157,6 +319,15 @@ static NSError *YTKACERenderAudioEffect(NSURL *inputURL, NSURL *outputURL,
                                           code:NSUserCancelledError userInfo:nil];
             break;
         }
+        // The player is handed input frames at the speed the varispeed asks
+        // for, so this is the most it can have taken; keeping the lead ahead of
+        // that means it never runs dry and renders silence.
+        while (!readAll && failure == nil &&
+               scheduled < (AVAudioFramePosition)llround(
+                   (double)engine.manualRenderingSampleTime * speed) + YTKACEEffectReadAhead) {
+            failure = YTKACEFeedEffectPlayer(reader, player, effects, &scheduled, &readAll);
+        }
+        if (failure != nil) break;
         const AVAudioFramePosition left = target - engine.manualRenderingSampleTime;
         const AVAudioFrameCount count = (AVAudioFrameCount)MIN(left,
             (AVAudioFramePosition)buffer.frameCapacity);
@@ -218,9 +389,11 @@ static NSError *YTKACERenderAudioEffect(NSURL *inputURL, NSURL *outputURL,
     [player stop];
     [engine stop];
     YTKACEDownloadLog(@"effect",
-        @"rendered frames=%lld of %lld delay=%lld rate=%.0f speed=%.3f semitones=%.1f",
+        @"rendered frames=%lld of %lld delay=%lld rate=%.0f speed=%.3f semitones=%.1f "
+        @"eq=%ld reverb=%ld/%.0f width=%.0f vocal=%.0f fed=%d",
         (long long)written, (long long)expected, (long long)delay, sampleRate, speed,
-        semitones);
+        semitones, (long)effects.equalizerPreset, (long)effects.reverbPreset,
+        effects.reverbMix, effects.stereoWidth, effects.vocalReduce, feeds ? 1 : 0);
     return failure;
 }
 
@@ -233,9 +406,23 @@ static NSError *YTKACERenderAudioEffect(NSURL *inputURL, NSURL *outputURL,
               progress:(YTKACEFFmpegProgress)progress
              cancelled:(YTKACEAudioEffectCancelled)cancelled
             completion:(YTKACEFFmpegCompletion)completion {
+    [self renderAudioURL:inputURL outputURL:outputURL semitones:semitones speed:speed
+                 effects:YTKACEDownloadEffectsOff() progress:progress cancelled:cancelled
+              completion:completion];
+}
+
++ (void)renderAudioURL:(NSURL *)inputURL
+             outputURL:(NSURL *)outputURL
+             semitones:(double)semitones
+                 speed:(double)speed
+               effects:(YTKACEEffectSettings)effects
+              progress:(YTKACEFFmpegProgress)progress
+             cancelled:(YTKACEAudioEffectCancelled)cancelled
+            completion:(YTKACEFFmpegCompletion)completion {
     // Time pitch goes to two octaves either way, varispeed from 1/4 to 4x.
     const double pitch = isfinite(semitones) ? MIN(MAX(semitones, -24.0), 24.0) : 0.0;
     const double rate = isfinite(speed) && speed > 0.0 ? MIN(MAX(speed, 0.25), 4.0) : 1.0;
+    const YTKACEEffectSettings checked = YTKACEEffectsChecked(effects);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         const CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
         NSError *error = nil;
@@ -243,7 +430,7 @@ static NSError *YTKACERenderAudioEffect(NSURL *inputURL, NSURL *outputURL,
         // before FFmpeg or the library opens it: AVAudioFile has no -close
         // before iOS 18.
         @autoreleasepool {
-            error = YTKACERenderAudioEffect(inputURL, outputURL, pitch, rate,
+            error = YTKACERenderAudioEffect(inputURL, outputURL, pitch, rate, checked,
                                             progress, cancelled);
         }
         if (error != nil) [NSFileManager.defaultManager removeItemAtURL:outputURL error:nil];

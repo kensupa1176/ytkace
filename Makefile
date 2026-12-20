@@ -127,6 +127,8 @@ YTKACE_FILES = \
 	Tweak/Features/Playback/YouTubeVolume.mm \
 	Tweak/Features/Playback/PitchShift.mm \
 	Tweak/Features/Playback/PitchControls.mm \
+	Tweak/Features/Playback/AudioEffects.mm \
+	Tweak/Features/Playback/EffectsMenu.mm \
 	Tweak/Settings/SettingsEntry.mm \
 	Tweak/Settings/NativeSettingsEntry.mm \
 	Tweak/Settings/YTKACERootOptionsController.mm \

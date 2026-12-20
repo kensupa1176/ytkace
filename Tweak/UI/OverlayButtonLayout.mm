@@ -1,6 +1,7 @@
 #import "OverlayButtonLayout.h"
 #import "../Runtime/Preferences.h"
 #import "../Features/Playback/PitchShift.h"
+#import "../Features/Playback/EffectsMenu.h"
 
 NSString *const YTKACEOverlayZoneTop = @"top";
 NSString *const YTKACEOverlayZoneBelow = @"below";
@@ -19,6 +20,7 @@ NSArray<NSDictionary *> *YTKACEOverlayButtonCatalog(void) {
           @"key": @"YTKACE.Preference.Player.QualityButton"},
         @{@"id": @"speed", @"title": @"Speed", @"symbol": @"speedometer", @"key": YTKACESpeedKey},
         @{@"id": @"pitch", @"title": @"Pitch", @"symbol": @"music.note", @"key": YTKACEPitchButtonKey},
+        @{@"id": @"effects", @"title": @"Audio", @"symbol": @"waveform", @"key": YTKACEEffectsButtonKey},
         @{@"id": @"sponsorblock", @"title": @"SponsorBlock", @"symbol": @"shield.lefthalf.filled",
           @"key": @"YTKACE.Preference.SponsorBlock.OverlayButton"},
         @{@"id": @"sleeptimer", @"title": @"Sleep Timer", @"symbol": @"moon.zzz", @"key": YTKACESleepTimerKey},

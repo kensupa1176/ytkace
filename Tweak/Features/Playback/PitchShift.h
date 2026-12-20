@@ -13,7 +13,7 @@ FOUNDATION_EXPORT NSString *const YTKACEDownloadPitchKey;      // NSInteger, 0 o
 // follows-speed mode, changes.
 FOUNDATION_EXPORT NSString *const YTKACEPitchDidChangeNotification;
 
-// -12...+12, in steps of 0.5; anything else (NaN too) is brought into range.
+// -12...+12, in steps of 0.1; anything else (NaN too) is brought into range.
 double YTKACEClampPitch(double semitones);
 // "+2", "−1.5" (U+2212 minus), "0".
 NSString *YTKACEPitchText(double semitones);
@@ -27,6 +27,12 @@ void YTKACESetYouTubePitch(double semitones);
 BOOL YTKACEPitchFollowsSpeed(void);
 void YTKACESetPitchFollowsSpeed(BOOL follows);
 void YTKACEInstallPitchHooks(void);
+
+// Makes the seconds of audio YouTube's renderer already holds over again, for
+// anything else that changes what the decoded PCM should sound like (the
+// clipping guard moving a boost into it). A short wait first, so a dial being
+// dragged costs one seek; safe from any thread.
+void YTKACEPitchRequeueAudioSoon(void);
 
 // The tweak's own AVPlayer items (downloaded files, the PiP fallback). Shifts
 // the item's sound by `semitones`, and sets the varispeed algorithm while pitch

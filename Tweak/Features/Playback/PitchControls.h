@@ -5,9 +5,10 @@ NS_ASSUME_NONNULL_BEGIN
 // The player's − pitch + buttons and the pitch sheet.
 FOUNDATION_EXPORT void YTKACEInstallPitchControls(void);
 
-// The pitch sheet: the presets (the current one checked), Pitch Follows Speed
-// and Reset. Opens from the pitch button, YouTube's settings sheet or anywhere
-// else; a nil view shows it over the top screen.
+// The pitch sheet: a semitone ruler with the usual amounts under it, Pitch
+// Follows Speed and Reset. Opens from the pitch button, YouTube's settings
+// sheet or anywhere else; a nil view shows it over the top screen. Where
+// YouTube's sheet won't take a view as a row, the presets are listed instead.
 FOUNDATION_EXPORT void YTKACEPresentPitchSheet(UIView *_Nullable sourceView);
 
 // YTKACEPitchText, kept left to right in right-to-left languages.

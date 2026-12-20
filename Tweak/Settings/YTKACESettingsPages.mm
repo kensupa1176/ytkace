@@ -21,6 +21,8 @@
 #import "../Features/Appearance/CustomFont.h"
 #import "../Features/Playback/PitchShift.h"
 #import "../Features/Playback/PitchControls.h"
+#import "../Features/Playback/AudioEffects.h"
+#import "../Features/Playback/EffectsMenu.h"
 #import "YTKACEShortsLayoutController.h"
 
 #import <objc/runtime.h>
@@ -30,6 +32,10 @@
 
 typedef UIViewController * _Nonnull (^YTKACEControllerBuilder)(void);
 typedef void (^YTKACEAction)(UIViewController *controller);
+
+// A page's rows, built again every time the page shows: a value changed in the
+// player while Settings sits behind it would otherwise be stale.
+static NSDictionary *YTKACEDefinitionForPage(NSString *pageID);
 
 static const void *YTKACEItemAssociation = &YTKACEItemAssociation;
 static const void *YTKACEValueLabelAssociation = &YTKACEValueLabelAssociation;
@@ -237,6 +243,32 @@ static NSDictionary *YTKACEPercentSlider(NSString *title,
     return item;
 }
 
+// A slider whose 0 turns the thing off, said in words rather than as "0".
+static NSDictionary *YTKACEOffAtZero(NSDictionary *item) {
+    NSMutableDictionary *copy = [item mutableCopy];
+    copy[@"zero"] = YTKACELocalized(@"Off");
+    return copy;
+}
+
+// A row that opens a field for one number. The value is kept as a number, not
+// as the typed text, so everything that reads the key sees what it expects.
+static NSDictionary *YTKACENumberInput(NSString *title,
+                                       NSString *subtitle,
+                                       NSString *key,
+                                       double minimum,
+                                       double maximum,
+                                       double step,
+                                       NSString *unit) {
+    NSMutableDictionary *row = [YTKACEInput(title, subtitle, key, nil) mutableCopy];
+    row[@"numeric"] = @YES;
+    row[@"minimum"] = @(minimum);
+    row[@"maximum"] = @(maximum);
+    row[@"step"] = @(step);
+    row[@"fallback"] = @(0.0);
+    row[@"unit"] = unit ?: @"";
+    return row;
+}
+
 static UIButton *YTKACEStepControl(BOOL increment,
                                    UISlider *slider,
                                    id target,
@@ -266,7 +298,19 @@ static NSString *YTKACETrimmedNumber(double value) {
     return text;
 }
 
+// "+3", "−6", "0", with the minus sign people are shown (U+2212).
+static NSString *YTKACESignedNumber(double value) {
+    if (fabs(value) < 0.005) return @"0";
+    return [(value > 0.0 ? @"+" : @"−")
+        stringByAppendingString:YTKACETrimmedNumber(fabs(value))];
+}
+
 static NSString *YTKACESliderValueText(NSDictionary *item, double value) {
+    // A row whose lowest value turns the thing off says so instead of "0".
+    NSString *zero = item[@"zero"];
+    if (zero.length != 0 && fabs(value) < 0.005) {
+        return zero;
+    }
     NSString *unit = item[@"unit"];
     if ([unit isEqualToString:@"percent"]) {
         return [NSString stringWithFormat:@"%.0f%%", value];
@@ -274,8 +318,25 @@ static NSString *YTKACESliderValueText(NSDictionary *item, double value) {
     if ([unit isEqualToString:@"speed"]) {
         return [YTKACETrimmedNumber(value) stringByAppendingString:@"x"];
     }
+    // The equalizer's dials and the pitch go below 0, so they keep their sign.
+    if ([unit isEqualToString:@"decibels"]) {
+        return [NSString stringWithFormat:YTKACELocalized(@"%@ dB"), YTKACESignedNumber(value)];
+    }
+    if ([unit isEqualToString:@"semitones"]) {
+        return [NSString stringWithFormat:YTKACELocalized(@"%@ semitones"), YTKACESignedNumber(value)];
+    }
     return [NSString stringWithFormat:YTKACELocalized(@"%@ seconds"),
             [NSString stringWithFormat:@"%.0f", value]];
+}
+
+// How a slider, stepper or number field reads its value. "0 means unset" used
+// to stand in for the fallback, which no row below 0 could live with.
+static double YTKACEStoredRowValue(NSDictionary *item) {
+    id stored = YTKACEPreferenceObject(item[@"key"]);
+    const double value = [stored respondsToSelector:@selector(doubleValue)]
+        ? [stored doubleValue]
+        : [item[@"fallback"] doubleValue];
+    return MIN([item[@"maximum"] doubleValue], MAX([item[@"minimum"] doubleValue], value));
 }
 
 static NSDictionary *YTKACEColor(NSString *title,
@@ -630,6 +691,9 @@ NSString *YTKACEPickerSummary(NSString *key,
                 sectionTitles:(NSArray<NSString *> *)sectionTitles;
 - (void)replaceSections:(NSArray<NSArray<NSDictionary *> *> *)sections
           sectionTitles:(NSArray<NSString *> *)sectionTitles;
+// The page these rows were built from, so they can be built again.
+@property(nonatomic, copy) NSString *definitionPage;
+- (void)refreshDefinition;
 @end
 
 @implementation YTKACEOptionsController {
@@ -678,6 +742,19 @@ NSString *YTKACEPickerSummary(NSString *key,
     }
     YTKACEApplyAppearance(self);
     self.tableView.backgroundColor = YTKACESettingsBackground();
+    [self refreshDefinition];
+}
+
+// Builds the rows again from the page they came from. Some rows carry the
+// value they hold (the pitch picker lists the current pitch), and that value
+// can change in the player while this page waits behind it.
+- (void)refreshDefinition {
+    NSDictionary *definition = self.definitionPage.length != 0
+        ? YTKACEDefinitionForPage(self.definitionPage) : nil;
+    if (definition != nil) {
+        _sections = [definition[@"sections"] copy];
+        _sectionTitles = [YTKACELocalizedList(definition[@"headers"]) copy];
+    }
     [self.tableView reloadData];
 }
 
@@ -937,8 +1014,7 @@ willDisplayHeaderView:(UIView *)view
         }
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     } else if ([type isEqualToString:@"stepper"]) {
-        double stored = [YTKACEPreferenceObject(item[@"key"]) doubleValue];
-        double value = stored > 0.0 ? stored : [item[@"fallback"] doubleValue];
+        const double value = YTKACEStoredRowValue(item);
         cell.textLabel.text = YTKACEStepperText(item, value);
         UIStepper *stepper = [UIStepper new];
         stepper.tintColor = YTKACEAccentColor();
@@ -960,8 +1036,7 @@ willDisplayHeaderView:(UIView *)view
         cell.accessoryView = stepper;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     } else if ([type isEqualToString:@"slider"] && [item[@"stacked"] boolValue]) {
-        double stored = [YTKACEPreferenceObject(item[@"key"]) doubleValue];
-        double value = stored > 0.0 ? stored : [item[@"fallback"] doubleValue];
+        const double value = YTKACEStoredRowValue(item);
 
         UILabel *caption = [UILabel new];
         caption.text = item[@"title"];
@@ -1026,8 +1101,7 @@ willDisplayHeaderView:(UIView *)view
         cell.accessoryView = nil;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     } else if ([type isEqualToString:@"slider"]) {
-        double stored = [YTKACEPreferenceObject(item[@"key"]) doubleValue];
-        double value = stored > 0.0 ? stored : [item[@"fallback"] doubleValue];
+        const double value = YTKACEStoredRowValue(item);
         UIView *accessory = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 158.0, 46.0)];
         UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(0.0, 0.0, 158.0, 30.0)];
         slider.minimumTrackTintColor = YTKACEAccentColor();
@@ -1070,7 +1144,12 @@ willDisplayHeaderView:(UIView *)view
     } else if ([type isEqualToString:@"input"]) {
         id stored = YTKACEPreferenceObject(item[@"key"]);
         UILabel *value = [UILabel new];
-        value.text = [stored isKindOfClass:NSString.class] && [stored length] != 0 ? stored : item[@"placeholder"];
+        if ([item[@"numeric"] boolValue]) {
+            // A number row shows the amount with its unit, as the sliders do.
+            value.text = YTKACESliderValueText(item, YTKACEStoredRowValue(item));
+        } else {
+            value.text = [stored isKindOfClass:NSString.class] && [stored length] != 0 ? stored : item[@"placeholder"];
+        }
         value.font = [UIFont systemFontOfSize:15.0];
         value.textColor = YTKACEAccentColor();
         value.textAlignment = NSTextAlignmentRight;
@@ -1195,14 +1274,10 @@ willDisplayHeaderView:(UIView *)view
         YTKACEPresentChoiceMenu(self, cell, item[@"title"], item[@"titles"],
             item[@"values"], item[@"key"],
             [item[@"default"] unsignedIntegerValue], ^(__unused NSUInteger index) {
-                NSString *key = item[@"key"];
-                if ([key isEqualToString:@"YTKACE.Preference.Gestures.BrightnessSide"] ||
-                    [key isEqualToString:@"YTKACE.Preference.Gestures.VolumeSide"]) {
-                    [self.tableView reloadData];
-                } else {
-                    [self.tableView reloadRowsAtIndexPaths:@[indexPath]
-                                          withRowAnimation:UITableViewRowAnimationNone];
-                }
+                // Rows hold one another's values (the two gesture sides, the
+                // pitch picker and its number field), so the page is built
+                // again rather than one row redrawn.
+                [self refreshDefinition];
                 if (YTKACEPreferenceNeedsRestart(item[@"key"])) {
                     YTKACEShowRestartNotice(self);
                 }
@@ -1211,12 +1286,21 @@ willDisplayHeaderView:(UIView *)view
         YTKACEAction action = item[@"action"];
         action(self);
     } else if ([type isEqualToString:@"input"]) {
+        const BOOL numeric = [item[@"numeric"] boolValue];
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:item[@"title"]
                                                                        message:item[@"subtitle"]
                                                                 preferredStyle:UIAlertControllerStyleAlert];
         [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
             id stored = YTKACEPreferenceObject(item[@"key"]);
-            field.text = [stored isKindOfClass:NSString.class] ? stored : @"";
+            if (numeric) {
+                // Plain digits with a keyboard that has "-" and "."; the shown
+                // minus sign (U+2212) isn't on it, and is read back below.
+                field.text = [stored respondsToSelector:@selector(doubleValue)]
+                    ? YTKACETrimmedNumber([stored doubleValue]) : @"";
+                field.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+            } else {
+                field.text = [stored isKindOfClass:NSString.class] ? stored : @"";
+            }
             field.placeholder = item[@"placeholder"];
             field.autocorrectionType = UITextAutocorrectionTypeNo;
             field.clearButtonMode = UITextFieldViewModeWhileEditing;
@@ -1228,6 +1312,29 @@ willDisplayHeaderView:(UIView *)view
                                                 handler:^(__unused UIAlertAction *action) {
             NSString *text = [weakAlert.textFields.firstObject.text
                 stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (numeric) {
+                // -doubleValue reads neither the minus sign people are shown
+                // (U+2212) nor the comma that marks the decimal in most of the
+                // languages here, so both become what it does read.
+                NSString *digits = [[text ?: @"" stringByReplacingOccurrencesOfString:@"−"
+                                                                           withString:@"-"]
+                    stringByReplacingOccurrencesOfString:@"," withString:@"."];
+                const double step = MAX(0.01, [item[@"step"] doubleValue]);
+                double entered = round(digits.doubleValue / step) * step;
+                entered = round(entered * 1000.0) / 1000.0;
+                entered = MIN([item[@"maximum"] doubleValue],
+                              MAX([item[@"minimum"] doubleValue], entered));
+                // The pitch is kept in the steps the sound uses, so this row,
+                // the picker above it and the player all agree.
+                if ([item[@"key"] isEqualToString:YTKACEPitchSemitonesKey]) {
+                    entered = YTKACEClampPitch(entered);
+                }
+                YTKACESetPreferenceObject(item[@"key"], @(entered));
+                // A picker on the same page can hold the same key, and it
+                // lists the current value among its choices.
+                [self refreshDefinition];
+                return;
+            }
             YTKACESetPreferenceObject(item[@"key"], text ?: @"");
             [self.tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
         }]];
@@ -1591,9 +1698,12 @@ static NSDictionary *YTKACEPageDefinition(NSString *pageID,
 }
 
 static YTKACEOptionsController *YTKACEPageFromDefinition(NSDictionary *definition) {
-    return YTKACEPage(definition[@"title"],
-                      definition[@"sections"],
-                      definition[@"headers"]);
+    YTKACEOptionsController *page = YTKACEPage(definition[@"title"],
+                                               definition[@"sections"],
+                                               definition[@"headers"]);
+    // Showing the page again builds these rows again, from the same page.
+    page.definitionPage = definition[@"id"];
+    return page;
 }
 
 void YTKACEStartupDestinations(NSArray<NSString *> * _Nullable * _Nullable outTitles,
@@ -1854,7 +1964,10 @@ static NSDictionary *YTKACEPlayerDefinition(void) {
                 @[@"− / +", @"Speed Menu"], @[@0, @1], 0),
             YTKACEToggleDetail(@"Pitch Button",
                 @"Add − and + buttons that change the pitch. Tap the number for presets, hold it to reset.",
-                YTKACEPitchButtonKey)
+                YTKACEPitchButtonKey),
+            YTKACEToggleDetail(@"Audio Button",
+                @"Add a button that opens the sound effects: the equalizer, the reverb and the rest.",
+                YTKACEEffectsButtonKey)
         ],
         @[
             YTKACEPicker(@"Default Playback Speed",
@@ -1877,6 +1990,9 @@ static NSDictionary *YTKACEPlayerDefinition(void) {
         ],
         @[
             YTKACEPitchPicker(),
+            YTKACENumberInput(@"Exact Pitch",
+                              @"Type a pitch between −12 and +12, in steps of 0.1.",
+                              YTKACEPitchSemitonesKey, -12.0, 12.0, 0.1, @"semitones"),
             YTKACEToggleDetail(@"Pitch Follows Speed",
                                @"Faster speeds sound higher and slower ones lower, like sped-up songs.",
                                YTKACEPitchFollowsSpeedKey)
@@ -2008,6 +2124,56 @@ static NSDictionary *YTKACEPlayerDefinition(void) {
          YTKACELocalized(@"PLAYBACK"), YTKACELocalized(@"CONTROLS"), YTKACELocalized(@"PREVIOUS & NEXT"),
          YTKACELocalized(@"HIDE FROM PLAYER"), YTKACELocalized(@"FULLSCREEN BAR"),
          YTKACELocalized(@"PROGRESS BAR")]);
+}
+
+// The sound effects. Their own page: added to the player's, which already
+// carries nine sections, they would be scrolled past rather than found.
+static NSDictionary *YTKACEAudioDefinition(void) {
+    NSArray *equalizerValues = @[@0, @1, @2, @3, @4, @5];
+    NSArray *presetValues = @[@0, @1, @2, @3];
+    return YTKACEPageDefinition(@"audio", @"Audio", @[
+        @[
+            YTKACEPickerDetail(@"Equalizer",
+                               @"A ready-made tone, or Manual for the three dials below.",
+                               YTKACEEqualizerPresetKey, YTKACEEqualizerPresetNames(),
+                               equalizerValues, 0),
+            YTKACEStackedSlider(@"Bass", YTKACEEqualizerBassKey,
+                                -12.0, 12.0, 1.0, 0.0, @"decibels"),
+            YTKACEStackedSlider(@"Mid", YTKACEEqualizerMidKey,
+                                -12.0, 12.0, 1.0, 0.0, @"decibels"),
+            YTKACEWithFooter(YTKACEStackedSlider(@"Treble", YTKACEEqualizerTrebleKey,
+                                                 -12.0, 12.0, 1.0, 0.0, @"decibels"),
+                             @"The three dials are used while the equalizer is set to Manual.")
+        ],
+        @[
+            YTKACEPickerDetail(@"Reverb",
+                               @"Adds the sound of a room. With a slower speed, this is slowed and reverb.",
+                               YTKACEReverbPresetKey, YTKACEReverbPresetNames(), presetValues, 0),
+            YTKACEPercentSlider(@"Reverb Mix", YTKACEReverbMixKey, 0.0, 100.0, 5.0, 50.0)
+        ],
+        @[
+            YTKACEPickerDetail(@"Even Out Volume",
+                               @"Lifts quiet parts and holds loud ones down. This is not YouTube's own Stable Volume.",
+                               YTKACELevellerKey, YTKACELevellerNames(), presetValues, 0),
+            YTKACEToggleDetail(@"Prevent Clipping",
+                               @"Keeps YouTube Volume above 100% from breaking up.",
+                               YTKACESafeBoostKey)
+        ],
+        @[
+            YTKACEPercentSlider(@"Stereo Width", YTKACEStereoWidthKey, 0.0, 200.0, 5.0, 100.0),
+            // In fives: the spin's own floor is four seconds a turn, so a
+            // slider that could store one or two would read back as four.
+            YTKACEOffAtZero(YTKACEStackedSlider(@"Spin", YTKACESpinSecondsKey,
+                                                0.0, 30.0, 5.0, 0.0, @"")),
+            YTKACEWithFooter(YTKACEOffAtZero(YTKACEPercentSlider(@"Quieter Vocals", YTKACEVocalReduceKey,
+                                                                 0.0, 100.0, 5.0, 0.0)),
+                             @"Stereo Width spreads the sides apart: 0% is mono, 100% leaves the sound "
+                             @"as it is. Spin moves the sound around your head, in seconds per turn. "
+                             @"Quieter Vocals takes out what both sides share, where a song's voice "
+                             @"usually sits, so it needs sound with two sides, and the voice's echo stays.")
+        ]
+    ], @[YTKACELocalized(@"EQUALIZER"), YTKACELocalized(@"REVERB"), YTKACELocalized(@"VOLUME"),
+         YTKACELocalized(@"WIDTH")]);
 }
 
 static NSDictionary *YTKACEQualityDefinition(void) {
@@ -2762,6 +2928,7 @@ NSArray<NSDictionary *> *YTKACESettingsMenu(void) {
     return @[
         @{@"header": @"PLAYBACK", @"rows": @[
             @{@"id": @"player", @"title": @"Player", @"detail": @"Buttons, speed, background audio, and controls", @"symbol": @"play.rectangle"},
+            @{@"id": @"audio", @"title": @"Audio", @"detail": @"Equalizer, reverb, stereo width, and quieter vocals", @"symbol": @"waveform"},
             @{@"id": @"quality", @"title": @"Video Quality", @"detail": @"Default quality on Wi-Fi and mobile data", @"symbol": @"sparkles.tv"},
             @{@"id": @"captions", @"title": @"Captions", @"detail": @"Captions on or off, language, and transcript", @"symbol": @"captions.bubble"},
             @{@"id": @"gestures", @"title": @"Gestures", @"detail": @"Brightness, volume, double tap, and seeking", @"symbol": @"hand.draw"},
@@ -2779,6 +2946,7 @@ NSArray<NSDictionary *> *YTKACESettingsMenu(void) {
 static NSDictionary *YTKACEDefinitionForPage(NSString *pageID) {
     if ([pageID isEqualToString:@"sponsorblock"]) return YTKACESponsorBlockDefinition();
     if ([pageID isEqualToString:@"player"]) return YTKACEPlayerDefinition();
+    if ([pageID isEqualToString:@"audio"]) return YTKACEAudioDefinition();
     if ([pageID isEqualToString:@"quality"]) return YTKACEQualityDefinition();
     if ([pageID isEqualToString:@"captions"]) return YTKACECaptionsDefinition();
     if ([pageID isEqualToString:@"gestures"]) return YTKACEGestureOptionsDefinition();

@@ -6,7 +6,15 @@
 // PCM stamped to stay in sync with the picture. The tweak's own AVPlayer items
 // get the same unit through an audio-mix tap. "Pitch follows speed" needs no
 // processing at all: the varispeed algorithm makes a faster speed sound higher.
+//
+// The decoded audio is also where the other effects (AudioEffects.h) run, so
+// one decode serves them all: the voice-quieting goes in front of the pitch
+// unit, everything from the equalizer on goes behind it. With no pitch to move,
+// the pitch unit is skipped entirely and the decoded audio goes out as it is,
+// so effects on their own cost nobody the phase vocoder's latency.
 #import "PitchShift.h"
+#import "AudioEffects.h"
+#import "YouTubeVolume.h"
 #import "../../Runtime/Hooking.h"
 #import "../../Runtime/Preferences.h"
 #import "../Downloads/DownloadLog.h"
@@ -259,7 +267,6 @@ public:
         }
 
         unit_ = unit;
-        sampleRate_ = sampleRate;
         channels_ = channels;
         cushion_ = cushion;
         latency_ = std::min(latency, 1.0);
@@ -280,11 +287,8 @@ public:
     }
 
     bool ready() const { return unit_ != nullptr; }
-    double sampleRate() const { return sampleRate_; }
-    UInt32 channels() const { return channels_; }
     double latency() const { return latency_; }
     int64_t latencyFrames() const { return latencyFrames_; }
-    int64_t framesIn() const { return framesIn_; }
     int64_t framesOut() const { return framesOut_; }
     int64_t prerollFrames() const { return preroll_; }
     size_t queuedFrames() const { return fifo_.count(); }
@@ -304,7 +308,6 @@ public:
     void reset() {
         if (unit_ != nullptr) AudioUnitReset(unit_, kAudioUnitScope_Global, 0);
         fifo_.clear();
-        framesIn_ = 0;
         framesOut_ = 0;
         preroll_ = 0;
         underruns_ = 0;
@@ -316,7 +319,6 @@ public:
         if (unit_ == nullptr || frames == 0) return;
         if (needsPrime_) prime();
         fifo_.append(planes, frames);
-        framesIn_ += frames;
     }
 
     // Renders up to `frames`, but stops while no more than `holdBack` frames
@@ -420,7 +422,6 @@ private:
     }
 
     AudioUnit unit_ = nullptr;
-    double sampleRate_ = 0.0;
     UInt32 channels_ = 0;
     UInt32 cushion_ = 0;
     double latency_ = 0.0;
@@ -431,7 +432,6 @@ private:
     std::vector<std::vector<float>> discard_;
     std::vector<std::vector<float>> scratch_;
     std::vector<uint8_t> listStorage_;
-    int64_t framesIn_ = 0;
     int64_t framesOut_ = 0;
     int64_t preroll_ = 0;
     UInt32 underruns_ = 0;
@@ -456,7 +456,7 @@ OSStatus YTKACEPitchProvideInput(void *refCon,
 #pragma mark - YouTube's renderer
 
 // Everything one of YouTube's audio renderers needs: its decoder, its pitch
-// unit, and where the current run of continuous audio started.
+// unit, its effects, and where the current run of continuous audio started.
 struct RendererStream {
     RendererStream() = default;
     ~RendererStream() {
@@ -480,8 +480,25 @@ struct RendererStream {
     UInt32 decodeFailures = 0;
     CMAudioFormatDescriptionRef outputFormat = nullptr;
     PitchProcessor processor;
+    // The decoded audio's shape. Kept here rather than asked of the pitch unit,
+    // which only exists while there is a pitch to move.
+    double sampleRate = 0.0;
+    UInt32 channels = 0;
+    // This shape has no pitch unit and won't get one: its effects still run.
+    bool pitchUnavailable = false;
+    // The equalizer and the rest, built for the shape; NO once a unit failed
+    // and the sound goes on untouched.
+    YTKACEEffectChain *effects = nil;
+    bool effectsReady = false;
 
     bool active = false;
+    // Whether this run of audio goes through the pitch unit. Switching changes
+    // the timing, so the run starts over instead of mixing the two.
+    bool usingPitch = false;
+    // Frames taken in and handed out since this run started. The pitch unit
+    // has counters of its own, but the pass-through path doesn't use it.
+    int64_t framesIn = 0;
+    int64_t framesOut = 0;
     CMTime segmentStart = kCMTimeInvalid;
     CMTime nominalNext = kCMTimeInvalid;
     UInt32 reanchors = 0;
@@ -573,8 +590,10 @@ OSStatus YTKACEPitchMakeConverter(RendererStream &stream, CMFormatDescriptionRef
     return noErr;
 }
 
-// Builds the decoder (and the unit, when the rate or channels change) for a
-// new format. NO means this format's buffers pass through untouched.
+// Builds the decoder (and, when the rate or channels change, the PCM format and
+// the effects) for a new format. NO means this format's buffers pass through
+// untouched. The pitch unit is left to YTKACEPitchEnsureProcessor, which only
+// makes one once there is a pitch to move.
 bool YTKACEPitchPrepareFormat(RendererStream &stream, CMFormatDescriptionRef format,
                               const AudioStreamBasicDescription &source) {
     if (stream.sourceFormat != nullptr && YTKACEPitchSameAudioFormat(stream.sourceFormat, format)) {
@@ -600,24 +619,30 @@ bool YTKACEPitchPrepareFormat(RendererStream &stream, CMFormatDescriptionRef for
         return false;
     }
 
-    const bool sameShape = stream.processor.ready() &&
-        stream.processor.sampleRate() == source.mSampleRate &&
-        stream.processor.channels() == source.mChannelsPerFrame;
+    // Only the rate and the channels matter to the units; a new format ID at
+    // the same shape (an ABR switch) keeps them, so the sound has no seam.
+    const bool sameShape = stream.outputFormat != nullptr &&
+        stream.sampleRate == source.mSampleRate && stream.channels == source.mChannelsPerFrame;
     if (!sameShape) {
         stream.active = false;
-        OSStatus status = stream.processor.setUp(source.mSampleRate, source.mChannelsPerFrame, 0,
-                                                 YTKACEPitchSliceFrames * 8);
-        if (status != noErr) {
-            YTKACEDebugLog(@"pitch", @"stream %p: pitch unit failed (%d)", (void *)&stream, (int)status);
+        stream.processor.tearDown();
+        stream.pitchUnavailable = false;
+        stream.sampleRate = source.mSampleRate;
+        stream.channels = source.mChannelsPerFrame;
+        const OSStatus formatStatus =
+            YTKACEPitchMakeOutputFormat(stream, format, stream.sampleRate, stream.channels);
+        if (formatStatus != noErr) {
+            YTKACEDebugLog(@"pitch", @"stream %p: no PCM format (%d)", (void *)&stream, (int)formatStatus);
             return false;
         }
-        YTKACEDebugLog(@"pitch", @"stream %p: pitch unit latency %.1f ms", (void *)&stream,
-                       stream.processor.latency() * 1000.0);
-        status = YTKACEPitchMakeOutputFormat(stream, format, source.mSampleRate, source.mChannelsPerFrame);
-        if (status != noErr) {
-            YTKACEDebugLog(@"pitch", @"stream %p: no PCM format (%d)", (void *)&stream, (int)status);
-            stream.processor.tearDown();
-            return false;
+        // The effects don't depend on the pitch, so they're built for the
+        // shape and kept whether or not a pitch unit ever joins them.
+        if (stream.effects == nil) stream.effects = [YTKACEEffectChain new];
+        stream.effectsReady = [stream.effects prepareWithSampleRate:stream.sampleRate
+                                                           channels:stream.channels] ? true : false;
+        if (!stream.effectsReady) {
+            YTKACEDebugLog(@"pitch", @"stream %p: no effect units, effects passed through",
+                           (void *)&stream);
         }
     }
     const OSStatus status = YTKACEPitchMakeConverter(stream, format, source);
@@ -628,6 +653,24 @@ bool YTKACEPitchPrepareFormat(RendererStream &stream, CMFormatDescriptionRef for
         return false;
     }
     stream.unsupported = false;
+    return true;
+}
+
+// The pitch unit is made the first time a pitch is asked for and kept for as
+// long as the shape lasts. NO means this shape plays without one, so effects
+// alone never pay for the phase vocoder's latency or its priming.
+bool YTKACEPitchEnsureProcessor(RendererStream &stream) {
+    if (stream.processor.ready()) return true;
+    if (stream.pitchUnavailable) return false;
+    const OSStatus status = stream.processor.setUp(stream.sampleRate, stream.channels, 0,
+                                                   YTKACEPitchSliceFrames * 8);
+    if (status != noErr) {
+        stream.pitchUnavailable = true;
+        YTKACEDebugLog(@"pitch", @"stream %p: pitch unit failed (%d)", (void *)&stream, (int)status);
+        return false;
+    }
+    YTKACEDebugLog(@"pitch", @"stream %p: pitch unit latency %.1f ms", (void *)&stream,
+                   stream.processor.latency() * 1000.0);
     return true;
 }
 
@@ -734,7 +777,7 @@ OSStatus YTKACEPitchDecodeCompressed(RendererStream &stream, CMSampleBufferRef b
     input.packets = stream.packets.data();
     input.count = stream.packets.size();
     input.channels = sourceChannels;
-    const UInt32 channels = stream.processor.channels();
+    const UInt32 channels = stream.channels;
     YTKACEPitchEnsurePlanes(stream.chunk, channels, YTKACEPitchDecodeChunk);
     AudioBufferList *list = YTKACEPitchBufferList(stream.listStorage, channels);
     for (;;) {
@@ -772,7 +815,7 @@ OSStatus YTKACEPitchConvertPCM(RendererStream &stream, CMSampleBufferRef buffer,
         kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &retained);
     if (status != noErr) return status;
     const UInt32 frames = (UInt32)samples;
-    const UInt32 channels = stream.processor.channels();
+    const UInt32 channels = stream.channels;
     YTKACEPitchEnsurePlanes(stream.decoded, channels, frames);
     AudioBufferList *output = YTKACEPitchBufferList(stream.listStorage, channels);
     for (UInt32 channel = 0; channel < channels; channel++) {
@@ -804,7 +847,7 @@ size_t YTKACEPitchTrimFrames(CMSampleBufferRef buffer, CFStringRef key, double s
 OSStatus YTKACEPitchMakeSampleBuffer(RendererStream &stream, float *const *planes, UInt32 offset,
                                      UInt32 frames, CMTime time, CMSampleBufferRef *result) {
     *result = nullptr;
-    const UInt32 channels = stream.processor.channels();
+    const UInt32 channels = stream.channels;
     const size_t bytes = (size_t)frames * channels * sizeof(float);
     CMBlockBufferRef block = nullptr;
     OSStatus status = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, nullptr, bytes, kCFAllocatorDefault,
@@ -833,6 +876,64 @@ OSStatus YTKACEPitchMakeSampleBuffer(RendererStream &stream, float *const *plane
     return status;
 }
 
+// Builds the PCM buffer the renderer gets, or gives the original up. A failure
+// here is told once and the run starts over.
+bool YTKACEPitchFinishBuffer(RendererStream &stream, float *const *planes, UInt32 offset,
+                             UInt32 frames, CMTime time, CMSampleBufferRef *output) {
+    const OSStatus status = YTKACEPitchMakeSampleBuffer(stream, planes, offset, frames, time, output);
+    if (status == noErr && *output != nullptr) return true;
+    if (*output != nullptr) {
+        CFRelease(*output);
+        *output = nullptr;
+    }
+    if (!stream.loggedOutputError) {
+        stream.loggedOutputError = true;
+        YTKACEDebugLog(@"pitch", @"stream %p: PCM buffer failed (%d)", (void *)&stream, (int)status);
+    }
+    stream.active = false;
+    return false;
+}
+
+// YouTube Volume's share above 100%, which the clipping guard moved out of the
+// renderer. It goes on in front of the chain so the chain's limiter is the one
+// that meets the peaks, instead of the renderer clipping after us.
+void YTKACEPitchApplyGain(float *const *planes, UInt32 channels, UInt32 frames, double gain) {
+    const float scale = (float)gain;
+    for (UInt32 channel = 0; channel < channels; channel++) {
+        float *samples = planes[channel];
+        if (samples == nullptr) continue;
+        for (UInt32 frame = 0; frame < frames; frame++) samples[frame] *= scale;
+    }
+}
+
+// The chain, over frames that are about to be handed on. The voice-quieting has
+// already run in front of the pitch unit, where it has to be, so the chain is
+// told there is none of it left to do and can't take the middle out twice. With
+// nothing else set there is no chain to run at all. NO means a unit failed and
+// the caller should stop asking.
+bool YTKACEPitchRunChain(YTKACEEffectChain *chain, float *const *planes, UInt32 frames,
+                         int64_t position, YTKACEEffectSettings settings) {
+    settings.vocalReduce = 0.0;
+    if (!YTKACEEffectSettingsActive(settings)) return true;
+    return [chain processPlanes:planes frames:frames position:position settings:settings] ? true : false;
+}
+
+// Everything from the equalizer on, over the frames about to be handed to the
+// renderer. `position` for the spin is how many frames this run has sent, which
+// is counted even with the chain idle: an effect switched on mid-run then picks
+// the spin up where the sound is, not where it started.
+void YTKACEPitchApplyEffects(RendererStream &stream, float *const *planes, UInt32 frames,
+                             YTKACEEffectSettings settings, double boost) {
+    if (frames == 0) return;
+    if (boost > 1.0) YTKACEPitchApplyGain(planes, stream.channels, frames, boost);
+    if (stream.effectsReady &&
+        !YTKACEPitchRunChain(stream.effects, planes, frames, stream.framesOut, settings)) {
+        stream.effectsReady = false;
+        YTKACEDebugLog(@"pitch", @"stream %p: effects failed, passed through", (void *)&stream);
+    }
+    stream.framesOut += frames;
+}
+
 // A unit that fails to render gives only silence and stops reading its queue,
 // which would then grow for good, so this format goes through untouched.
 bool YTKACEPitchUnitFailed(RendererStream &stream) {
@@ -852,7 +953,20 @@ bool YTKACEPitchProcessBuffer(RendererStream &stream, CMSampleBufferRef buffer, 
     *output = nullptr;
     UnfairLockGuard guard(&stream.lock);
     *generation = stream.generation.load();
-    if (std::fabs(semitones) < 0.001) {
+    // What the clipping guard left for us to multiply in; 1.0 when the
+    // renderer still carries the whole of YouTube Volume.
+    const double boost = YTKACEYouTubeVolumePCMBoost();
+    // One copy a buffer: the dials can't move halfway through one.
+    YTKACEEffectSettings settings = YTKACECurrentEffectSettings();
+    // The guard is only an effect while there is a boost here for it to hold
+    // down. At 100% the renderer still carries the whole level, so leaving it
+    // set would put every renderer through a decode and a limiter without
+    // changing the sound. A boost always keeps it, so the gate below still
+    // lets the frames that carry one through.
+    if (boost <= 1.0) settings.safeBoost = NO;
+    const bool wantsPitch = std::fabs(semitones) >= 0.001;
+    const bool wantsEffects = YTKACEEffectSettingsActive(settings) ? true : false;
+    if (!wantsPitch && !wantsEffects) {
         stream.active = false;
         return false;
     }
@@ -869,9 +983,12 @@ bool YTKACEPitchProcessBuffer(RendererStream &stream, CMSampleBufferRef buffer, 
         return false;
     }
 
-    const double sampleRate = stream.processor.sampleRate();
+    // With no pitch to move the unit is never built, and the decoded audio goes
+    // out as it is: no queue, no hold-back, nothing to make up for.
+    const bool usePitch = wantsPitch && YTKACEPitchEnsureProcessor(stream);
+    const double sampleRate = stream.sampleRate;
     const int32_t timescale = YTKACEPitchTimescale(sampleRate);
-    const UInt32 channels = stream.processor.channels();
+    const UInt32 channels = stream.channels;
     const CMTime presentation = CMSampleBufferGetPresentationTimeStamp(buffer);
     // Where the first frame left after trimming plays.
     CMTime start = CMSampleBufferGetOutputPresentationTimeStamp(buffer);
@@ -889,14 +1006,22 @@ bool YTKACEPitchProcessBuffer(RendererStream &stream, CMSampleBufferRef buffer, 
             stream.active = false;
         }
     }
+    // Stepping in or out of the pitch unit moves the output by its latency, so
+    // the run starts over rather than carrying stamps made the other way.
+    if (stream.active && stream.usingPitch != usePitch) stream.active = false;
     const bool starting = !stream.active;
     if (starting || YTKACEPitchFlagAttachment(buffer, kCMSampleBufferAttachmentKey_ResetDecoderBeforeDecoding)) {
         AudioConverterReset(stream.converter);
     }
     if (starting) {
         stream.processor.reset();
+        // The reverb's tail belongs to the audio that came before.
+        [stream.effects reset];
         stream.segmentStart = start;
         stream.reanchors = 0;
+        stream.framesIn = 0;
+        stream.framesOut = 0;
+        stream.usingPitch = usePitch;
         stream.active = true;
     }
 
@@ -935,25 +1060,43 @@ bool YTKACEPitchProcessBuffer(RendererStream &stream, CMSampleBufferRef buffer, 
     // A decoder doesn't always give back exactly a buffer's length (priming,
     // trims), so the stamps follow the buffers rather than the count.
     if (!starting) {
-        const CMTime position = CMTimeAdd(stream.segmentStart,
-                                          CMTimeMake(stream.processor.framesIn(), timescale));
+        const CMTime position = CMTimeAdd(stream.segmentStart, CMTimeMake(stream.framesIn, timescale));
         const double drift = CMTimeGetSeconds(CMTimeSubtract(start, position));
         if (std::isfinite(drift) && std::fabs(drift) > YTKACEPitchJumpLimit) {
-            stream.segmentStart = CMTimeSubtract(start, CMTimeMake(stream.processor.framesIn(), timescale));
+            stream.segmentStart = CMTimeSubtract(start, CMTimeMake(stream.framesIn, timescale));
             if (stream.reanchors++ < 3) {
                 YTKACEDebugLog(@"pitch", @"stream %p: stamps moved %.1f ms", (void *)&stream, drift * 1000.0);
             }
         }
     }
+    stream.framesIn += (int64_t)keep;
+
+    // Nothing left after the trims: the buffer was still ours to take.
+    if (keep == 0) {
+        if (!usePitch) return true;
+        stream.processor.setSemitones(semitones);
+        return !YTKACEPitchUnitFailed(stream);
+    }
+    // The decoder only has planes once it has given frames back, so this is
+    // where the channel count is finally known to be real.
+    float *planes[YTKACEPitchMaxChannels] = {};
+    for (UInt32 channel = 0; channel < channels; channel++) {
+        planes[channel] = stream.decoded[channel].data() + front;
+    }
+    // Taking the middle out has to come before the pitch unit: a phase vocoder
+    // makes no promise to keep the channels in step, and what is cancelled is
+    // exactly what the two have in common.
+    if (settings.vocalReduce > 0.5) {
+        YTKACEApplyVocalReduce(planes, (UInt32)keep, channels, settings.vocalReduce, sampleRate);
+    }
+
+    if (!usePitch) {
+        YTKACEPitchApplyEffects(stream, planes, (UInt32)keep, settings, boost);
+        return YTKACEPitchFinishBuffer(stream, planes, 0, (UInt32)keep, start, output);
+    }
 
     stream.processor.setSemitones(semitones);
-    if (keep > 0) {
-        float *planes[YTKACEPitchMaxChannels] = {};
-        for (UInt32 channel = 0; channel < channels; channel++) {
-            planes[channel] = stream.decoded[channel].data() + front;
-        }
-        stream.processor.push(planes, (UInt32)keep);
-    }
+    stream.processor.push(planes, (UInt32)keep);
     // The first push of a segment renders too, to prime the unit.
     if (YTKACEPitchUnitFailed(stream)) return false;
 
@@ -978,20 +1121,12 @@ bool YTKACEPitchProcessBuffer(RendererStream &stream, CMSampleBufferRef buffer, 
     const UInt32 skip = first < 0 ? (UInt32)std::min<int64_t>(-first, made) : 0u;
     if (skip >= made) return true;
     const CMTime time = CMTimeAdd(stream.segmentStart, CMTimeMake(first + skip, timescale));
-    const OSStatus bufferStatus = YTKACEPitchMakeSampleBuffer(stream, rendered, skip, made - skip, time, output);
-    if (bufferStatus != noErr || *output == nullptr) {
-        if (*output != nullptr) {
-            CFRelease(*output);
-            *output = nullptr;
-        }
-        if (!stream.loggedOutputError) {
-            stream.loggedOutputError = true;
-            YTKACEDebugLog(@"pitch", @"stream %p: PCM buffer failed (%d)", (void *)&stream, (int)bufferStatus);
-        }
-        stream.active = false;
-        return false;
-    }
-    return true;
+    // Only the frames that are kept go through the effects: the warm-up ones
+    // are thrown away, and the spin would count them as time that played.
+    float *emitted[YTKACEPitchMaxChannels] = {};
+    for (UInt32 channel = 0; channel < channels; channel++) emitted[channel] = rendered[channel] + skip;
+    YTKACEPitchApplyEffects(stream, emitted, made - skip, settings, boost);
+    return YTKACEPitchFinishBuffer(stream, emitted, 0, made - skip, time, output);
 }
 
 // A flush: nothing queued so far may come out after it.
@@ -1001,6 +1136,8 @@ void YTKACEPitchResetStream(RendererStream &stream) {
     stream.active = false;
     if (stream.converter != nullptr) AudioConverterReset(stream.converter);
     stream.processor.reset();
+    // The reverb's tail is part of what was flushed away.
+    [stream.effects reset];
 }
 
 #pragma mark - AVPlayer item tap
@@ -1012,8 +1149,19 @@ struct TapShared {
 struct TapStorage {
     std::shared_ptr<TapShared> shared;
     std::unique_ptr<PitchProcessor> processor;
+    // Built in -prepare, because the tap runs on the audio thread and must not
+    // make units there. Null or not ready means the effects are skipped.
+    YTKACEEffectChain *effects = nil;
+    bool effectsReady = false;
+    double sampleRate = 0.0;
+    UInt32 channels = 0;
+    // How many frames this run has handed back, for the spin.
+    int64_t framesOut = 0;
     CMTime lastEnd = kCMTimeInvalid;
     bool active = false;
+    // Whether this run goes through the pitch unit; switching adds or drops
+    // the cushion, so the run starts over.
+    bool usingPitch = false;
 };
 
 void YTKACEPitchTapInit(MTAudioProcessingTapRef tap, void *clientInfo, void **tapStorageOut) {
@@ -1032,7 +1180,13 @@ void YTKACEPitchTapPrepare(MTAudioProcessingTapRef tap, CMItemCount maxFrames,
     TapStorage *storage = static_cast<TapStorage *>(MTAudioProcessingTapGetStorage(tap));
     if (storage == nullptr || format == nullptr) return;
     storage->processor.reset();
+    storage->effects = nil;
+    storage->effectsReady = false;
+    storage->sampleRate = 0.0;
+    storage->channels = 0;
+    storage->framesOut = 0;
     storage->active = false;
+    storage->usingPitch = false;
     storage->lastEnd = kCMTimeInvalid;
     const bool planarFloat = format->mFormatID == kAudioFormatLinearPCM &&
         (format->mFormatFlags & kAudioFormatFlagIsFloat) != 0 &&
@@ -1045,17 +1199,25 @@ void YTKACEPitchTapPrepare(MTAudioProcessingTapRef tap, CMItemCount maxFrames,
                        (unsigned)format->mBitsPerChannel, (unsigned)format->mChannelsPerFrame);
         return;
     }
+    storage->sampleRate = format->mSampleRate;
+    storage->channels = format->mChannelsPerFrame;
+    // The effects come first because they work with or without the pitch unit.
+    storage->effects = [YTKACEEffectChain new];
+    storage->effectsReady = [storage->effects prepareWithSampleRate:storage->sampleRate
+                                                           channels:storage->channels] ? true : false;
     std::unique_ptr<PitchProcessor> processor = std::make_unique<PitchProcessor>();
     processor->setSemitones(storage->shared ? storage->shared->semitones.load(std::memory_order_relaxed) : 0.0);
     const size_t reserve = (size_t)std::max<CMItemCount>(maxFrames, 0) * 4 + YTKACEPitchTapCushion;
     const OSStatus status = processor->setUp(format->mSampleRate, format->mChannelsPerFrame,
                                              YTKACEPitchTapCushion, reserve);
     if (status != noErr) {
+        // The effects can still run: only the pitch is lost.
         YTKACEDebugLog(@"pitch", @"tap: pitch unit failed (%d)", (int)status);
         return;
     }
-    YTKACEDebugLog(@"pitch", @"tap: %.0f Hz, %u ch, latency %.1f ms", format->mSampleRate,
-                   (unsigned)format->mChannelsPerFrame, processor->latency() * 1000.0);
+    YTKACEDebugLog(@"pitch", @"tap: %.0f Hz, %u ch, latency %.1f ms, effects %d", format->mSampleRate,
+                   (unsigned)format->mChannelsPerFrame, processor->latency() * 1000.0,
+                   storage->effectsReady ? 1 : 0);
     storage->processor = std::move(processor);
 }
 
@@ -1063,7 +1225,10 @@ void YTKACEPitchTapUnprepare(MTAudioProcessingTapRef tap) {
     TapStorage *storage = static_cast<TapStorage *>(MTAudioProcessingTapGetStorage(tap));
     if (storage == nullptr) return;
     storage->processor.reset();
+    storage->effects = nil;
+    storage->effectsReady = false;
     storage->active = false;
+    storage->usingPitch = false;
 }
 
 void YTKACEPitchTapProcess(MTAudioProcessingTapRef tap,
@@ -1080,8 +1245,7 @@ void YTKACEPitchTapProcess(MTAudioProcessingTapRef tap,
         return;
     }
     TapStorage *storage = static_cast<TapStorage *>(MTAudioProcessingTapGetStorage(tap));
-    if (storage == nullptr || !storage->processor || !storage->shared) return;
-    PitchProcessor &processor = *storage->processor;
+    if (storage == nullptr || !storage->shared || storage->channels == 0) return;
 
     // A seek shows as a new stream or a jump in the item's time. Away from 1x
     // the ranges after the speed effect may not line up exactly, so only a
@@ -1097,34 +1261,62 @@ void YTKACEPitchTapProcess(MTAudioProcessingTapRef tap,
         storage->lastEnd = kCMTimeInvalid;
     }
 
+    // One copy a buffer, as on YouTube's side.
+    YTKACEEffectSettings settings = YTKACECurrentEffectSettings();
+    // Nothing multiplies a boost into a tap's samples, and the item's own
+    // volume is applied after the tap, so a limiter here would hold down
+    // nothing the guard is for. Clearing it keeps the guard on its own from
+    // running the chain over every item.
+    settings.safeBoost = NO;
     const double semitones = storage->shared->semitones.load(std::memory_order_relaxed);
-    if (std::fabs(semitones) < 0.001) {
+    // Everything here hands back as many frames as it got, so the effects need
+    // no pitch unit to lean on and run with the pitch at 0 just as well.
+    const bool usePitch = std::fabs(semitones) >= 0.001 && storage->processor != nullptr;
+    const bool useEffects = YTKACEEffectSettingsActive(settings) ? true : false;
+    if (!usePitch && !useEffects) {
         storage->active = false;
         return;
     }
     const CMItemCount frames = *numberFramesOut;
-    if (frames <= 0 || bufferList->mNumberBuffers != processor.channels()) return;
+    if (frames <= 0 || bufferList->mNumberBuffers != storage->channels) return;
     float *planes[YTKACEPitchMaxChannels] = {};
     for (UInt32 channel = 0; channel < bufferList->mNumberBuffers; channel++) {
         AudioBuffer &buffer = bufferList->mBuffers[channel];
         if (buffer.mData == nullptr || buffer.mDataByteSize < (size_t)frames * sizeof(float)) return;
         planes[channel] = static_cast<float *>(buffer.mData);
     }
-    if (restart || !storage->active) {
-        processor.reset();
+    if (restart || !storage->active || storage->usingPitch != usePitch) {
+        if (storage->processor) storage->processor->reset();
+        [storage->effects reset];
+        storage->framesOut = 0;
+        storage->usingPitch = usePitch;
         storage->active = true;
     }
-    processor.setSemitones(semitones);
-    processor.push(planes, (UInt32)frames);
-    processor.render(planes, (UInt32)frames, 0);
-    // A failing unit would only give silence: the item plays unshifted until
-    // it's prepared again.
-    const OSStatus error = processor.takeError();
-    if (error != noErr) {
-        YTKACEDebugLog(@"pitch", @"tap: pitch unit render failed (%d), passed through", (int)error);
-        storage->processor.reset();
-        storage->active = false;
+    // Before the pitch unit, for the same reason as on YouTube's side.
+    if (settings.vocalReduce > 0.5) {
+        YTKACEApplyVocalReduce(planes, (UInt32)frames, storage->channels, settings.vocalReduce,
+                               storage->sampleRate);
     }
+    if (usePitch) {
+        PitchProcessor &processor = *storage->processor;
+        processor.setSemitones(semitones);
+        processor.push(planes, (UInt32)frames);
+        processor.render(planes, (UInt32)frames, 0);
+        // A failing unit would only give silence: the item plays unshifted
+        // until it's prepared again.
+        const OSStatus error = processor.takeError();
+        if (error != noErr) {
+            YTKACEDebugLog(@"pitch", @"tap: pitch unit render failed (%d), passed through", (int)error);
+            storage->processor.reset();
+            storage->active = false;
+        }
+    }
+    if (storage->effectsReady &&
+        !YTKACEPitchRunChain(storage->effects, planes, (UInt32)frames, storage->framesOut, settings)) {
+        storage->effectsReady = false;
+        YTKACEDebugLog(@"pitch", @"tap: effects failed, passed through");
+    }
+    storage->framesOut += frames;
 }
 
 }  // namespace
@@ -1189,6 +1381,9 @@ static const void *YTKACEPitchItemKey = &YTKACEPitchItemKey;
 static std::atomic<double> YTKACEYouTubePitchAmount{0.0};
 static std::atomic<bool> YTKACEFollowsSpeedApplied{false};
 static NSUInteger YTKACEPitchRequeueGeneration;
+// What the audio already queued was made with, so only a change that the ear
+// would notice costs a requeue. Main queue only.
+static YTKACEEffectSettings YTKACEPitchQueuedEffects;
 
 static IMP OriginalCreateRenderer;
 static IMP OriginalRendererEnqueue;
@@ -1245,7 +1440,9 @@ static NSArray *YTKACEPitchTracked(NSHashTable *table) {
 double YTKACEClampPitch(double semitones) {
     if (std::isnan(semitones)) return 0.0;
     const double clamped = std::min(12.0, std::max(-12.0, semitones));
-    const double stepped = std::round(clamped * 2.0) / 2.0;
+    // Tenths, which is what the ruler in the pitch sheet moves in; a coarser
+    // step would quietly pull the finger's value to somewhere it never stopped.
+    const double stepped = std::round(clamped * 10.0) / 10.0;
     return stepped == 0.0 ? 0.0 : stepped;
 }
 
@@ -1278,6 +1475,7 @@ static void YTKACEPitchLoadPreferences(void) {
     dispatch_once(&onceToken, ^{
         YTKACEYouTubePitchAmount.store(YTKACEStoredYouTubePitch());
         YTKACEFollowsSpeedApplied.store(YTKACEStoredFollowsSpeed());
+        YTKACEPitchQueuedEffects = YTKACECurrentEffectSettings();
     });
 }
 
@@ -1315,6 +1513,10 @@ static void YTKACEPitchScheduleRequeue(void) {
                    dispatch_get_main_queue(), ^{
         if (generation == YTKACEPitchRequeueGeneration) YTKACEPitchRequeueYouTubeAudio();
     });
+}
+
+void YTKACEPitchRequeueAudioSoon(void) {
+    YTKACEPitchOnMain(^{ YTKACEPitchScheduleRequeue(); });
 }
 
 static AVAudioTimePitchAlgorithm YTKACEPitchAlgorithm(BOOL follows) {
@@ -1451,15 +1653,19 @@ void YTKACEApplyPitchToPlayerItem(AVPlayerItem *item, double semitones) {
     if (![item isKindOfClass:AVPlayerItem.class]) return;
     const double amount = YTKACEClampPitch(semitones);
     const BOOL follows = YTKACEPitchFollowsSpeed();
+    // The effects run in the same tap as the pitch (YTKACEPitchTapProcess), so
+    // an item needs one even with the pitch at 0; with everything off no item
+    // is tapped and the sound takes the path it always did.
+    const BOOL wantsEffects = YTKACEEffectsActive();
     // Tracked even when left alone, so switching follows speed on reaches it.
     YTKACEPitchTrack(YTKACEPitchItems(), item);
     YTKACEPitchItemContext *context = nil;
     BOOL attach = NO;
     @synchronized (YTKACEPitchItems()) {
         context = objc_getAssociatedObject(item, YTKACEPitchItemKey);
-        // No tap until there's a pitch to apply; once there, it stays and
-        // only its amount changes.
-        if (context == nil && std::fabs(amount) >= 0.001) {
+        // No tap until there's something to do; once there, it stays and only
+        // its amount changes.
+        if (context == nil && (std::fabs(amount) >= 0.001 || wantsEffects)) {
             context = [YTKACEPitchItemContext new];
             objc_setAssociatedObject(item, YTKACEPitchItemKey, context, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             attach = YES;
@@ -1569,6 +1775,23 @@ void YTKACEInstallPitchHooks(void) {
                              queue:nil
                         usingBlock:^(NSNotification *note) {
             YTKACEPitchResetRenderer(note.object);
+        }];
+        // An effect changes the sound just as a pitch does, so the seconds of
+        // audio the renderer already holds have to be made again. Dragging a
+        // dial comes through as a run of changes: the same wait as a pitch step
+        // keeps that to one seek, and a change the ear wouldn't notice (a
+        // dial that came back to where it was) to none.
+        [center addObserverForName:YTKACEEffectsDidChangeNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(NSNotification *note) {
+            (void)note;
+            YTKACEPitchOnMain(^{
+                const YTKACEEffectSettings settings = YTKACECurrentEffectSettings();
+                if (!YTKACEEffectSettingsDiffer(settings, YTKACEPitchQueuedEffects)) return;
+                YTKACEPitchQueuedEffects = settings;
+                YTKACEPitchScheduleRequeue();
+            });
         }];
         // Settings write the keys directly.
         [center addObserverForName:YTKACEPreferencesDidChangeNotification
