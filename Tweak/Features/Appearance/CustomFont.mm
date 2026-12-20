@@ -102,25 +102,67 @@ static BOOL YTKACEFontReplaceable(UIFont *font) {
     NSString *family = font.familyName;
     if (family.length == 0 || [family isEqualToString:YTKACEFontFamily]) return NO;
     if ([family rangeOfString:@"Mono"].location != NSNotFound) return NO;
+    if ([family rangeOfString:@"Emoji"].location != NSNotFound) return NO;
     if ([family hasPrefix:@"."] || [font.fontName hasPrefix:@"."]) return YES;
-    // YouTube's own text faces. Shorts editor fonts are left alone.
-    for (NSString *prefix in @[@"YouTube Sans", @"YT Sans", @"Google Sans", @"Helvetica"]) {
+    // YouTube's own text faces. "YouTube" covers Sans and Marquee, the
+    // variable font video titles and headlines are drawn in. Shorts editor
+    // fonts are left alone.
+    for (NSString *prefix in @[@"YouTube", @"YT Sans", @"YTSans", @"Google Sans", @"Helvetica"]) {
         if ([family hasPrefix:prefix]) return YES;
     }
     return NO;
 }
 
+// A variable font (YouTube Marquee) carries its weight in the 'wght' axis,
+// and every weight of it shares one name, so the axes have to be read.
+static NSDictionary *YTKACEFontVariation(UIFontDescriptor *descriptor) {
+    id variation = descriptor.fontAttributes[(__bridge NSString *)kCTFontVariationAttribute];
+    return [variation isKindOfClass:NSDictionary.class] ? (NSDictionary *)variation : nil;
+}
+
+// 100...900 as in CSS, on UIFont's -0.8...0.8 scale.
+static double YTKACEWeightFromCSS(double css) {
+    static const double steps[] = {100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0, 900.0};
+    static const double weights[] = {-0.8, -0.6, -0.4, 0.0, 0.23, 0.3, 0.4, 0.56, 0.62};
+    const size_t count = sizeof(steps) / sizeof(steps[0]);
+    if (css <= steps[0]) return weights[0];
+    for (size_t index = 1; index < count; index++) {
+        if (css > steps[index]) continue;
+        double position = (css - steps[index - 1]) / (steps[index] - steps[index - 1]);
+        return weights[index - 1] + position * (weights[index] - weights[index - 1]);
+    }
+    return weights[count - 1];
+}
+
+static double YTKACEVariationWeight(NSDictionary *variation) {
+    // 'wght', the OpenType weight axis.
+    const unsigned int axis = 0x77676874;
+    for (id key in variation) {
+        if (![key respondsToSelector:@selector(unsignedIntValue)]) continue;
+        if ([key unsignedIntValue] != axis) continue;
+        double css = [variation[key] doubleValue];
+        return css >= 1.0 ? YTKACEWeightFromCSS(css) : 0.0;
+    }
+    return 0.0;
+}
+
 static UIFont *YTKACEBuildFont(UIFont *font) {
     UIFontDescriptor *descriptor = font.fontDescriptor;
     id features = descriptor.fontAttributes[UIFontDescriptorFeatureSettingsAttribute];
-    NSString *key = [NSString stringWithFormat:@"%@|%.3f|%lu", font.fontName,
-                     font.pointSize, (unsigned long)[[features description] hash]];
+    NSDictionary *traits = [descriptor objectForKey:UIFontDescriptorTraitsAttribute];
+    NSDictionary *variation = YTKACEFontVariation(descriptor);
+    double weight = [traits[UIFontWeightTrait] doubleValue];
+    if (fabs(weight) < 0.001 && variation != nil) weight = YTKACEVariationWeight(variation);
+    // The name alone isn't enough: a variable font keeps one name for every
+    // weight and width, so a bold title would be served the first face made.
+    NSString *key = [NSString stringWithFormat:@"%@|%.3f|%lu|%.3f|%lu|%lu", font.fontName,
+                     font.pointSize, (unsigned long)[[features description] hash], weight,
+                     (unsigned long)descriptor.symbolicTraits,
+                     (unsigned long)[[variation description] hash]];
     UIFont *cached = [YTKACEFontCache objectForKey:key];
     if (cached != nil) return cached;
     UIFont *result = font;
     if (YTKACEFontReplaceable(font)) {
-        NSDictionary *traits = [descriptor objectForKey:UIFontDescriptorTraitsAttribute];
-        double weight = [traits[UIFontWeightTrait] doubleValue];
         BOOL italic = (descriptor.symbolicTraits & UIFontDescriptorTraitItalic) != 0;
         NSString *name = YTKACEClosestFace(weight, italic);
         UIFont *custom = name == nil ? nil
