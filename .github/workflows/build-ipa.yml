@@ -4,12 +4,15 @@ on:
   # Pushing a tag named ipa-... builds with the defaults below.
   push:
     tags: ["ipa-*"]
+  # The decrypted 21.47.6 on Dropbox was deleted (2026-12-20); until a new one
+  # is uploaded, the base is the 12/13 YTPRO build: sideload-repack.sh replaces
+  # everything YTPRO added, so injecting into it again is safe.
   workflow_dispatch:
     inputs:
       ipa_url:
         description: YouTube IPA URL (iOS 17+ base, 21.47.6)
         required: true
-        default: "https://www.dropbox.com/scl/fi/0pa15ymo1crqoh37ua14v/com.google.ios.youtube-21.47.6-eeveedecrypter.ipa?rlkey=q66okvz57iox2harvkra17cij&st=kj9fensp&dl=1"
+        default: "https://ak1520r-filenow-100.filenowsv.com/files/20261213-2026_dc36d82ce4f9aa396c9bfba1b3e843dc.ipa"
         type: string
       ipa_url_ios17:
         description: Optional second YouTube IPA URL (iOS 16 base, 21.33.6). Leave empty to build one IPA.
@@ -62,7 +65,7 @@ jobs:
       - name: Collect IPA bases
         id: targets
         env:
-          IPA_URL: ${{ inputs.ipa_url || 'https://www.dropbox.com/scl/fi/0pa15ymo1crqoh37ua14v/com.google.ios.youtube-21.47.6-eeveedecrypter.ipa?rlkey=q66okvz57iox2harvkra17cij&st=kj9fensp&dl=1' }}
+          IPA_URL: ${{ inputs.ipa_url || 'https://ak1520r-filenow-100.filenowsv.com/files/20261213-2026_dc36d82ce4f9aa396c9bfba1b3e843dc.ipa' }}
           IPA_URL_IOS17: ${{ inputs.ipa_url_ios17 }}
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
