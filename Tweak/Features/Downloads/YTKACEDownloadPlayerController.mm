@@ -8,6 +8,8 @@
 #import "GlobalDownloadMiniPlayer.h"
 #import "DownloadLog.h"
 #import "../SponsorBlock/SponsorPreferences.h"
+#import "../Playback/PitchShift.h"
+#import "../Playback/PitchControls.h"
 #import "../../Settings/YTKACESettingsPages.h"
 #import "../../UI/Assets.h"
 #import "../../UI/OverlayButtonHost.h"
@@ -158,7 +160,18 @@ static NSArray<YTKACESubtitleCue *> *YTKACEReadSubtitles(NSURL *mediaURL) {
 @property(nonatomic, copy, nullable) NSString *nowPlayingChannel;
 @property(nonatomic, strong, nullable) MPMediaItemArtwork *nowPlayingArtwork;
 @property(nonatomic, assign) NSUInteger artworkGeneration;
+// What the item last got, so the same pitch isn't applied to it twice.
+@property(nonatomic, weak, nullable) AVPlayerItem *pitchItem;
+@property(nonatomic, assign) double pitchItemSemitones;
+@property(nonatomic, assign) BOOL pitchItemFollowsSpeed;
 @end
+
+double YTKACEStoredLibraryPitch(void) {
+    id value = YTKACEPreferenceObject(YTKACELibraryPitchKey);
+    double semitones = [value respondsToSelector:@selector(doubleValue)]
+        ? [value doubleValue] : 0.0;
+    return YTKACEClampPitch(semitones);
+}
 
 static void *YTKACEPlayerStateContext = &YTKACEPlayerStateContext;
 static void *YTKACEPlayerItemStatusContext = &YTKACEPlayerItemStatusContext;
@@ -194,6 +207,8 @@ static YTKACEDownloadPlaybackSession *YTKACESharedPlaybackSession;
     self.repeatEnabled = NO;
     double defaultRate = YTKACEStartPlaybackRate();
     self.playbackRate = defaultRate >= 0.25 ? (float)defaultRate : 1.0f;
+    // Read straight in: the setter would save it back and announce it.
+    _pitch = YTKACEStoredLibraryPitch();
     self.player.allowsExternalPlayback = YES;
     self.player.appliesMediaSelectionCriteriaAutomatically = NO;
     if (@available(iOS 15.0, *)) {
@@ -215,6 +230,14 @@ static YTKACEDownloadPlaybackSession *YTKACESharedPlaybackSession;
     [NSNotificationCenter.defaultCenter addObserver:self
         selector:@selector(itemFailedToPlayToEnd:)
         name:AVPlayerItemFailedToPlayToEndTimeNotification object:nil];
+    // Pitch follows speed can be switched in Settings or YouTube's player,
+    // and the saved pitch can change there too (a reset, a restore).
+    [NSNotificationCenter.defaultCenter addObserver:self
+        selector:@selector(pitchSettingsChanged:)
+        name:YTKACEPitchDidChangeNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
+        selector:@selector(preferencesChanged:)
+        name:YTKACEPreferencesDidChangeNotification object:nil];
     AVAudioSession *audioSession = AVAudioSession.sharedInstance;
     [NSNotificationCenter.defaultCenter addObserver:self
         selector:@selector(audioSessionInterrupted:)
@@ -828,8 +851,10 @@ static void YTKACEStoreCompleted(NSURL *URL, NSTimeInterval duration,
         [self rememberPosition];
         if (self.currentURL == nil) YTKACECloseYouTubeMiniplayer();
         self.currentURL = URL;
-        [self.player replaceCurrentItemWithPlayerItem:
-            [AVPlayerItem playerItemWithURL:URL]];
+        AVPlayerItem *item = [AVPlayerItem playerItemWithURL:URL];
+        // Set before the player gets the item, so it starts at the pitch.
+        [self applyPitchToItem:item];
+        [self.player replaceCurrentItemWithPlayerItem:item];
         [self loadSponsorSegmentsForURL:URL];
         NSTimeInterval resume = YTKACEStoredResume(URL);
         if (resume > 0.0) {
@@ -1004,6 +1029,65 @@ static void YTKACEStoreCompleted(NSURL *URL, NSTimeInterval duration,
     [self notifyChange];
 }
 
+- (void)setPitch:(double)pitch {
+    double semitones = YTKACEClampPitch(pitch);
+    BOOL changed = fabs(semitones - _pitch) >= 0.001;
+    _pitch = semitones;
+    YTKACESetPreferenceObject(YTKACELibraryPitchKey, @(semitones));
+    [self applyPitchToItem:self.player.currentItem];
+    [self notifyChange];
+    if (changed) {
+        [NSNotificationCenter.defaultCenter
+            postNotificationName:YTKACEPitchDidChangeNotification object:self];
+    }
+}
+
+// The pitch, and whether it follows speed, go on the item; the same values
+// again leave it alone, since changing its sound can make it skip.
+- (void)applyPitchToItem:(AVPlayerItem *)item {
+    if (item == nil) return;
+    BOOL follows = YTKACEPitchFollowsSpeed();
+    double semitones = self.pitch;
+    BOOL fresh = item != self.pitchItem;
+    if (!fresh && fabs(self.pitchItemSemitones - semitones) < 0.001 &&
+        self.pitchItemFollowsSpeed == follows) {
+        return;
+    }
+    // Noted first, so a change announced from inside doesn't apply it again.
+    self.pitchItem = item;
+    self.pitchItemSemitones = semitones;
+    self.pitchItemFollowsSpeed = follows;
+    // A new file at the original pitch, without varispeed, plays as it
+    // always did.
+    if (fresh && fabs(semitones) < 0.001 && !follows) return;
+    YTKACEApplyPitchToPlayerItem(item, semitones);
+}
+
+// Picks up a saved pitch changed elsewhere, then brings the current item up
+// to date (pitch follows speed may have been switched).
+- (void)reloadPitch {
+    double stored = YTKACEStoredLibraryPitch();
+    BOOL changed = fabs(stored - _pitch) >= 0.001;
+    _pitch = stored;
+    [self applyPitchToItem:self.player.currentItem];
+    if (changed) [self notifyChange];
+}
+
+- (void)pitchSettingsChanged:(NSNotification *)notification {
+    // The session's own change is already on the item.
+    if (notification.object == self) return;
+    [self reloadPitch];
+}
+
+- (void)preferencesChanged:(NSNotification *)notification {
+    NSString *key = notification.userInfo[@"key"];
+    if (![key isKindOfClass:NSString.class]) return;
+    if ([key isEqualToString:YTKACELibraryPitchKey] ||
+        [key isEqualToString:YTKACEPitchFollowsSpeedKey]) {
+        [self reloadPitch];
+    }
+}
+
 - (void)seekBy:(NSTimeInterval)seconds {
     NSTimeInterval current = CMTimeGetSeconds(self.player.currentTime);
     NSTimeInterval duration = CMTimeGetSeconds(self.player.currentItem.duration);
@@ -1171,6 +1255,28 @@ static void YTKACEStoreCompleted(NSURL *URL, NSTimeInterval duration,
 }
 
 @end
+
+// The presets, plus the current pitch when it's between them (set in
+// Settings), so the check mark is always on a row. Titled like YouTube's
+// pitch sheet: "Original" for 0.
+void YTKACEPresentLibraryPitchMenu(UIViewController *presenter, UIView *sourceView,
+                                   YTKACEDownloadPlaybackSession *session,
+                                   dispatch_block_t changed) {
+    double current = session.pitch;
+    NSArray<NSNumber *> *choices = YTKACEPitchChoices(current);
+    NSMutableArray<NSString *> *titles = [NSMutableArray arrayWithCapacity:choices.count];
+    NSUInteger selected = 0;
+    for (NSUInteger index = 0; index < choices.count; index++) {
+        double value = choices[index].doubleValue;
+        [titles addObject:YTKACEPitchChoiceTitle(value)];
+        if (fabs(value - current) < 0.01) selected = index;
+    }
+    YTKACEPresentSelectionMenu(presenter, sourceView, YTKACELocalized(@"Pitch"), titles,
+        selected, ^(NSUInteger index) {
+            session.pitch = choices[index].doubleValue;
+            if (changed != nil) changed();
+        });
+}
 
 static NSHashTable<AVPictureInPictureController *> *YTKACEAllPiPControllers(void) {
     static NSHashTable *table;
@@ -1687,6 +1793,7 @@ static UIImage *YTKACEScrubberThumb(CGFloat diameter, UIColor *color) {
 @property(nonatomic, strong) UIView *optionsView;
 @property(nonatomic, strong) UIView *optionsCard;
 @property(nonatomic, strong) UILabel *speedDetail;
+@property(nonatomic, strong) UILabel *pitchDetail;
 @property(nonatomic, strong) UILabel *sleepDetail;
 @property(nonatomic, strong) UILabel *gesturesDetail;
 @property(nonatomic, strong) UILabel *autoplayDetail;
@@ -2116,6 +2223,8 @@ static BOOL YTKACECanForceOrientation(void) {
     [card addSubview:rows];
     [rows addArrangedSubview:[self optionRow:@"speedometer"
         title:YTKACELocalized(@"Playback Speed") selector:@selector(selectSpeed) detail:&_speedDetail]];
+    [rows addArrangedSubview:[self optionRow:@"music.note"
+        title:YTKACELocalized(@"Pitch") selector:@selector(selectPitch) detail:&_pitchDetail]];
     [rows addArrangedSubview:[self optionRow:@"moon.zzz.fill"
         title:YTKACELocalized(@"Sleep Timer") selector:@selector(selectSleepTimer) detail:&_sleepDetail]];
     [rows addArrangedSubview:[self optionRow:@"hand.draw"
@@ -2135,7 +2244,7 @@ static BOOL YTKACECanForceOrientation(void) {
         [card.centerYAnchor constraintEqualToAnchor:self.optionsView.centerYAnchor],
         [card.widthAnchor constraintLessThanOrEqualToConstant:520.0],
         [card.widthAnchor constraintEqualToAnchor:self.optionsView.widthAnchor multiplier:0.62],
-        [card.heightAnchor constraintEqualToConstant:390.0],
+        [card.heightAnchor constraintEqualToConstant:449.0],
         [rows.topAnchor constraintEqualToAnchor:card.topAnchor constant:18.0],
         [rows.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16.0],
         [rows.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16.0],
@@ -2262,6 +2371,7 @@ static BOOL YTKACECanForceOrientation(void) {
     self.captionButton.tintColor = self.captionIndex != 0
         ? UIColor.systemRedColor : UIColor.whiteColor;
     self.speedDetail.text = [NSString stringWithFormat:@"· %.2gx", self.session.playbackRate];
+    self.pitchDetail.text = [NSString stringWithFormat:@"· %@", YTKACEPitchLabel(self.session.pitch)];
     if (self.session.pauseAtEnd) {
         self.sleepDetail.text = YTKACELocalized(@"· End of track");
     } else if (self.session.sleepDate != nil) {
@@ -2608,6 +2718,11 @@ static BOOL YTKACECanForceOrientation(void) {
     NSArray<NSDictionary *> *actions = @[
         @{@"title": YTKACELocalized(@"Playback Speed"), @"subtitle": value(self.speedDetail),
           @"icon": icon(@"speedometer"), @"handler": ^{ [weakSelf selectSpeed]; }},
+        // YouTube's Pitch row has the same note. A nil icon in the literal
+        // would crash, so there's an empty one behind it.
+        @{@"title": YTKACELocalized(@"Pitch"), @"subtitle": value(self.pitchDetail),
+          @"icon": icon(@"music.note") ?: [UIImage new],
+          @"handler": ^{ [weakSelf selectPitch]; }},
         @{@"title": YTKACELocalized(@"Sleep Timer"), @"subtitle": value(self.sleepDetail),
           @"icon": icon(@"moon.zzz"), @"handler": ^{ [weakSelf selectSleepTimer]; }},
         @{@"title": YTKACELocalized(@"Gestures"), @"subtitle": value(self.gesturesDetail),
@@ -2661,6 +2776,12 @@ static BOOL YTKACECanForceOrientation(void) {
             self.session.playbackRate = speeds[index].floatValue;
             [self refreshControls];
         });
+}
+
+- (void)selectPitch {
+    YTKACEPresentLibraryPitchMenu(self, self.view, self.session, ^{
+        [self refreshControls];
+    });
 }
 
 - (void)selectSleepTimer {

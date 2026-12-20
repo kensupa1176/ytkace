@@ -19,6 +19,8 @@
 #import "../Features/SponsorBlock/DeArrow.h"
 #import "../Features/Appearance/BackgroundImage.h"
 #import "../Features/Appearance/CustomFont.h"
+#import "../Features/Playback/PitchShift.h"
+#import "../Features/Playback/PitchControls.h"
 #import "YTKACEShortsLayoutController.h"
 
 #import <objc/runtime.h>
@@ -1817,6 +1819,20 @@ static NSDictionary *YTKACESponsorBlockDefinition(void) {
     return YTKACEPageDefinition(@"sponsorblock", @"SponsorBlock", sections, titles);
 }
 
+// The pitch presets as a picker. The values go below 0, which the sliders
+// can't keep; a pitch set with the player's − and + is listed too.
+static NSDictionary *YTKACEPitchPicker(void) {
+    NSArray<NSNumber *> *values = YTKACEPitchChoices(YTKACEYouTubePitch());
+    NSMutableArray<NSString *> *titles = [NSMutableArray arrayWithCapacity:values.count];
+    for (NSNumber *value in values) {
+        [titles addObject:YTKACEPitchChoiceTitle(value.doubleValue)];
+    }
+    const NSUInteger original = [values indexOfObject:@0];
+    return YTKACEPickerDetail(@"Pitch", @"Raise or lower the sound in semitones. The speed stays the same.",
+                              YTKACEPitchSemitonesKey, titles, values,
+                              original == NSNotFound ? 0 : original);
+}
+
 static NSDictionary *YTKACEPlayerDefinition(void) {
     return YTKACEPageDefinition(@"player", @"Player", @[
         @[
@@ -1835,7 +1851,10 @@ static NSDictionary *YTKACEPlayerDefinition(void) {
             YTKACEPickerDetail(@"Speed Button Style",
                 @"Speed Menu shows the current speed and opens YouTube's speed menu with speeds up to 5x.",
                 @"YTKACE.Preference.Player.SpeedButtonStyle",
-                @[@"− / +", @"Speed Menu"], @[@0, @1], 0)
+                @[@"− / +", @"Speed Menu"], @[@0, @1], 0),
+            YTKACEToggleDetail(@"Pitch Button",
+                @"Add − and + buttons that change the pitch. Tap the number for presets, hold it to reset.",
+                YTKACEPitchButtonKey)
         ],
         @[
             YTKACEPicker(@"Default Playback Speed",
@@ -1855,6 +1874,12 @@ static NSDictionary *YTKACEPlayerDefinition(void) {
             YTKACEToggleDetail(@"Swipe to Change Speed",
                                @"While holding, swipe up or down to change the speed.",
                                @"YTKACE.Preference.Player.HoldSpeedSwipe")
+        ],
+        @[
+            YTKACEPitchPicker(),
+            YTKACEToggleDetail(@"Pitch Follows Speed",
+                               @"Faster speeds sound higher and slower ones lower, like sped-up songs.",
+                               YTKACEPitchFollowsSpeedKey)
         ],
         @[
             YTKACEToggleDetail(@"Background Audio",
@@ -1979,8 +2004,8 @@ static NSDictionary *YTKACEPlayerDefinition(void) {
             YTKACEColorDetail(@"Scrubber color", @"Not used with the Default style.",
                               @"YTKACE.Preference.Progress.ScrubberColor", @"#FF0000")
         ]
-    ], @[YTKACELocalized(@"BUTTONS"), YTKACELocalized(@"SPEED"), YTKACELocalized(@"PLAYBACK"),
-         YTKACELocalized(@"CONTROLS"), YTKACELocalized(@"PREVIOUS & NEXT"),
+    ], @[YTKACELocalized(@"BUTTONS"), YTKACELocalized(@"SPEED"), YTKACELocalized(@"PITCH"),
+         YTKACELocalized(@"PLAYBACK"), YTKACELocalized(@"CONTROLS"), YTKACELocalized(@"PREVIOUS & NEXT"),
          YTKACELocalized(@"HIDE FROM PLAYER"), YTKACELocalized(@"FULLSCREEN BAR"),
          YTKACELocalized(@"PROGRESS BAR")]);
 }
@@ -2628,6 +2653,10 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
                 @"Skip the language list and use the video's default audio.",
                 @"YTKACE.Preference.Downloads.DefaultAudio",
                 @[@"Ask", @"Default Track"], @[@0, @1], 0),
+            YTKACEPickerDetail(@"Download Pitch",
+                @"Same as Playback saves at the player's pitch. The download menu's Pitch row changes it for one download.",
+                YTKACEDownloadPitchKey,
+                @[@"Off", @"Same as Playback"], @[@0, @1], 0),
             YTKACEToggleDetail(@"Include Subtitles",
                                @"Embed captions into downloaded videos.",
                                @"YTKACE.Preference.Downloads.Subtitles"),

@@ -1,0 +1,35 @@
+#import <AVFoundation/AVFoundation.h>
+
+// Pitch: moves the sound up or down in semitones while the speed stays, for
+// YouTube's player and the library's. With "pitch follows speed" on, a faster
+// speed also sounds higher (varispeed), as sped-up songs do.
+
+FOUNDATION_EXPORT NSString *const YTKACEPitchButtonKey;        // BOOL, the − value + overlay buttons
+FOUNDATION_EXPORT NSString *const YTKACEPitchSemitonesKey;     // double, YouTube's pitch
+FOUNDATION_EXPORT NSString *const YTKACEPitchFollowsSpeedKey;  // BOOL, varispeed for YouTube and the library
+FOUNDATION_EXPORT NSString *const YTKACELibraryPitchKey;       // double, the downloaded-files player's pitch
+FOUNDATION_EXPORT NSString *const YTKACEDownloadPitchKey;      // NSInteger, 0 off, 1 same as playback
+// Posted on the main queue after YouTube's or the library's pitch, or the
+// follows-speed mode, changes.
+FOUNDATION_EXPORT NSString *const YTKACEPitchDidChangeNotification;
+
+// -12...+12, in steps of 0.5; anything else (NaN too) is brought into range.
+double YTKACEClampPitch(double semitones);
+// "+2", "−1.5" (U+2212 minus), "0".
+NSString *YTKACEPitchText(double semitones);
+// The choices offered in sheets, low to high, 0 included.
+NSArray<NSNumber *> *YTKACEPitchPresets(void);
+
+// YouTube's own player. Setting saves the value, applies it at once (the
+// audio already queued is replaced) and posts the notification.
+double YTKACEYouTubePitch(void);
+void YTKACESetYouTubePitch(double semitones);
+BOOL YTKACEPitchFollowsSpeed(void);
+void YTKACESetPitchFollowsSpeed(BOOL follows);
+void YTKACEInstallPitchHooks(void);
+
+// The tweak's own AVPlayer items (downloaded files, the PiP fallback). Shifts
+// the item's sound by `semitones`, and sets the varispeed algorithm while pitch
+// follows speed. Call it once the item exists; calling it again on the same
+// item just changes the amount.
+void YTKACEApplyPitchToPlayerItem(AVPlayerItem *item, double semitones);

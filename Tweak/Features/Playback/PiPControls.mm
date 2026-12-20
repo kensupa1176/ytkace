@@ -14,6 +14,7 @@
 #import <objc/runtime.h>
 #import "../Downloads/DownloadLog.h"
 #import "../../Runtime/Hooking.h"
+#import "PitchShift.h"
 
 // "PiP Only With Button": YouTube may ask for PiP by itself (leaving the app,
 // closing a video). Only a tap on the YTKACE PiP button opens a short window
@@ -383,6 +384,12 @@ double YTKACECurrentPlaybackRate(void);
     if (option != nil) {
         [self pauseYouTubePlayer];
         self.playerItem = [AVPlayerItem playerItemWithURL:option.URL];
+        // It carries on YouTube's video, so it keeps YouTube's pitch. At the
+        // original pitch without varispeed the item is left as it always was.
+        double pitch = YTKACEYouTubePitch();
+        if (fabs(pitch) >= 0.001 || YTKACEPitchFollowsSpeed()) {
+            YTKACEApplyPitchToPlayerItem(self.playerItem, pitch);
+        }
         self.player = [AVPlayer playerWithPlayerItem:self.playerItem];
         self.player.volume = 0.0;
         self.player.allowsExternalPlayback = YES;

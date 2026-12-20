@@ -31,6 +31,9 @@ extern NSNotificationName const YTKACELibraryFullPlayerWillHideNotification;
 @property(nonatomic, assign) BOOL repeatEnabled;
 @property(nonatomic, assign) BOOL pauseAtEnd;
 @property(nonatomic, assign) float playbackRate;
+// Semitones, −12...+12. Saved for the next launch and heard at once on the
+// file that's playing (the PiP window too, as it's the same player).
+@property(nonatomic, assign) double pitch;
 @property(nonatomic, copy, readonly) NSArray<NSDictionary<NSString *, id> *> *sponsorSegments;
 @property(nonatomic, copy, readonly, nullable) NSDictionary<NSString *, id> *promptedSegment;
 // The sleep timer belongs to the session, not to a player screen, so any
@@ -54,6 +57,16 @@ extern NSNotificationName const YTKACELibraryFullPlayerWillHideNotification;
 - (void)seekToTime:(NSTimeInterval)seconds;
 
 @end
+
+// The library's saved pitch, for players outside the session (the system
+// player).
+FOUNDATION_EXPORT double YTKACEStoredLibraryPitch(void);
+// The pitch choices for `session`, as a YouTube sheet. `changed` runs after
+// one is picked.
+FOUNDATION_EXPORT void YTKACEPresentLibraryPitchMenu(UIViewController *presenter,
+                                                     UIView *sourceView,
+                                                     YTKACEDownloadPlaybackSession *session,
+                                                     dispatch_block_t _Nullable changed);
 
 @interface YTKACELibraryPiP : NSObject
 

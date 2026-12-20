@@ -3,6 +3,7 @@
 #import "YTKACEDownloadPlayerController.h"
 #import "MediaArtwork.h"
 #import "DownloadSponsor.h"
+#import "../Playback/PitchControls.h"
 #import "../../Settings/YTKACESettingsPages.h"
 #import "../../Runtime/Preferences.h"
 #import "../../Runtime/Localization.h"
@@ -170,6 +171,7 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
 @property(nonatomic, strong) UIView *optionsView;
 @property(nonatomic, strong) UIView *optionsCard;
 @property(nonatomic, strong) UILabel *speedDetail;
+@property(nonatomic, strong) UILabel *pitchDetail;
 @property(nonatomic, strong) UILabel *sleepDetail;
 @property(nonatomic, strong) UILabel *autoplayDetail;
 @property(nonatomic, strong) id timeObserver;
@@ -742,15 +744,19 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
     rows.distribution = UIStackViewDistributionFillEqually;
     rows.translatesAutoresizingMaskIntoConstraints = NO;
     UILabel *speedDetail = nil;
+    UILabel *pitchDetail = nil;
     UILabel *sleepDetail = nil;
     UILabel *autoplayDetail = nil;
     [rows addArrangedSubview:[self optionRow:@"speedometer"
         title:@"Playback Speed" detail:&speedDetail action:@selector(selectSpeed)]];
+    [rows addArrangedSubview:[self optionRow:@"music.note"
+        title:@"Pitch" detail:&pitchDetail action:@selector(selectPitch)]];
     [rows addArrangedSubview:[self optionRow:@"moon.zzz.fill"
         title:@"Sleep Timer" detail:&sleepDetail action:@selector(selectSleep)]];
     [rows addArrangedSubview:[self optionRow:@"forward.end.fill"
         title:@"AutoPlay" detail:&autoplayDetail action:@selector(toggleAutoplay)]];
     self.speedDetail = speedDetail;
+    self.pitchDetail = pitchDetail;
     self.sleepDetail = sleepDetail;
     self.autoplayDetail = autoplayDetail;
     [rows addArrangedSubview:[self optionRow:@"list.bullet"
@@ -767,7 +773,8 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
         [self.optionsCard.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:7.0],
         [self.optionsCard.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-7.0],
         [self.optionsCard.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-7.0],
-        [self.optionsCard.heightAnchor constraintEqualToConstant:286.0],
+        // The grabber, then six rows of about 52pt.
+        [self.optionsCard.heightAnchor constraintEqualToConstant:338.0],
         [handle.topAnchor constraintEqualToAnchor:self.optionsCard.topAnchor constant:2.0],
         [handle.centerXAnchor constraintEqualToAnchor:self.optionsCard.centerXAnchor],
         [handle.heightAnchor constraintEqualToConstant:20.0],
@@ -818,6 +825,8 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
         ? YTKACELocalized(@"Repeat On") : YTKACELocalized(@"Repeat");
     self.speedDetail.text = [NSString stringWithFormat:@"· %.2gx",
         self.session.playbackRate];
+    self.pitchDetail.text = [NSString stringWithFormat:@"· %@",
+        YTKACEPitchLabel(self.session.pitch)];
     if (self.session.pauseAtEnd) {
         self.sleepDetail.text = YTKACELocalized(@"· End of track");
     } else if (self.session.sleepDate != nil) {
@@ -1097,6 +1106,12 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
             self.session.playbackRate = speeds[index].floatValue;
             [self refresh];
         });
+}
+
+- (void)selectPitch {
+    YTKACEPresentLibraryPitchMenu(self, self.optionsCard, self.session, ^{
+        [self refresh];
+    });
 }
 
 - (void)selectSleep {

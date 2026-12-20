@@ -3,6 +3,8 @@
 #import "Features/Downloads/DownloadLog.h"
 #import "Features/SponsorBlock/DeArrow.h"
 #import "Features/Playback/YouTubeVolume.h"
+#import "Features/Playback/PitchShift.h"
+#import "Features/Playback/PitchControls.h"
 #import "Runtime/Preferences.h"
 
 #import <UIKit/UIKit.h>
@@ -78,6 +80,8 @@ static void YTKACEInstallModules(void) {
     YTKACEInstallNavigationBehaviorHooks();
     YTKACEInstallPlayerGestureHooks();
     YTKACEInstallYouTubeVolumeHooks();
+    YTKACEInstallPitchHooks();
+    YTKACEInstallPitchControls();
     YTKACEInstallOverlayVisibilityHooks();
     YTKACEInstallContentVisibilityHooks();
     YTKACEInstallNavigationVisibilityHooks();

@@ -210,7 +210,7 @@ static BOOL YTKACESpeedChipIsMenu(void) {
 @property(nonatomic, strong) UIImageView *minus;
 @property(nonatomic, strong) UIImageView *plus;
 @property(nonatomic, assign) BOOL inTray;
-// In the left column speed stands up: + 1x - from the top.
+// In the left column speed and pitch stand up: + 1x - from the top.
 @property(nonatomic, assign) BOOL vertical;
 - (void)refreshContent;
 - (CGFloat)chipWidth;
@@ -231,9 +231,10 @@ static BOOL YTKACESpeedChipIsMenu(void) {
     self.accessibilityLabel = self.title;
     NSString *text = button[@"text"];
     UIImage *image = YTKACEChipImage(self.identifier);
-    if ([self.identifier isEqualToString:@"speed"]) {
+    const BOOL pitch = [self.identifier isEqualToString:@"pitch"];
+    if ([self.identifier isEqualToString:@"speed"] || pitch) {
         self.label = [UILabel new];
-        self.label.text = @"1x";
+        self.label.text = pitch ? @"0" : @"1x";
         self.minus = YTKACEChipImageView(YTKACESpeedButtonImage(NO));
         self.plus = YTKACEChipImageView(YTKACESpeedButtonImage(YES));
         [self addSubview:self.minus];
@@ -253,9 +254,11 @@ static BOOL YTKACESpeedChipIsMenu(void) {
     return self;
 }
 
-// The speed button is one "1x" button, or minus, speed and plus.
+// The speed button is one "1x" button, or minus, speed and plus. Pitch is
+// always minus, "0" and plus.
 - (void)refreshContent {
-    const BOOL split = self.minus != nil && !YTKACESpeedChipIsMenu();
+    const BOOL split = self.minus != nil &&
+        ([self.identifier isEqualToString:@"pitch"] || !YTKACESpeedChipIsMenu());
     self.minus.hidden = !split;
     self.plus.hidden = !split;
     [self setNeedsLayout];

@@ -28,6 +28,18 @@ FOUNDATION_EXPORT void YTKACEFFmpegCancelConversion(NSString *identifier);
             startTime:(NSTimeInterval)startTime
               endTime:(NSTimeInterval)endTime
            completion:(YTKACEFFmpegCompletion)completion;
+// Pitch and speed: the video is copied and cut as above, with audio that's
+// already cut and processed (audioPrecut keeps it whole). A videoSpeed other
+// than 1 divides the video's times by it, so it plays faster or slower with
+// the audio without re-encoding.
++ (void)remuxVideoURL:(NSURL *)videoURL
+             audioURL:(NSURL *)audioURL
+            outputURL:(NSURL *)outputURL
+            startTime:(NSTimeInterval)startTime
+              endTime:(NSTimeInterval)endTime
+          audioPrecut:(BOOL)audioPrecut
+           videoSpeed:(double)videoSpeed
+           completion:(YTKACEFFmpegCompletion)completion;
 + (void)normalizeMediaURL:(NSURL *)mediaURL
                 outputURL:(NSURL *)outputURL
                completion:(YTKACEFFmpegCompletion)completion;

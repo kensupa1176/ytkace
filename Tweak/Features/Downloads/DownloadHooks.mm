@@ -1,4 +1,5 @@
 #import "../Interface/AiSList.h"
+#import "../Playback/PitchControls.h"
 #import "DownloadCoordinator.h"
 #import "DownloadLog.h"
 #import "SABRDownloader.h"
@@ -1007,6 +1008,8 @@ static id YTKACEActionsForRenderersLog(id receiver, SEL selector, id renderers,
         receiver, selector, renderers, view, entry, log, responder);
     YTKACERouteSpeedMenuItem(renderers, actions, view, responder);
     YTKACEQueueWrapMenuActions(renderers, actions);
+    // After the two above, which pair renderers with actions by position.
+    actions = YTKACEPitchAppendMenuAction(renderers, actions, view);
     return YTKACEAiSListAppendMenuAction(allRenderers, actions);
 }
 

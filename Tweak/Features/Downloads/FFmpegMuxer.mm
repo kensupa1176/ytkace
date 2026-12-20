@@ -57,15 +57,17 @@ static int YTKACEReadPacket(AVFormatContext *context, int streamIndex,
     return result;
 }
 
-static int64_t YTKACEPacketTime(AVPacket *packet, AVStream *stream) {
+// Times are read in `timeBase`: the stream's own, or a scaled one for a
+// sped-up video (see YTKACERemux).
+static int64_t YTKACEPacketTime(AVPacket *packet, AVRational timeBase) {
     int64_t value = packet->dts != AV_NOPTS_VALUE ? packet->dts : packet->pts;
     return value == AV_NOPTS_VALUE ? INT64_MAX :
-        av_rescale_q(value, stream->time_base, AV_TIME_BASE_Q);
+        av_rescale_q(value, timeBase, AV_TIME_BASE_Q);
 }
 
 static int YTKACEWritePacket(AVFormatContext *output, AVPacket *packet,
-                             AVStream *inputStream, AVStream *outputStream) {
-    av_packet_rescale_ts(packet, inputStream->time_base, outputStream->time_base);
+                             AVRational inputTimeBase, AVStream *outputStream) {
+    av_packet_rescale_ts(packet, inputTimeBase, outputStream->time_base);
     packet->stream_index = outputStream->index;
     packet->pos = -1;
     int result = av_interleaved_write_frame(output, packet);
@@ -175,9 +177,13 @@ static int YTKACEReadCutPacket(AVFormatContext *context, int streamIndex, BOOL v
     return result;
 }
 
+// audioPrecut: the audio was cut to the range already, so only the video is.
+// videoSpeed: the video's times are divided by it (still copied, not
+// re-encoded), for audio that was sped up or slowed down to match.
 static NSError *YTKACERemux(NSURL *videoURL, NSURL *audioURL,
                             NSURL *outputURL, NSTimeInterval rangeStart,
-                            NSTimeInterval rangeEnd) {
+                            NSTimeInterval rangeEnd, BOOL audioPrecut,
+                            double videoSpeed) {
     AVFormatContext *video = NULL;
     AVFormatContext *audio = NULL;
     AVFormatContext *output = NULL;
@@ -193,7 +199,11 @@ static NSError *YTKACERemux(NSURL *videoURL, NSURL *audioURL,
     BOOL hasVideo = NO;
     BOOL hasAudio = NO;
     YTKACECut videoCut = YTKACEMakeCut(rangeStart, rangeEnd);
-    YTKACECut audioCut = videoCut;
+    YTKACECut audioCut = audioPrecut ? YTKACEMakeCut(0.0, 0.0) : videoCut;
+    // The time base the video's packets are read in. Scaling it scales
+    // pts, dts and duration together; the cut works in the original time
+    // first, so a range still lands where it was picked.
+    AVRational videoTimeBase = {0, 1};
     NSString *stage = @"Open video";
     int result = YTKACEOpenInput(videoURL, AVMEDIA_TYPE_VIDEO, &video, &videoIndex);
     if (result < 0) goto cleanup;
@@ -217,6 +227,10 @@ static NSError *YTKACERemux(NSURL *videoURL, NSURL *audioURL,
     }
     videoInput = video->streams[videoIndex];
     audioInput = audio->streams[audioIndex];
+    videoTimeBase = videoInput->time_base;
+    if (isfinite(videoSpeed) && videoSpeed > 0.0 && fabs(videoSpeed - 1.0) > 1e-6) {
+        videoTimeBase = av_div_q(videoTimeBase, av_d2q(videoSpeed, 100000));
+    }
     videoOutput = avformat_new_stream(output, NULL);
     audioOutput = avformat_new_stream(output, NULL);
     stage = @"Create tracks";
@@ -230,7 +244,8 @@ static NSError *YTKACERemux(NSURL *videoURL, NSURL *audioURL,
     if (result < 0) goto cleanup;
     videoOutput->codecpar->codec_tag = 0;
     audioOutput->codecpar->codec_tag = 0;
-    videoOutput->time_base = videoInput->time_base;
+    // The input's own unless sped up, so the new times keep their precision.
+    videoOutput->time_base = videoTimeBase;
     audioOutput->time_base = audioInput->time_base;
     if ((output->oformat->flags & AVFMT_NOFILE) == 0) {
         result = avio_open(&output->pb, outputURL.fileSystemRepresentation,
@@ -255,16 +270,17 @@ static NSError *YTKACERemux(NSURL *videoURL, NSURL *audioURL,
     while (hasVideo || hasAudio) {
         BOOL writeVideo = hasVideo;
         if (hasVideo && hasAudio) {
-            writeVideo = YTKACEPacketTime(videoPacket, videoInput) <=
-                YTKACEPacketTime(audioPacket, audioInput);
+            writeVideo = YTKACEPacketTime(videoPacket, videoTimeBase) <=
+                YTKACEPacketTime(audioPacket, audioInput->time_base);
         }
         if (writeVideo) {
-            result = YTKACEWritePacket(output, videoPacket, videoInput, videoOutput);
+            result = YTKACEWritePacket(output, videoPacket, videoTimeBase, videoOutput);
             stage = @"Write video";
             if (result < 0) goto cleanup;
             hasVideo = YTKACEReadCutPacket(video, videoIndex, YES, &videoCut, videoPacket) >= 0;
         } else {
-            result = YTKACEWritePacket(output, audioPacket, audioInput, audioOutput);
+            result = YTKACEWritePacket(output, audioPacket, audioInput->time_base,
+                audioOutput);
             stage = @"Write audio";
             if (result < 0) goto cleanup;
             hasAudio = YTKACEReadCutPacket(audio, audioIndex, NO, &audioCut, audioPacket) >= 0;
@@ -334,7 +350,7 @@ static NSError *YTKACERemuxAudio(NSURL *audioURL, NSURL *outputURL,
         goto cleanup;
     }
     while ((result = YTKACEReadCutPacket(audio, audioIndex, NO, &cut, packet)) >= 0) {
-        result = YTKACEWritePacket(output, packet, audioInput, audioOutput);
+        result = YTKACEWritePacket(output, packet, audioInput->time_base, audioOutput);
         stage = @"Write audio";
         if (result < 0) goto cleanup;
     }
@@ -657,7 +673,25 @@ static NSString *YTKACEMP4LanguageCode(NSString *language) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         [NSFileManager.defaultManager removeItemAtURL:outputURL error:nil];
         av_log_set_level(AV_LOG_ERROR);
-        NSError *error = YTKACERemux(videoURL, audioURL, outputURL, startTime, endTime);
+        NSError *error = YTKACERemux(videoURL, audioURL, outputURL, startTime, endTime,
+            NO, 1.0);
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
+    });
+}
+
++ (void)remuxVideoURL:(NSURL *)videoURL
+             audioURL:(NSURL *)audioURL
+            outputURL:(NSURL *)outputURL
+            startTime:(NSTimeInterval)startTime
+              endTime:(NSTimeInterval)endTime
+          audioPrecut:(BOOL)audioPrecut
+           videoSpeed:(double)videoSpeed
+           completion:(YTKACEFFmpegCompletion)completion {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        [NSFileManager.defaultManager removeItemAtURL:outputURL error:nil];
+        av_log_set_level(AV_LOG_ERROR);
+        NSError *error = YTKACERemux(videoURL, audioURL, outputURL, startTime, endTime,
+            audioPrecut, videoSpeed);
         dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
     });
 }
@@ -668,7 +702,7 @@ static NSString *YTKACEMP4LanguageCode(NSString *language) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         [NSFileManager.defaultManager removeItemAtURL:outputURL error:nil];
         av_log_set_level(AV_LOG_ERROR);
-        NSError *error = YTKACERemux(mediaURL, mediaURL, outputURL, 0.0, 0.0);
+        NSError *error = YTKACERemux(mediaURL, mediaURL, outputURL, 0.0, 0.0, NO, 1.0);
         dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
     });
 }

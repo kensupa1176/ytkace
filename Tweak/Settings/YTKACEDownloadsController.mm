@@ -14,6 +14,7 @@
 #import "../Features/Downloads/MediaArtwork.h"
 #import "../Features/Downloads/DownloadSponsor.h"
 #import "../Features/Downloads/DownloadProgressView.h"
+#import "../Features/Playback/PitchShift.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <ImageIO/ImageIO.h>
@@ -1524,6 +1525,12 @@ didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
 - (void)playURLWithSystemPlayer:(NSURL *)url {
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
     AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];
+    // The system player plays the file at the library's pitch too. At the
+    // original pitch without varispeed the item is left as it always was.
+    double pitch = YTKACEStoredLibraryPitch();
+    if (fabs(pitch) >= 0.001 || YTKACEPitchFollowsSpeed()) {
+        YTKACEApplyPitchToPlayerItem(item, pitch);
+    }
     if (![NSUserDefaults.standardUserDefaults
             boolForKey:@"YTKACE.Preference.Downloads.SubtitlesHidden"]) {
         NSString *key = @"availableMediaCharacteristicsWithMediaSelectionOptions";

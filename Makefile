@@ -31,6 +31,7 @@ YTKACE_FILES = \
 	Tweak/Features/Downloads/ClipRangePicker.mm \
 	Tweak/Features/Downloads/DownloadDetails.mm \
 	Tweak/Features/Downloads/FFmpegMuxer.mm \
+	Tweak/Features/Downloads/AudioEffectRenderer.mm \
 	Tweak/Features/Downloads/YTKACEBackupManager.mm \
 	Tweak/Features/Downloads/YTKACEMediaImporter.mm \
 	Tweak/Features/Downloads/MediaArtwork.mm \
@@ -124,6 +125,8 @@ YTKACE_FILES = \
 	Tweak/Features/Interface/NavigationVisibility.mm \
 	Tweak/Features/Interface/OpenLink.mm \
 	Tweak/Features/Playback/YouTubeVolume.mm \
+	Tweak/Features/Playback/PitchShift.mm \
+	Tweak/Features/Playback/PitchControls.mm \
 	Tweak/Settings/SettingsEntry.mm \
 	Tweak/Settings/NativeSettingsEntry.mm \
 	Tweak/Settings/YTKACERootOptionsController.mm \
@@ -145,7 +148,7 @@ YTKACE_CFLAGS += -Wno-module-import-in-extern-c
 YTKACE_CFLAGS += -I$(THEOS_PROJECT_DIR)/Vendor/FFmpeg/include
 YTKACE_CFLAGS += -I$(THEOS_PROJECT_DIR)/Vendor/DuoKit
 YTKACE_CCFLAGS = -std=c++17
-YTKACE_FRAMEWORKS = Foundation UIKit JavaScriptCore AVFoundation AVKit AudioToolbox Photos QuartzCore MediaPlayer PhotosUI CoreImage CoreText CoreVideo ImageIO Security SystemConfiguration UniformTypeIdentifiers VideoToolbox CoreMedia SafariServices
+YTKACE_FRAMEWORKS = Foundation UIKit JavaScriptCore AVFoundation AVKit AudioToolbox Photos QuartzCore MediaPlayer PhotosUI CoreImage CoreText CoreVideo ImageIO Security SystemConfiguration UniformTypeIdentifiers VideoToolbox CoreMedia SafariServices MediaToolbox
 YTKACE_LIBRARIES = z icucore
 YTKACE_LDFLAGS = -Wl,-install_name,@rpath/YTKACE.dylib
 YTKACE_LDFLAGS += $(THEOS_PROJECT_DIR)/Vendor/FFmpeg/lib/libavformat.a

@@ -564,6 +564,8 @@ static void YTKACEResumeSingles(NSArray<NSDictionary *> *singles, NSUInteger ind
     NSDictionary *entry = singles[index];
     YTKACEResolvePlayerResponse(entry[@"videoID"], ^(id playerResponse, __unused NSError *error) {
         if (playerResponse != nil) {
+            // Pitch it was started with, if any.
+            id effect = entry[@"audioEffect"];
             [YTKACEDownloadCoordinator.sharedCoordinator
                 enqueueDownloadForResponse:playerResponse
                                    quality:[entry[@"height"] integerValue]
@@ -574,7 +576,9 @@ static void YTKACEResumeSingles(NSArray<NSDictionary *> *singles, NSUInteger ind
                                folderIndex:0
                                  orderBase:nil
                                  clipStart:[entry[@"clipStart"] doubleValue]
-                                   clipEnd:[entry[@"clipEnd"] doubleValue]];
+                                   clipEnd:[entry[@"clipEnd"] doubleValue]
+                                    result:nil
+                               audioEffect:[effect isKindOfClass:NSDictionary.class] ? effect : nil];
         }
         YTKACEWaitForIdleDownloads(0, ^{
             YTKACEResumeSingles(singles, index + 1);

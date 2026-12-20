@@ -1,0 +1,1594 @@
+// Pitch: moves the sound up or down in semitones while the speed stays.
+//
+// YouTube's player (HAM) hands compressed AAC or Opus straight to an
+// AVSampleBufferAudioRenderer and lets it decode. To move that sound, each
+// buffer is decoded here, run through Apple's AUNewTimePitch, and handed on as
+// PCM stamped to stay in sync with the picture. The tweak's own AVPlayer items
+// get the same unit through an audio-mix tap. "Pitch follows speed" needs no
+// processing at all: the varispeed algorithm makes a faster speed sound higher.
+#import "PitchShift.h"
+#import "../../Runtime/Hooking.h"
+#import "../../Runtime/Preferences.h"
+#import "../Downloads/DownloadLog.h"
+
+#import <AudioToolbox/AudioToolbox.h>
+#import <CoreMedia/CoreMedia.h>
+#import <MediaToolbox/MediaToolbox.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+#import <os/lock.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <utility>
+#include <vector>
+
+NSString *const YTKACEPitchButtonKey = @"YTKACE.Preference.Player.PitchButton";
+NSString *const YTKACEPitchSemitonesKey = @"YTKACE.Preference.Player.PitchSemitones";
+NSString *const YTKACEPitchFollowsSpeedKey = @"YTKACE.Preference.Player.PitchFollowsSpeed";
+NSString *const YTKACELibraryPitchKey = @"YTKACE.Preference.Library.PitchSemitones";
+NSString *const YTKACEDownloadPitchKey = @"YTKACE.Preference.Downloads.PitchMode";
+NSString *const YTKACEPitchDidChangeNotification = @"YTKACEPitchDidChangeNotification";
+
+id YTKACESponsorActiveController(void);
+double YTKACECurrentPlaybackRate(void);
+
+namespace {
+
+// Frames per AudioUnitRender call; also the unit's MaximumFramesPerSlice.
+const UInt32 YTKACEPitchSliceFrames = 4096;
+const UInt32 YTKACEPitchMaxChannels = 8;
+// Decoded audio YouTube's path keeps back, so the unit's reads never run the
+// queue dry in the middle of a stream.
+const UInt32 YTKACEPitchHoldBack = 4096;
+// A tap must hand back as many frames as it got, so its unit gets this much
+// silence as a head start instead of a hold-back.
+const UInt32 YTKACEPitchTapCushion = 2048;
+const UInt32 YTKACEPitchDecodeChunk = 4096;
+// A buffer further than this from where the last one ended is a jump.
+const double YTKACEPitchJumpLimit = 0.015;
+// The decoder's input callback saying "nothing more in this buffer".
+const OSStatus YTKACEPitchInputDrained = 0x79646F6E;
+
+NSString *YTKACEPitchFourCC(UInt32 code) {
+    char text[5] = {
+        (char)((code >> 24) & 0xFF), (char)((code >> 16) & 0xFF),
+        (char)((code >> 8) & 0xFF), (char)(code & 0xFF), 0,
+    };
+    for (int index = 0; index < 4; index++) {
+        if (text[index] < 32 || text[index] > 126) text[index] = '?';
+    }
+    return [NSString stringWithFormat:@"'%s'", text];
+}
+
+AudioStreamBasicDescription YTKACEPitchFloatFormat(double sampleRate, UInt32 channels, bool interleaved) {
+    AudioStreamBasicDescription format = {};
+    format.mSampleRate = sampleRate;
+    format.mFormatID = kAudioFormatLinearPCM;
+    AudioFormatFlags flags = kAudioFormatFlagsNativeFloatPacked;
+    if (!interleaved) flags |= kAudioFormatFlagIsNonInterleaved;
+    format.mFormatFlags = flags;
+    format.mFramesPerPacket = 1;
+    format.mChannelsPerFrame = channels;
+    format.mBitsPerChannel = 32;
+    format.mBytesPerFrame = (UInt32)sizeof(float) * (interleaved ? channels : 1u);
+    format.mBytesPerPacket = format.mBytesPerFrame;
+    return format;
+}
+
+AudioBufferList *YTKACEPitchBufferList(std::vector<uint8_t> &storage, UInt32 buffers) {
+    const size_t bytes = offsetof(AudioBufferList, mBuffers) +
+        sizeof(AudioBuffer) * std::max<UInt32>(buffers, 1);
+    if (storage.size() < bytes) storage.resize(bytes);
+    AudioBufferList *list = reinterpret_cast<AudioBufferList *>(storage.data());
+    list->mNumberBuffers = buffers;
+    return list;
+}
+
+void YTKACEPitchEnsurePlanes(std::vector<std::vector<float>> &planes, UInt32 channels, size_t frames) {
+    if (planes.size() != channels) planes.resize(channels);
+    for (std::vector<float> &plane : planes) {
+        if (plane.size() < frames) plane.resize(frames);
+    }
+}
+
+int32_t YTKACEPitchTimescale(double sampleRate) {
+    const long long rounded = std::llround(sampleRate);
+    return (int32_t)std::min<long long>(std::max<long long>(rounded, 1), INT32_MAX);
+}
+
+class UnfairLockGuard {
+public:
+    explicit UnfairLockGuard(os_unfair_lock *lock) : lock_(lock) { os_unfair_lock_lock(lock_); }
+    ~UnfairLockGuard() { os_unfair_lock_unlock(lock_); }
+    UnfairLockGuard(const UnfairLockGuard &) = delete;
+    UnfairLockGuard &operator=(const UnfairLockGuard &) = delete;
+
+private:
+    os_unfair_lock *lock_;
+};
+
+// One queue per channel. Reads move a cursor; the live part slides back to
+// the front only when an append needs the room.
+class PlanarFifo {
+public:
+    void configure(UInt32 channels, size_t reserve) {
+        planes_.assign(channels, std::vector<float>(reserve, 0.0f));
+        read_ = 0;
+        write_ = 0;
+    }
+
+    size_t count() const { return write_ - read_; }
+
+    void clear() {
+        read_ = 0;
+        write_ = 0;
+    }
+
+    // A null source appends silence.
+    void append(const float *const *source, size_t frames) {
+        if (frames == 0 || planes_.empty()) return;
+        makeRoom(frames);
+        for (size_t channel = 0; channel < planes_.size(); channel++) {
+            float *destination = planes_[channel].data() + write_;
+            if (source != nullptr && source[channel] != nullptr) {
+                memcpy(destination, source[channel], frames * sizeof(float));
+            } else {
+                memset(destination, 0, frames * sizeof(float));
+            }
+        }
+        write_ += frames;
+    }
+
+    size_t read(float *const *destination, size_t channels, size_t frames) {
+        const size_t available = std::min(frames, count());
+        if (available > 0) {
+            for (size_t channel = 0; channel < channels && channel < planes_.size(); channel++) {
+                if (destination[channel] == nullptr) continue;
+                memcpy(destination[channel], planes_[channel].data() + read_, available * sizeof(float));
+            }
+        }
+        read_ += available;
+        if (read_ == write_) clear();
+        return available;
+    }
+
+private:
+    void makeRoom(size_t frames) {
+        const size_t capacity = planes_[0].size();
+        if (write_ + frames <= capacity) return;
+        const size_t live = count();
+        if (read_ > 0) {
+            for (std::vector<float> &plane : planes_) {
+                memmove(plane.data(), plane.data() + read_, live * sizeof(float));
+            }
+            read_ = 0;
+            write_ = live;
+        }
+        if (write_ + frames > capacity) {
+            const size_t grown = std::max(capacity * 2, write_ + frames);
+            for (std::vector<float> &plane : planes_) plane.resize(grown, 0.0f);
+        }
+    }
+
+    std::vector<std::vector<float>> planes_;
+    size_t read_ = 0;
+    size_t write_ = 0;
+};
+
+OSStatus YTKACEPitchProvideInput(void *refCon,
+                                 AudioUnitRenderActionFlags *actionFlags,
+                                 const AudioTimeStamp *timeStamp,
+                                 UInt32 bus,
+                                 UInt32 frames,
+                                 AudioBufferList *data);
+
+// A streaming wrapper around AUNewTimePitch: push planar Float32 frames in,
+// render the same stream back out shifted by the requested pitch.
+//
+// Timing: output frame n is the input frame n - latencyFrames - prerollFrames
+// (the unit's latency plus the silence it was primed with), so a caller
+// stamps output frame n at segmentStart + (n - latencyFrames - prerollFrames)
+// / sampleRate. Frames that land before the segment start are warm-up.
+class PitchProcessor {
+public:
+    PitchProcessor() = default;
+    ~PitchProcessor() { tearDown(); }
+    PitchProcessor(const PitchProcessor &) = delete;
+    PitchProcessor &operator=(const PitchProcessor &) = delete;
+
+    // `cushion` frames of silence go in ahead of every segment's audio.
+    OSStatus setUp(double sampleRate, UInt32 channels, UInt32 cushion, size_t reserve) {
+        tearDown();
+        if (!(sampleRate > 0.0) || channels == 0 || channels > YTKACEPitchMaxChannels) {
+            return kAudio_ParamError;
+        }
+        AudioComponentDescription description = {};
+        description.componentType = kAudioUnitType_FormatConverter;
+        description.componentSubType = kAudioUnitSubType_NewTimePitch;
+        description.componentManufacturer = kAudioUnitManufacturer_Apple;
+        AudioComponent component = AudioComponentFindNext(nullptr, &description);
+        if (component == nullptr) return kAudioUnitErr_FailedInitialization;
+        AudioUnit unit = nullptr;
+        OSStatus status = AudioComponentInstanceNew(component, &unit);
+        if (status != noErr || unit == nullptr) {
+            return status != noErr ? status : kAudioUnitErr_FailedInitialization;
+        }
+
+        const AudioStreamBasicDescription format = YTKACEPitchFloatFormat(sampleRate, channels, false);
+        const UInt32 maximumFrames = YTKACEPitchSliceFrames;
+        AURenderCallbackStruct input = {};
+        input.inputProc = YTKACEPitchProvideInput;
+        input.inputProcRefCon = this;
+        status = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0,
+                                      &format, sizeof(format));
+        if (status == noErr) {
+            status = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0,
+                                          &format, sizeof(format));
+        }
+        if (status == noErr) {
+            status = AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0,
+                                          &maximumFrames, sizeof(maximumFrames));
+        }
+        if (status == noErr) {
+            status = AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0,
+                                          &input, sizeof(input));
+        }
+        if (status == noErr) status = AudioUnitInitialize(unit);
+        if (status != noErr) {
+            AudioComponentInstanceDispose(unit);
+            return status;
+        }
+
+        // Rate stays 1: only the pitch moves.
+        AudioUnitSetParameter(unit, kNewTimePitchParam_Rate, kAudioUnitScope_Global, 0, 1.0f, 0);
+        appliedCents_ = cents_.load(std::memory_order_relaxed);
+        AudioUnitSetParameter(unit, kNewTimePitchParam_Pitch, kAudioUnitScope_Global, 0,
+                              (AudioUnitParameterValue)appliedCents_, 0);
+        Float64 latency = 0.0;
+        UInt32 size = sizeof(latency);
+        if (AudioUnitGetProperty(unit, kAudioUnitProperty_Latency, kAudioUnitScope_Global, 0,
+                                 &latency, &size) != noErr ||
+            !std::isfinite(latency) || latency < 0.0) {
+            latency = 0.0;
+        }
+
+        unit_ = unit;
+        sampleRate_ = sampleRate;
+        channels_ = channels;
+        cushion_ = cushion;
+        latency_ = std::min(latency, 1.0);
+        latencyFrames_ = (int64_t)std::llround(latency_ * sampleRate);
+        fifo_.configure(channels, std::max<size_t>(reserve, YTKACEPitchSliceFrames));
+        discard_.assign(channels, std::vector<float>(YTKACEPitchSliceFrames, 0.0f));
+        scratch_.assign(channels, std::vector<float>());
+        YTKACEPitchBufferList(listStorage_, channels);
+        reset();
+        return noErr;
+    }
+
+    void tearDown() {
+        if (unit_ == nullptr) return;
+        AudioUnitUninitialize(unit_);
+        AudioComponentInstanceDispose(unit_);
+        unit_ = nullptr;
+    }
+
+    bool ready() const { return unit_ != nullptr; }
+    double sampleRate() const { return sampleRate_; }
+    UInt32 channels() const { return channels_; }
+    double latency() const { return latency_; }
+    int64_t latencyFrames() const { return latencyFrames_; }
+    int64_t framesIn() const { return framesIn_; }
+    int64_t framesOut() const { return framesOut_; }
+    int64_t prerollFrames() const { return preroll_; }
+    size_t queuedFrames() const { return fifo_.count(); }
+    UInt32 underruns() const { return underruns_; }
+
+    OSStatus takeError() {
+        const OSStatus error = lastError_;
+        lastError_ = noErr;
+        return error;
+    }
+
+    // Any thread; the processing thread applies it at the next slice.
+    void setSemitones(double semitones) {
+        cents_.store(semitones * 100.0, std::memory_order_relaxed);
+    }
+
+    void reset() {
+        if (unit_ != nullptr) AudioUnitReset(unit_, kAudioUnitScope_Global, 0);
+        fifo_.clear();
+        framesIn_ = 0;
+        framesOut_ = 0;
+        preroll_ = 0;
+        underruns_ = 0;
+        needsPrime_ = true;
+        priming_ = false;
+    }
+
+    void push(const float *const *planes, UInt32 frames) {
+        if (unit_ == nullptr || frames == 0) return;
+        if (needsPrime_) prime();
+        fifo_.append(planes, frames);
+        framesIn_ += frames;
+    }
+
+    // Renders up to `frames`, but stops while no more than `holdBack` frames
+    // are queued (0 renders all of them, padding with silence if it must).
+    UInt32 render(float *const *planes, UInt32 frames, UInt32 holdBack) {
+        if (unit_ == nullptr) return 0;
+        if (needsPrime_) prime();
+        UInt32 done = 0;
+        while (done < frames) {
+            UInt32 slice = std::min<UInt32>(frames - done, YTKACEPitchSliceFrames);
+            if (holdBack > 0) {
+                const size_t queued = fifo_.count();
+                if (queued <= holdBack) break;
+                slice = (UInt32)std::min<size_t>(slice, queued - holdBack);
+            }
+            renderSlice(planes, done, slice);
+            done += slice;
+        }
+        return done;
+    }
+
+    // The unit asking for input, from inside AudioUnitRender.
+    void fill(AudioBufferList *data, UInt32 frames) {
+        if (data == nullptr) return;
+        const UInt32 buffers = std::min<UInt32>(data->mNumberBuffers, channels_);
+        float *planes[YTKACEPitchMaxChannels] = {};
+        for (UInt32 channel = 0; channel < buffers; channel++) {
+            AudioBuffer &buffer = data->mBuffers[channel];
+            if (buffer.mData == nullptr) {
+                if (scratch_[channel].size() < frames) scratch_[channel].resize(frames);
+                buffer.mData = scratch_[channel].data();
+            }
+            buffer.mDataByteSize = (UInt32)(frames * sizeof(float));
+            planes[channel] = static_cast<float *>(buffer.mData);
+        }
+        size_t filled = 0;
+        if (priming_) {
+            preroll_ += frames;
+        } else {
+            filled = fifo_.read(planes, buffers, frames);
+            if (filled < frames) underruns_++;
+        }
+        if (filled < frames) {
+            for (UInt32 channel = 0; channel < buffers; channel++) {
+                memset(planes[channel] + filled, 0, (frames - filled) * sizeof(float));
+            }
+        }
+    }
+
+private:
+    // Runs the unit on silence before a segment's first frame, so it reads
+    // input at its steady pace from then on.
+    void prime() {
+        needsPrime_ = false;
+        float *planes[YTKACEPitchMaxChannels] = {};
+        for (UInt32 channel = 0; channel < channels_; channel++) planes[channel] = discard_[channel].data();
+        UInt32 remaining = (UInt32)std::max<int64_t>(latencyFrames_, 512);
+        priming_ = true;
+        while (remaining > 0) {
+            const UInt32 slice = std::min(remaining, YTKACEPitchSliceFrames);
+            renderSlice(planes, 0, slice);
+            remaining -= slice;
+        }
+        priming_ = false;
+        if (cushion_ > 0) {
+            fifo_.append(nullptr, cushion_);
+            preroll_ += cushion_;
+        }
+    }
+
+    void renderSlice(float *const *planes, UInt32 offset, UInt32 frames) {
+        const double cents = cents_.load(std::memory_order_relaxed);
+        if (cents != appliedCents_) {
+            AudioUnitSetParameter(unit_, kNewTimePitchParam_Pitch, kAudioUnitScope_Global, 0,
+                                  (AudioUnitParameterValue)cents, 0);
+            appliedCents_ = cents;
+        }
+        AudioBufferList *list = YTKACEPitchBufferList(listStorage_, channels_);
+        for (UInt32 channel = 0; channel < channels_; channel++) {
+            list->mBuffers[channel].mNumberChannels = 1;
+            list->mBuffers[channel].mDataByteSize = (UInt32)(frames * sizeof(float));
+            list->mBuffers[channel].mData = planes[channel] + offset;
+        }
+        AudioTimeStamp stamp = {};
+        stamp.mSampleTime = (Float64)framesOut_;
+        stamp.mFlags = kAudioTimeStampSampleTimeValid;
+        AudioUnitRenderActionFlags flags = 0;
+        const OSStatus status = AudioUnitRender(unit_, &flags, &stamp, 0, frames, list);
+        for (UInt32 channel = 0; channel < channels_; channel++) {
+            float *target = planes[channel] + offset;
+            const void *rendered = list->mBuffers[channel].mData;
+            if (status != noErr) {
+                memset(target, 0, frames * sizeof(float));
+            } else if (rendered != nullptr && rendered != target) {
+                // The unit may answer with its own buffers.
+                memcpy(target, rendered, frames * sizeof(float));
+            }
+        }
+        if (status != noErr) lastError_ = status;
+        framesOut_ += frames;
+    }
+
+    AudioUnit unit_ = nullptr;
+    double sampleRate_ = 0.0;
+    UInt32 channels_ = 0;
+    UInt32 cushion_ = 0;
+    double latency_ = 0.0;
+    int64_t latencyFrames_ = 0;
+    std::atomic<double> cents_{0.0};
+    double appliedCents_ = 0.0;
+    PlanarFifo fifo_;
+    std::vector<std::vector<float>> discard_;
+    std::vector<std::vector<float>> scratch_;
+    std::vector<uint8_t> listStorage_;
+    int64_t framesIn_ = 0;
+    int64_t framesOut_ = 0;
+    int64_t preroll_ = 0;
+    UInt32 underruns_ = 0;
+    OSStatus lastError_ = noErr;
+    bool needsPrime_ = true;
+    bool priming_ = false;
+};
+
+OSStatus YTKACEPitchProvideInput(void *refCon,
+                                 AudioUnitRenderActionFlags *actionFlags,
+                                 const AudioTimeStamp *timeStamp,
+                                 UInt32 bus,
+                                 UInt32 frames,
+                                 AudioBufferList *data) {
+    (void)actionFlags;
+    (void)timeStamp;
+    (void)bus;
+    static_cast<PitchProcessor *>(refCon)->fill(data, frames);
+    return noErr;
+}
+
+#pragma mark - YouTube's renderer
+
+// Everything one of YouTube's audio renderers needs: its decoder, its pitch
+// unit, and where the current run of continuous audio started.
+struct RendererStream {
+    RendererStream() = default;
+    ~RendererStream() {
+        if (converter != nullptr) AudioConverterDispose(converter);
+        if (sourceFormat != nullptr) CFRelease(sourceFormat);
+        if (outputFormat != nullptr) CFRelease(outputFormat);
+    }
+    RendererStream(const RendererStream &) = delete;
+    RendererStream &operator=(const RendererStream &) = delete;
+
+    // Enqueue comes on HAM's render thread, flushes from wherever.
+    os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    // Moves on every flush, so audio made before one is never enqueued after.
+    std::atomic<uint32_t> generation{0};
+
+    CMFormatDescriptionRef sourceFormat = nullptr;
+    AudioConverterRef converter = nullptr;
+    bool sourceIsPCM = false;
+    // No decoder or unit for this format: its buffers go through untouched.
+    bool unsupported = false;
+    UInt32 decodeFailures = 0;
+    CMAudioFormatDescriptionRef outputFormat = nullptr;
+    PitchProcessor processor;
+
+    bool active = false;
+    CMTime segmentStart = kCMTimeInvalid;
+    CMTime nominalNext = kCMTimeInvalid;
+    UInt32 reanchors = 0;
+
+    bool loggedDecodeError = false;
+    bool loggedUnderrun = false;
+    bool loggedOutputError = false;
+
+    std::vector<std::vector<float>> decoded;
+    size_t decodedFrames = 0;
+    std::vector<std::vector<float>> chunk;
+    std::vector<std::vector<float>> rendered;
+    std::vector<char> packetCopy;
+    std::vector<AudioStreamPacketDescription> packets;
+    std::vector<uint8_t> listStorage;
+    std::vector<uint8_t> sourceListStorage;
+};
+
+bool YTKACEPitchSameAudioFormat(CMFormatDescriptionRef first, CMFormatDescriptionRef second) {
+    if (first == second) return true;
+    if (first == nullptr || second == nullptr) return false;
+    if (CMFormatDescriptionEqual(first, second)) return true;
+    // A new description object for the same stream is still the same stream.
+    const AudioStreamBasicDescription *a = CMAudioFormatDescriptionGetStreamBasicDescription(first);
+    const AudioStreamBasicDescription *b = CMAudioFormatDescriptionGetStreamBasicDescription(second);
+    if (a == nullptr || b == nullptr || memcmp(a, b, sizeof(AudioStreamBasicDescription)) != 0) return false;
+    size_t firstSize = 0;
+    size_t secondSize = 0;
+    const void *firstCookie = CMAudioFormatDescriptionGetMagicCookie(first, &firstSize);
+    const void *secondCookie = CMAudioFormatDescriptionGetMagicCookie(second, &secondSize);
+    if (firstSize != secondSize) return false;
+    return firstSize == 0 ||
+        (firstCookie != nullptr && secondCookie != nullptr && memcmp(firstCookie, secondCookie, firstSize) == 0);
+}
+
+OSStatus YTKACEPitchMakeOutputFormat(RendererStream &stream, CMFormatDescriptionRef source,
+                                     double sampleRate, UInt32 channels) {
+    if (stream.outputFormat != nullptr) {
+        CFRelease(stream.outputFormat);
+        stream.outputFormat = nullptr;
+    }
+    const AudioStreamBasicDescription format = YTKACEPitchFloatFormat(sampleRate, channels, true);
+    AudioChannelLayout simple = {};
+    const AudioChannelLayout *layout = nullptr;
+    size_t layoutSize = 0;
+    if (channels <= 2) {
+        simple.mChannelLayoutTag = channels == 1 ? kAudioChannelLayoutTag_Mono : kAudioChannelLayoutTag_Stereo;
+        layout = &simple;
+        layoutSize = sizeof(simple);
+    } else {
+        layout = CMAudioFormatDescriptionGetChannelLayout(source, &layoutSize);
+        if (layout == nullptr) layoutSize = 0;
+    }
+    OSStatus status = CMAudioFormatDescriptionCreate(kCFAllocatorDefault, &format, layoutSize, layout,
+                                                     0, nullptr, nullptr, &stream.outputFormat);
+    if (status != noErr && layout != nullptr) {
+        status = CMAudioFormatDescriptionCreate(kCFAllocatorDefault, &format, 0, nullptr,
+                                                0, nullptr, nullptr, &stream.outputFormat);
+    }
+    return status;
+}
+
+OSStatus YTKACEPitchMakeConverter(RendererStream &stream, CMFormatDescriptionRef format,
+                                  const AudioStreamBasicDescription &source) {
+    const AudioStreamBasicDescription output =
+        YTKACEPitchFloatFormat(source.mSampleRate, source.mChannelsPerFrame, false);
+    AudioConverterRef converter = nullptr;
+    const OSStatus status = AudioConverterNew(&source, &output, &converter);
+    if (status != noErr || converter == nullptr) {
+        return status != noErr ? status : kAudioConverterErr_UnspecifiedError;
+    }
+    stream.sourceIsPCM = source.mFormatID == kAudioFormatLinearPCM;
+    if (!stream.sourceIsPCM) {
+        size_t cookieSize = 0;
+        const void *cookie = CMAudioFormatDescriptionGetMagicCookie(format, &cookieSize);
+        if (cookie != nullptr && cookieSize > 0) {
+            const OSStatus cookieStatus = AudioConverterSetProperty(
+                converter, kAudioConverterDecompressionMagicCookie, (UInt32)cookieSize, cookie);
+            if (cookieStatus != noErr) {
+                YTKACEDebugLog(@"pitch", @"stream %p: decoder refused the %zu-byte cookie (%d)",
+                               (void *)&stream, cookieSize, (int)cookieStatus);
+            }
+        }
+        // Frames come out as packets go in, so they line up with the stamps.
+        const UInt32 prime = kConverterPrimeMethod_None;
+        AudioConverterSetProperty(converter, kAudioConverterPrimeMethod, sizeof(prime), &prime);
+    }
+    stream.converter = converter;
+    return noErr;
+}
+
+// Builds the decoder (and the unit, when the rate or channels change) for a
+// new format. NO means this format's buffers pass through untouched.
+bool YTKACEPitchPrepareFormat(RendererStream &stream, CMFormatDescriptionRef format,
+                              const AudioStreamBasicDescription &source) {
+    if (stream.sourceFormat != nullptr && YTKACEPitchSameAudioFormat(stream.sourceFormat, format)) {
+        return !stream.unsupported;
+    }
+    if (stream.sourceFormat != nullptr) CFRelease(stream.sourceFormat);
+    stream.sourceFormat = (CMFormatDescriptionRef)CFRetain(format);
+    if (stream.converter != nullptr) {
+        AudioConverterDispose(stream.converter);
+        stream.converter = nullptr;
+    }
+    stream.unsupported = true;
+    stream.decodeFailures = 0;
+    stream.loggedDecodeError = false;
+    size_t cookieSize = 0;
+    (void)CMAudioFormatDescriptionGetMagicCookie(format, &cookieSize);
+    YTKACEDebugLog(@"pitch", @"stream %p: %@ %.0f Hz, %u ch, %zu-byte cookie", (void *)&stream,
+                   YTKACEPitchFourCC(source.mFormatID), source.mSampleRate,
+                   (unsigned)source.mChannelsPerFrame, cookieSize);
+    if (!(source.mSampleRate > 0.0) || source.mChannelsPerFrame == 0 ||
+        source.mChannelsPerFrame > YTKACEPitchMaxChannels) {
+        stream.active = false;
+        return false;
+    }
+
+    const bool sameShape = stream.processor.ready() &&
+        stream.processor.sampleRate() == source.mSampleRate &&
+        stream.processor.channels() == source.mChannelsPerFrame;
+    if (!sameShape) {
+        stream.active = false;
+        OSStatus status = stream.processor.setUp(source.mSampleRate, source.mChannelsPerFrame, 0,
+                                                 YTKACEPitchSliceFrames * 8);
+        if (status != noErr) {
+            YTKACEDebugLog(@"pitch", @"stream %p: pitch unit failed (%d)", (void *)&stream, (int)status);
+            return false;
+        }
+        YTKACEDebugLog(@"pitch", @"stream %p: pitch unit latency %.1f ms", (void *)&stream,
+                       stream.processor.latency() * 1000.0);
+        status = YTKACEPitchMakeOutputFormat(stream, format, source.mSampleRate, source.mChannelsPerFrame);
+        if (status != noErr) {
+            YTKACEDebugLog(@"pitch", @"stream %p: no PCM format (%d)", (void *)&stream, (int)status);
+            stream.processor.tearDown();
+            return false;
+        }
+    }
+    const OSStatus status = YTKACEPitchMakeConverter(stream, format, source);
+    if (status != noErr) {
+        YTKACEDebugLog(@"pitch", @"stream %p: no decoder for %@ (%d), passed through", (void *)&stream,
+                       YTKACEPitchFourCC(source.mFormatID), (int)status);
+        stream.active = false;
+        return false;
+    }
+    stream.unsupported = false;
+    return true;
+}
+
+void YTKACEPitchAppendDecoded(RendererStream &stream, const AudioBufferList *list, UInt32 frames, UInt32 channels) {
+    YTKACEPitchEnsurePlanes(stream.decoded, channels, stream.decodedFrames + frames);
+    for (UInt32 channel = 0; channel < channels; channel++) {
+        float *destination = stream.decoded[channel].data() + stream.decodedFrames;
+        const void *source = channel < list->mNumberBuffers ? list->mBuffers[channel].mData : nullptr;
+        if (source != nullptr) {
+            memcpy(destination, source, frames * sizeof(float));
+        } else {
+            memset(destination, 0, frames * sizeof(float));
+        }
+    }
+    stream.decodedFrames += frames;
+}
+
+struct DecodeInput {
+    char *data = nullptr;
+    const AudioStreamPacketDescription *packets = nullptr;
+    size_t count = 0;
+    size_t next = 0;
+    UInt32 channels = 0;
+    AudioStreamPacketDescription current = {};
+};
+
+// Feeds the decoder one packet at a time, then says the buffer is used up.
+OSStatus YTKACEPitchDecodeInput(AudioConverterRef converter,
+                                UInt32 *packetCount,
+                                AudioBufferList *data,
+                                AudioStreamPacketDescription **packetDescriptions,
+                                void *userData) {
+    (void)converter;
+    DecodeInput *input = static_cast<DecodeInput *>(userData);
+    if (input == nullptr || input->next >= input->count || data == nullptr || data->mNumberBuffers == 0) {
+        *packetCount = 0;
+        return YTKACEPitchInputDrained;
+    }
+    const AudioStreamPacketDescription &packet = input->packets[input->next++];
+    input->current = packet;
+    input->current.mStartOffset = 0;
+    data->mBuffers[0].mData = input->data + packet.mStartOffset;
+    data->mBuffers[0].mDataByteSize = packet.mDataByteSize;
+    data->mBuffers[0].mNumberChannels = input->channels;
+    if (packetDescriptions != nullptr) *packetDescriptions = &input->current;
+    *packetCount = 1;
+    return noErr;
+}
+
+OSStatus YTKACEPitchDecodeCompressed(RendererStream &stream, CMSampleBufferRef buffer,
+                                     CMItemCount samples, UInt32 sourceChannels) {
+    stream.decodedFrames = 0;
+    CMBlockBufferRef block = CMSampleBufferGetDataBuffer(buffer);
+    if (block == nullptr) return kAudioConverterErr_UnspecifiedError;
+    const size_t length = CMBlockBufferGetDataLength(block);
+    if (length == 0) return kAudioConverterErr_InvalidInputSize;
+    char *bytes = nullptr;
+    if (CMBlockBufferIsRangeContiguous(block, 0, length)) {
+        size_t contiguous = 0;
+        if (CMBlockBufferGetDataPointer(block, 0, &contiguous, nullptr, &bytes) != kCMBlockBufferNoErr ||
+            contiguous < length) {
+            bytes = nullptr;
+        }
+    }
+    if (bytes == nullptr) {
+        stream.packetCopy.resize(length);
+        if (CMBlockBufferCopyDataBytes(block, 0, length, stream.packetCopy.data()) != kCMBlockBufferNoErr) {
+            return kAudioConverterErr_UnspecifiedError;
+        }
+        bytes = stream.packetCopy.data();
+    }
+
+    stream.packets.clear();
+    const AudioStreamPacketDescription *described = nullptr;
+    size_t describedSize = 0;
+    if (CMSampleBufferGetAudioStreamPacketDescriptionsPtr(buffer, &described, &describedSize) == noErr &&
+        described != nullptr && describedSize >= sizeof(AudioStreamPacketDescription)) {
+        stream.packets.assign(described, described + describedSize / sizeof(AudioStreamPacketDescription));
+    } else {
+        // Buffers built from sample sizes instead of packet descriptions.
+        SInt64 offset = 0;
+        for (CMItemCount index = 0; index < samples; index++) {
+            const size_t size = CMSampleBufferGetSampleSize(buffer, index);
+            if (size == 0) {
+                stream.packets.clear();
+                break;
+            }
+            AudioStreamPacketDescription packet = {};
+            packet.mStartOffset = offset;
+            packet.mDataByteSize = (UInt32)size;
+            stream.packets.push_back(packet);
+            offset += (SInt64)size;
+        }
+    }
+    if (stream.packets.empty()) return kAudioConverterErr_RequiresPacketDescriptionsError;
+    for (const AudioStreamPacketDescription &packet : stream.packets) {
+        if (packet.mStartOffset < 0 || (uint64_t)packet.mStartOffset + packet.mDataByteSize > length) {
+            return kAudioConverterErr_InvalidInputSize;
+        }
+    }
+
+    DecodeInput input;
+    input.data = bytes;
+    input.packets = stream.packets.data();
+    input.count = stream.packets.size();
+    input.channels = sourceChannels;
+    const UInt32 channels = stream.processor.channels();
+    YTKACEPitchEnsurePlanes(stream.chunk, channels, YTKACEPitchDecodeChunk);
+    AudioBufferList *list = YTKACEPitchBufferList(stream.listStorage, channels);
+    for (;;) {
+        list->mNumberBuffers = channels;
+        for (UInt32 channel = 0; channel < channels; channel++) {
+            list->mBuffers[channel].mNumberChannels = 1;
+            list->mBuffers[channel].mDataByteSize = (UInt32)(YTKACEPitchDecodeChunk * sizeof(float));
+            list->mBuffers[channel].mData = stream.chunk[channel].data();
+        }
+        UInt32 frames = YTKACEPitchDecodeChunk;
+        const OSStatus status = AudioConverterFillComplexBuffer(stream.converter, YTKACEPitchDecodeInput,
+                                                                &input, &frames, list, nullptr);
+        if (frames > 0) YTKACEPitchAppendDecoded(stream, list, frames, channels);
+        if (status == YTKACEPitchInputDrained) return noErr;
+        if (status != noErr) return status;
+        if (frames == 0) return noErr;
+    }
+}
+
+// PCM needs no decoding, only a change to planar Float32.
+OSStatus YTKACEPitchConvertPCM(RendererStream &stream, CMSampleBufferRef buffer, CMItemCount samples) {
+    stream.decodedFrames = 0;
+    size_t needed = 0;
+    OSStatus status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        buffer, &needed, nullptr, 0, nullptr, nullptr,
+        kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, nullptr);
+    if (status != noErr || needed < sizeof(AudioBufferList)) {
+        return status != noErr ? status : kAudioConverterErr_UnspecifiedError;
+    }
+    if (stream.sourceListStorage.size() < needed) stream.sourceListStorage.resize(needed);
+    AudioBufferList *source = reinterpret_cast<AudioBufferList *>(stream.sourceListStorage.data());
+    CMBlockBufferRef retained = nullptr;
+    status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        buffer, nullptr, source, needed, nullptr, nullptr,
+        kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &retained);
+    if (status != noErr) return status;
+    const UInt32 frames = (UInt32)samples;
+    const UInt32 channels = stream.processor.channels();
+    YTKACEPitchEnsurePlanes(stream.decoded, channels, frames);
+    AudioBufferList *output = YTKACEPitchBufferList(stream.listStorage, channels);
+    for (UInt32 channel = 0; channel < channels; channel++) {
+        output->mBuffers[channel].mNumberChannels = 1;
+        output->mBuffers[channel].mDataByteSize = (UInt32)(frames * sizeof(float));
+        output->mBuffers[channel].mData = stream.decoded[channel].data();
+    }
+    status = AudioConverterConvertComplexBuffer(stream.converter, frames, source, output);
+    if (retained != nullptr) CFRelease(retained);
+    if (status == noErr) stream.decodedFrames = frames;
+    return status;
+}
+
+bool YTKACEPitchFlagAttachment(CMSampleBufferRef buffer, CFStringRef key) {
+    CFTypeRef value = CMGetAttachment(buffer, key, nullptr);
+    return value != nullptr && CFGetTypeID(value) == CFBooleanGetTypeID() &&
+        CFBooleanGetValue((CFBooleanRef)value);
+}
+
+size_t YTKACEPitchTrimFrames(CMSampleBufferRef buffer, CFStringRef key, double sampleRate) {
+    CFTypeRef value = CMGetAttachment(buffer, key, nullptr);
+    if (value == nullptr || CFGetTypeID(value) != CFDictionaryGetTypeID()) return 0;
+    const CMTime duration = CMTimeMakeFromDictionary((CFDictionaryRef)value);
+    if (!CMTIME_IS_NUMERIC(duration)) return 0;
+    const double frames = CMTimeGetSeconds(duration) * sampleRate;
+    return std::isfinite(frames) && frames > 0.0 ? (size_t)std::llround(frames) : 0;
+}
+
+OSStatus YTKACEPitchMakeSampleBuffer(RendererStream &stream, float *const *planes, UInt32 offset,
+                                     UInt32 frames, CMTime time, CMSampleBufferRef *result) {
+    *result = nullptr;
+    const UInt32 channels = stream.processor.channels();
+    const size_t bytes = (size_t)frames * channels * sizeof(float);
+    CMBlockBufferRef block = nullptr;
+    OSStatus status = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, nullptr, bytes, kCFAllocatorDefault,
+                                                         nullptr, 0, bytes, kCMBlockBufferAssureMemoryNowFlag,
+                                                         &block);
+    if (status != kCMBlockBufferNoErr || block == nullptr) {
+        return status != kCMBlockBufferNoErr ? status : kAudioConverterErr_UnspecifiedError;
+    }
+    char *pointer = nullptr;
+    status = CMBlockBufferGetDataPointer(block, 0, nullptr, nullptr, &pointer);
+    if (status != kCMBlockBufferNoErr || pointer == nullptr) {
+        CFRelease(block);
+        return status != kCMBlockBufferNoErr ? status : kAudioConverterErr_UnspecifiedError;
+    }
+    // The renderer gets packed, interleaved Float32.
+    float *interleaved = reinterpret_cast<float *>(pointer);
+    for (UInt32 frame = 0; frame < frames; frame++) {
+        float *slot = interleaved + (size_t)frame * channels;
+        for (UInt32 channel = 0; channel < channels; channel++) {
+            slot[channel] = planes[channel][offset + frame];
+        }
+    }
+    status = CMAudioSampleBufferCreateReadyWithPacketDescriptions(kCFAllocatorDefault, block, stream.outputFormat,
+                                                                  (CMItemCount)frames, time, nullptr, result);
+    CFRelease(block);
+    return status;
+}
+
+// A unit that fails to render gives only silence and stops reading its queue,
+// which would then grow for good, so this format goes through untouched.
+bool YTKACEPitchUnitFailed(RendererStream &stream) {
+    const OSStatus error = stream.processor.takeError();
+    if (error == noErr) return false;
+    YTKACEDebugLog(@"pitch", @"stream %p: pitch unit render failed (%d), passed through",
+                   (void *)&stream, (int)error);
+    stream.unsupported = true;
+    stream.active = false;
+    return true;
+}
+
+// YES: YTKACE took the buffer, and `*output` (+1, may be NULL while the unit
+// fills) goes to the renderer in its place. NO: enqueue the original.
+bool YTKACEPitchProcessBuffer(RendererStream &stream, CMSampleBufferRef buffer, double semitones,
+                              CMSampleBufferRef *output, uint32_t *generation) {
+    *output = nullptr;
+    UnfairLockGuard guard(&stream.lock);
+    *generation = stream.generation.load();
+    if (std::fabs(semitones) < 0.001) {
+        stream.active = false;
+        return false;
+    }
+    CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(buffer);
+    const CMItemCount samples = CMSampleBufferGetNumSamples(buffer);
+    // Markers and empty buffers go through as they are.
+    if (format == nullptr || samples <= 0 || CMFormatDescriptionGetMediaType(format) != kCMMediaType_Audio ||
+        !CMSampleBufferDataIsReady(buffer)) {
+        return false;
+    }
+    const AudioStreamBasicDescription *source = CMAudioFormatDescriptionGetStreamBasicDescription(format);
+    if (source == nullptr || !YTKACEPitchPrepareFormat(stream, format, *source)) {
+        stream.active = false;
+        return false;
+    }
+
+    const double sampleRate = stream.processor.sampleRate();
+    const int32_t timescale = YTKACEPitchTimescale(sampleRate);
+    const UInt32 channels = stream.processor.channels();
+    const CMTime presentation = CMSampleBufferGetPresentationTimeStamp(buffer);
+    // Where the first frame left after trimming plays.
+    CMTime start = CMSampleBufferGetOutputPresentationTimeStamp(buffer);
+    if (!CMTIME_IS_NUMERIC(start)) start = presentation;
+    if (!CMTIME_IS_NUMERIC(start)) {
+        stream.active = false;
+        return false;
+    }
+
+    // A jump HAM didn't flush for: what's in the unit belongs elsewhere.
+    if (stream.active && CMTIME_IS_NUMERIC(presentation) && CMTIME_IS_NUMERIC(stream.nominalNext)) {
+        const double jump = CMTimeGetSeconds(CMTimeSubtract(presentation, stream.nominalNext));
+        if (!std::isfinite(jump) || std::fabs(jump) > YTKACEPitchJumpLimit) {
+            YTKACEDebugLog(@"pitch", @"stream %p: %.3f s jump, starting over", (void *)&stream, jump);
+            stream.active = false;
+        }
+    }
+    const bool starting = !stream.active;
+    if (starting || YTKACEPitchFlagAttachment(buffer, kCMSampleBufferAttachmentKey_ResetDecoderBeforeDecoding)) {
+        AudioConverterReset(stream.converter);
+    }
+    if (starting) {
+        stream.processor.reset();
+        stream.segmentStart = start;
+        stream.reanchors = 0;
+        stream.active = true;
+    }
+
+    const OSStatus status = stream.sourceIsPCM
+        ? YTKACEPitchConvertPCM(stream, buffer, samples)
+        : YTKACEPitchDecodeCompressed(stream, buffer, samples, source->mChannelsPerFrame);
+    if (status != noErr) {
+        stream.active = false;
+        stream.decodeFailures++;
+        if (!stream.loggedDecodeError) {
+            stream.loggedDecodeError = true;
+            YTKACEDebugLog(@"pitch", @"stream %p: decoding %@ failed (%d), passed through", (void *)&stream,
+                           YTKACEPitchFourCC(source->mFormatID), (int)status);
+        }
+        if (stream.decodeFailures >= 3) {
+            stream.unsupported = true;
+            YTKACEDebugLog(@"pitch", @"stream %p: gave up on %@", (void *)&stream,
+                           YTKACEPitchFourCC(source->mFormatID));
+        }
+        return false;
+    }
+    stream.decodeFailures = 0;
+
+    const size_t total = stream.decodedFrames;
+    const size_t front = std::min(total, YTKACEPitchTrimFrames(
+        buffer, kCMSampleBufferAttachmentKey_TrimDurationAtStart, sampleRate));
+    const size_t back = std::min(total - front, YTKACEPitchTrimFrames(
+        buffer, kCMSampleBufferAttachmentKey_TrimDurationAtEnd, sampleRate));
+    const size_t keep = total - front - back;
+
+    const CMTime duration = CMSampleBufferGetDuration(buffer);
+    stream.nominalNext = CMTIME_IS_NUMERIC(presentation)
+        ? CMTimeAdd(presentation, CMTIME_IS_NUMERIC(duration) ? duration : CMTimeMake((int64_t)total, timescale))
+        : kCMTimeInvalid;
+
+    // A decoder doesn't always give back exactly a buffer's length (priming,
+    // trims), so the stamps follow the buffers rather than the count.
+    if (!starting) {
+        const CMTime position = CMTimeAdd(stream.segmentStart,
+                                          CMTimeMake(stream.processor.framesIn(), timescale));
+        const double drift = CMTimeGetSeconds(CMTimeSubtract(start, position));
+        if (std::isfinite(drift) && std::fabs(drift) > YTKACEPitchJumpLimit) {
+            stream.segmentStart = CMTimeSubtract(start, CMTimeMake(stream.processor.framesIn(), timescale));
+            if (stream.reanchors++ < 3) {
+                YTKACEDebugLog(@"pitch", @"stream %p: stamps moved %.1f ms", (void *)&stream, drift * 1000.0);
+            }
+        }
+    }
+
+    stream.processor.setSemitones(semitones);
+    if (keep > 0) {
+        float *planes[YTKACEPitchMaxChannels] = {};
+        for (UInt32 channel = 0; channel < channels; channel++) {
+            planes[channel] = stream.decoded[channel].data() + front;
+        }
+        stream.processor.push(planes, (UInt32)keep);
+    }
+    // The first push of a segment renders too, to prime the unit.
+    if (YTKACEPitchUnitFailed(stream)) return false;
+
+    const size_t queued = stream.processor.queuedFrames();
+    if (queued <= YTKACEPitchHoldBack) return true;
+    const UInt32 wanted = (UInt32)(queued - YTKACEPitchHoldBack);
+    YTKACEPitchEnsurePlanes(stream.rendered, channels, wanted);
+    float *rendered[YTKACEPitchMaxChannels] = {};
+    for (UInt32 channel = 0; channel < channels; channel++) rendered[channel] = stream.rendered[channel].data();
+    const UInt32 made = stream.processor.render(rendered, wanted, YTKACEPitchHoldBack);
+
+    if (YTKACEPitchUnitFailed(stream)) return false;
+    if (stream.processor.underruns() > 0 && !stream.loggedUnderrun) {
+        stream.loggedUnderrun = true;
+        YTKACEDebugLog(@"pitch", @"stream %p: pitch unit ran out of input", (void *)&stream);
+    }
+    if (made == 0) return true;
+
+    // Output frames before the segment's first frame are the unit warming up.
+    const int64_t first = stream.processor.framesOut() - made -
+        stream.processor.latencyFrames() - stream.processor.prerollFrames();
+    const UInt32 skip = first < 0 ? (UInt32)std::min<int64_t>(-first, made) : 0u;
+    if (skip >= made) return true;
+    const CMTime time = CMTimeAdd(stream.segmentStart, CMTimeMake(first + skip, timescale));
+    const OSStatus bufferStatus = YTKACEPitchMakeSampleBuffer(stream, rendered, skip, made - skip, time, output);
+    if (bufferStatus != noErr || *output == nullptr) {
+        if (*output != nullptr) {
+            CFRelease(*output);
+            *output = nullptr;
+        }
+        if (!stream.loggedOutputError) {
+            stream.loggedOutputError = true;
+            YTKACEDebugLog(@"pitch", @"stream %p: PCM buffer failed (%d)", (void *)&stream, (int)bufferStatus);
+        }
+        stream.active = false;
+        return false;
+    }
+    return true;
+}
+
+// A flush: nothing queued so far may come out after it.
+void YTKACEPitchResetStream(RendererStream &stream) {
+    UnfairLockGuard guard(&stream.lock);
+    stream.generation.fetch_add(1);
+    stream.active = false;
+    if (stream.converter != nullptr) AudioConverterReset(stream.converter);
+    stream.processor.reset();
+}
+
+#pragma mark - AVPlayer item tap
+
+struct TapShared {
+    std::atomic<double> semitones{0.0};
+};
+
+struct TapStorage {
+    std::shared_ptr<TapShared> shared;
+    std::unique_ptr<PitchProcessor> processor;
+    CMTime lastEnd = kCMTimeInvalid;
+    bool active = false;
+};
+
+void YTKACEPitchTapInit(MTAudioProcessingTapRef tap, void *clientInfo, void **tapStorageOut) {
+    (void)tap;
+    TapStorage *storage = new TapStorage();
+    if (clientInfo != nullptr) storage->shared = *static_cast<std::shared_ptr<TapShared> *>(clientInfo);
+    *tapStorageOut = storage;
+}
+
+void YTKACEPitchTapFinalize(MTAudioProcessingTapRef tap) {
+    delete static_cast<TapStorage *>(MTAudioProcessingTapGetStorage(tap));
+}
+
+void YTKACEPitchTapPrepare(MTAudioProcessingTapRef tap, CMItemCount maxFrames,
+                           const AudioStreamBasicDescription *format) {
+    TapStorage *storage = static_cast<TapStorage *>(MTAudioProcessingTapGetStorage(tap));
+    if (storage == nullptr || format == nullptr) return;
+    storage->processor.reset();
+    storage->active = false;
+    storage->lastEnd = kCMTimeInvalid;
+    const bool planarFloat = format->mFormatID == kAudioFormatLinearPCM &&
+        (format->mFormatFlags & kAudioFormatFlagIsFloat) != 0 &&
+        (format->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0 &&
+        format->mBitsPerChannel == 32;
+    if (!planarFloat || format->mChannelsPerFrame == 0 || format->mChannelsPerFrame > YTKACEPitchMaxChannels ||
+        !(format->mSampleRate > 0.0)) {
+        YTKACEDebugLog(@"pitch", @"tap: %@ flags 0x%x, %u-bit, %u ch isn't planar float, passed through",
+                       YTKACEPitchFourCC(format->mFormatID), (unsigned)format->mFormatFlags,
+                       (unsigned)format->mBitsPerChannel, (unsigned)format->mChannelsPerFrame);
+        return;
+    }
+    std::unique_ptr<PitchProcessor> processor = std::make_unique<PitchProcessor>();
+    processor->setSemitones(storage->shared ? storage->shared->semitones.load(std::memory_order_relaxed) : 0.0);
+    const size_t reserve = (size_t)std::max<CMItemCount>(maxFrames, 0) * 4 + YTKACEPitchTapCushion;
+    const OSStatus status = processor->setUp(format->mSampleRate, format->mChannelsPerFrame,
+                                             YTKACEPitchTapCushion, reserve);
+    if (status != noErr) {
+        YTKACEDebugLog(@"pitch", @"tap: pitch unit failed (%d)", (int)status);
+        return;
+    }
+    YTKACEDebugLog(@"pitch", @"tap: %.0f Hz, %u ch, latency %.1f ms", format->mSampleRate,
+                   (unsigned)format->mChannelsPerFrame, processor->latency() * 1000.0);
+    storage->processor = std::move(processor);
+}
+
+void YTKACEPitchTapUnprepare(MTAudioProcessingTapRef tap) {
+    TapStorage *storage = static_cast<TapStorage *>(MTAudioProcessingTapGetStorage(tap));
+    if (storage == nullptr) return;
+    storage->processor.reset();
+    storage->active = false;
+}
+
+void YTKACEPitchTapProcess(MTAudioProcessingTapRef tap,
+                           CMItemCount numberFrames,
+                           MTAudioProcessingTapFlags flags,
+                           AudioBufferList *bufferList,
+                           CMItemCount *numberFramesOut,
+                           MTAudioProcessingTapFlags *flagsOut) {
+    CMTimeRange range = kCMTimeRangeInvalid;
+    const OSStatus status = MTAudioProcessingTapGetSourceAudio(tap, numberFrames, bufferList, flagsOut,
+                                                               &range, numberFramesOut);
+    if (status != noErr) {
+        *numberFramesOut = 0;
+        return;
+    }
+    TapStorage *storage = static_cast<TapStorage *>(MTAudioProcessingTapGetStorage(tap));
+    if (storage == nullptr || !storage->processor || !storage->shared) return;
+    PitchProcessor &processor = *storage->processor;
+
+    // A seek shows as a new stream or a jump in the item's time. Away from 1x
+    // the ranges after the speed effect may not line up exactly, so only a
+    // clear jump counts; a reset on every call would leave only silence.
+    bool restart = ((flags | *flagsOut) & kMTAudioProcessingTapFlag_StartOfStream) != 0;
+    if (CMTIMERANGE_IS_VALID(range)) {
+        if (CMTIME_IS_NUMERIC(storage->lastEnd)) {
+            const double gap = CMTimeGetSeconds(CMTimeSubtract(range.start, storage->lastEnd));
+            if (!std::isfinite(gap) || std::fabs(gap) > 0.5) restart = true;
+        }
+        storage->lastEnd = CMTimeRangeGetEnd(range);
+    } else {
+        storage->lastEnd = kCMTimeInvalid;
+    }
+
+    const double semitones = storage->shared->semitones.load(std::memory_order_relaxed);
+    if (std::fabs(semitones) < 0.001) {
+        storage->active = false;
+        return;
+    }
+    const CMItemCount frames = *numberFramesOut;
+    if (frames <= 0 || bufferList->mNumberBuffers != processor.channels()) return;
+    float *planes[YTKACEPitchMaxChannels] = {};
+    for (UInt32 channel = 0; channel < bufferList->mNumberBuffers; channel++) {
+        AudioBuffer &buffer = bufferList->mBuffers[channel];
+        if (buffer.mData == nullptr || buffer.mDataByteSize < (size_t)frames * sizeof(float)) return;
+        planes[channel] = static_cast<float *>(buffer.mData);
+    }
+    if (restart || !storage->active) {
+        processor.reset();
+        storage->active = true;
+    }
+    processor.setSemitones(semitones);
+    processor.push(planes, (UInt32)frames);
+    processor.render(planes, (UInt32)frames, 0);
+    // A failing unit would only give silence: the item plays unshifted until
+    // it's prepared again.
+    const OSStatus error = processor.takeError();
+    if (error != noErr) {
+        YTKACEDebugLog(@"pitch", @"tap: pitch unit render failed (%d), passed through", (int)error);
+        storage->processor.reset();
+        storage->active = false;
+    }
+}
+
+}  // namespace
+
+#pragma mark - Objects
+
+// Each of YouTube's renderers carries one, for as long as it lives.
+@interface YTKACEPitchStreamState : NSObject
+@property (nonatomic, readonly) RendererStream *stream;
+@end
+
+@implementation YTKACEPitchStreamState
+
+- (instancetype)init {
+    self = [super init];
+    if (self != nil) {
+        _stream = new RendererStream();
+    }
+    return self;
+}
+
+- (void)dealloc {
+    delete _stream;
+}
+
+@end
+
+// An item's tap amount, shared with the tap's own storage so either can
+// outlive the other.
+@interface YTKACEPitchItemContext : NSObject
+- (void *)tapClientInfo;
+- (void)setSemitones:(double)semitones;
+@end
+
+@implementation YTKACEPitchItemContext {
+    std::shared_ptr<TapShared> _shared;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self != nil) {
+        _shared = std::make_shared<TapShared>();
+    }
+    return self;
+}
+
+- (void *)tapClientInfo {
+    return &_shared;
+}
+
+- (void)setSemitones:(double)semitones {
+    _shared->semitones.store(semitones, std::memory_order_relaxed);
+}
+
+@end
+
+static const void *YTKACEPitchStateKey = &YTKACEPitchStateKey;
+static const void *YTKACEPitchItemKey = &YTKACEPitchItemKey;
+
+// What YouTube's renderers use now: read on HAM's render thread, written on
+// the main queue.
+static std::atomic<double> YTKACEYouTubePitchAmount{0.0};
+static std::atomic<bool> YTKACEFollowsSpeedApplied{false};
+static NSUInteger YTKACEPitchRequeueGeneration;
+
+static IMP OriginalCreateRenderer;
+static IMP OriginalRendererEnqueue;
+static IMP OriginalRendererFlush;
+static IMP OriginalAssetPlayerLoad;
+
+// YouTube's audio renderers.
+static NSHashTable *YTKACEPitchRenderers(void) {
+    static NSHashTable *table;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        table = [NSHashTable weakObjectsHashTable];
+    });
+    return table;
+}
+
+// Every item given a pitch, so a change of algorithm reaches them all.
+static NSHashTable *YTKACEPitchItems(void) {
+    static NSHashTable *table;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        table = [NSHashTable weakObjectsHashTable];
+    });
+    return table;
+}
+
+// The items YouTube's AVPlayer fallback plays, which follow YouTube's pitch.
+static NSHashTable *YTKACEPitchYouTubeItems(void) {
+    static NSHashTable *table;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        table = [NSHashTable weakObjectsHashTable];
+    });
+    return table;
+}
+
+static void YTKACEPitchTrack(NSHashTable *table, id object) {
+    if (object == nil) return;
+    @synchronized (table) {
+        [table addObject:object];
+    }
+}
+
+static NSArray *YTKACEPitchTracked(NSHashTable *table) {
+    NSArray *objects;
+    @synchronized (table) {
+        objects = table.allObjects;
+    }
+    return objects;
+}
+
+#pragma mark - Values
+
+double YTKACEClampPitch(double semitones) {
+    if (std::isnan(semitones)) return 0.0;
+    const double clamped = std::min(12.0, std::max(-12.0, semitones));
+    const double stepped = std::round(clamped * 2.0) / 2.0;
+    return stepped == 0.0 ? 0.0 : stepped;
+}
+
+NSString *YTKACEPitchText(double semitones) {
+    if (!std::isfinite(semitones)) return @"0";
+    const double tenths = std::round(semitones * 10.0) / 10.0;
+    if (std::fabs(tenths) < 0.05) return @"0";
+    const double magnitude = std::fabs(tenths);
+    NSString *number = std::fabs(magnitude - std::round(magnitude)) < 0.001
+        ? [NSString stringWithFormat:@"%.0f", magnitude]
+        : [NSString stringWithFormat:@"%.1f", magnitude];
+    return [(tenths > 0.0 ? @"+" : @"−") stringByAppendingString:number];
+}
+
+NSArray<NSNumber *> *YTKACEPitchPresets(void) {
+    return @[@-12, @-7, @-5, @-4, @-3, @-2, @-1, @0, @1, @2, @3, @4, @5, @7, @12];
+}
+
+static double YTKACEStoredYouTubePitch(void) {
+    id value = YTKACEPreferenceObject(YTKACEPitchSemitonesKey);
+    return YTKACEClampPitch([value respondsToSelector:@selector(doubleValue)] ? [value doubleValue] : 0.0);
+}
+
+static BOOL YTKACEStoredFollowsSpeed(void) {
+    return YTKACEFeatureEnabled(YTKACEPitchFollowsSpeedKey);
+}
+
+static void YTKACEPitchLoadPreferences(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        YTKACEYouTubePitchAmount.store(YTKACEStoredYouTubePitch());
+        YTKACEFollowsSpeedApplied.store(YTKACEStoredFollowsSpeed());
+    });
+}
+
+static void YTKACEPitchOnMain(dispatch_block_t block) {
+    if (NSThread.isMainThread) {
+        block();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), block);
+    }
+}
+
+#pragma mark - Applying
+
+// The renderer keeps seconds of audio queued. Seeking YouTube's player to where
+// it already is makes HAM flush that and queue it again, with the new pitch.
+static void YTKACEPitchRequeueYouTubeAudio(void) {
+    if (YTKACEPitchTracked(YTKACEPitchRenderers()).count == 0) return;
+    id controller = YTKACESponsorActiveController();
+    SEL timeSelector = NSSelectorFromString(@"currentVideoMediaTime");
+    SEL seekSelector = NSSelectorFromString(@"seekToTime:");
+    if (![controller respondsToSelector:timeSelector] || ![controller respondsToSelector:seekSelector]) {
+        YTKACEDebugLog(@"pitch", @"no player to requeue audio on");
+        return;
+    }
+    const double now = ((double (*)(id, SEL))objc_msgSend)(controller, timeSelector);
+    if (!std::isfinite(now) || now < 0.0) return;
+    ((void (*)(id, SEL, double))objc_msgSend)(controller, seekSelector, now);
+    YTKACEDebugLog(@"pitch", @"requeued YouTube's audio at %.2f s", now);
+}
+
+// Main queue only. Steps in quick succession seek once.
+static void YTKACEPitchScheduleRequeue(void) {
+    const NSUInteger generation = ++YTKACEPitchRequeueGeneration;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (generation == YTKACEPitchRequeueGeneration) YTKACEPitchRequeueYouTubeAudio();
+    });
+}
+
+static AVAudioTimePitchAlgorithm YTKACEPitchAlgorithm(BOOL follows) {
+    return follows ? AVAudioTimePitchAlgorithmVarispeed : AVAudioTimePitchAlgorithmTimeDomain;
+}
+
+// YTKACE doesn't hook the setter, so this is AVFoundation's own.
+static void YTKACEPitchSetRendererAlgorithm(AVSampleBufferAudioRenderer *renderer, BOOL follows) {
+    AVAudioTimePitchAlgorithm algorithm = YTKACEPitchAlgorithm(follows);
+    if (![renderer.audioTimePitchAlgorithm isEqualToString:algorithm]) {
+        renderer.audioTimePitchAlgorithm = algorithm;
+    }
+}
+
+static void YTKACEPitchSetItemAlgorithm(AVPlayerItem *item, BOOL follows) {
+    AVAudioTimePitchAlgorithm algorithm = YTKACEPitchAlgorithm(follows);
+    if (![item.audioTimePitchAlgorithm isEqualToString:algorithm]) {
+        item.audioTimePitchAlgorithm = algorithm;
+    }
+}
+
+// These two run on the main queue, from the setters and from settings that
+// write the keys directly; the same value twice does nothing.
+static void YTKACEPitchApplyYouTube(double semitones) {
+    YTKACEPitchLoadPreferences();
+    const double previous = YTKACEYouTubePitchAmount.exchange(semitones);
+    if (std::fabs(previous - semitones) < 0.001) return;
+    for (AVPlayerItem *item in YTKACEPitchTracked(YTKACEPitchYouTubeItems())) {
+        YTKACEApplyPitchToPlayerItem(item, semitones);
+    }
+    YTKACEPitchScheduleRequeue();
+    YTKACEDebugLog(@"pitch", @"YouTube pitch %@", YTKACEPitchText(semitones));
+    [NSNotificationCenter.defaultCenter postNotificationName:YTKACEPitchDidChangeNotification object:nil];
+}
+
+static void YTKACEPitchApplyFollows(BOOL follows) {
+    YTKACEPitchLoadPreferences();
+    const bool wanted = follows;
+    if (YTKACEFollowsSpeedApplied.exchange(wanted) == wanted) return;
+    for (AVSampleBufferAudioRenderer *renderer in YTKACEPitchTracked(YTKACEPitchRenderers())) {
+        YTKACEPitchSetRendererAlgorithm(renderer, follows);
+    }
+    for (AVPlayerItem *item in YTKACEPitchTracked(YTKACEPitchItems())) {
+        YTKACEPitchSetItemAlgorithm(item, follows);
+    }
+    // At 1x the two algorithms sound the same, so the queued audio can stay.
+    if (std::fabs(YTKACECurrentPlaybackRate() - 1.0) > 0.01) YTKACEPitchScheduleRequeue();
+    YTKACEDebugLog(@"pitch", @"pitch follows speed %@", follows ? @"on" : @"off");
+    [NSNotificationCenter.defaultCenter postNotificationName:YTKACEPitchDidChangeNotification object:nil];
+}
+
+double YTKACEYouTubePitch(void) {
+    return YTKACEStoredYouTubePitch();
+}
+
+void YTKACESetYouTubePitch(double semitones) {
+    const double value = YTKACEClampPitch(semitones);
+    if (YTKACEPreferenceObject(YTKACEPitchSemitonesKey) == nil ||
+        std::fabs(YTKACEStoredYouTubePitch() - value) >= 0.001) {
+        YTKACESetPreferenceObject(YTKACEPitchSemitonesKey, @(value));
+    }
+    YTKACEPitchOnMain(^{
+        YTKACEPitchApplyYouTube(YTKACEStoredYouTubePitch());
+    });
+}
+
+BOOL YTKACEPitchFollowsSpeed(void) {
+    return YTKACEStoredFollowsSpeed();
+}
+
+void YTKACESetPitchFollowsSpeed(BOOL follows) {
+    const BOOL wanted = follows ? YES : NO;
+    if (YTKACEStoredFollowsSpeed() != wanted) YTKACESetPreference(YTKACEPitchFollowsSpeedKey, wanted);
+    YTKACEPitchOnMain(^{
+        YTKACEPitchApplyFollows(YTKACEStoredFollowsSpeed());
+    });
+}
+
+#pragma mark - Player items
+
+static void YTKACEPitchAttachTap(AVPlayerItem *item, YTKACEPitchItemContext *context) {
+    AVAsset *asset = item.asset;
+    if (asset == nil) return;
+    __weak AVPlayerItem *weakItem = item;
+    void (^attach)(void) = ^{
+        AVPlayerItem *target = weakItem;
+        if (target == nil) return;
+        AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
+        if (track == nil) {
+            YTKACEDebugLog(@"pitch", @"item %p: no audio track for a tap", (__bridge void *)target);
+            return;
+        }
+        MTAudioProcessingTapCallbacks callbacks = {};
+        callbacks.version = kMTAudioProcessingTapCallbacksVersion_0;
+        callbacks.clientInfo = [context tapClientInfo];
+        callbacks.init = YTKACEPitchTapInit;
+        callbacks.finalize = YTKACEPitchTapFinalize;
+        callbacks.prepare = YTKACEPitchTapPrepare;
+        callbacks.unprepare = YTKACEPitchTapUnprepare;
+        callbacks.process = YTKACEPitchTapProcess;
+        MTAudioProcessingTapRef tap = NULL;
+        const OSStatus status = MTAudioProcessingTapCreate(kCFAllocatorDefault, &callbacks,
+                                                           kMTAudioProcessingTapCreationFlag_PostEffects, &tap);
+        if (status != noErr || tap == NULL) {
+            YTKACEDebugLog(@"pitch", @"item %p: tap failed (%d)", (__bridge void *)target, (int)status);
+            return;
+        }
+        AVMutableAudioMixInputParameters *parameters =
+            [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:track];
+        parameters.audioTapProcessor = tap;
+        CFRelease(tap);
+        // Another track's settings, if the item had any, stay.
+        NSMutableArray<AVAudioMixInputParameters *> *inputs = [NSMutableArray array];
+        for (AVAudioMixInputParameters *existing in target.audioMix.inputParameters) {
+            if (existing.trackID != track.trackID) [inputs addObject:existing];
+        }
+        [inputs addObject:parameters];
+        AVMutableAudioMix *mix = [AVMutableAudioMix audioMix];
+        mix.inputParameters = inputs;
+        target.audioMix = mix;
+        YTKACEDebugLog(@"pitch", @"item %p: pitch tap attached", (__bridge void *)target);
+    };
+    // A remote item's tracks load over the network, never on the caller's thread.
+    if ([asset statusOfValueForKey:@"tracks" error:nil] == AVKeyValueStatusLoaded) {
+        attach();
+        return;
+    }
+    [asset loadValuesAsynchronouslyForKeys:@[@"tracks"] completionHandler:^{
+        dispatch_async(dispatch_get_main_queue(), attach);
+    }];
+}
+
+void YTKACEApplyPitchToPlayerItem(AVPlayerItem *item, double semitones) {
+    if (![item isKindOfClass:AVPlayerItem.class]) return;
+    const double amount = YTKACEClampPitch(semitones);
+    const BOOL follows = YTKACEPitchFollowsSpeed();
+    // Tracked even when left alone, so switching follows speed on reaches it.
+    YTKACEPitchTrack(YTKACEPitchItems(), item);
+    YTKACEPitchItemContext *context = nil;
+    BOOL attach = NO;
+    @synchronized (YTKACEPitchItems()) {
+        context = objc_getAssociatedObject(item, YTKACEPitchItemKey);
+        // No tap until there's a pitch to apply; once there, it stays and
+        // only its amount changes.
+        if (context == nil && std::fabs(amount) >= 0.001) {
+            context = [YTKACEPitchItemContext new];
+            objc_setAssociatedObject(item, YTKACEPitchItemKey, context, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            attach = YES;
+        }
+    }
+    // Never given a pitch and not following speed: the item plays as it
+    // always did, its algorithm untouched.
+    if (context == nil && !follows) return;
+    YTKACEPitchSetItemAlgorithm(item, follows);
+    if (context == nil) return;
+    [context setSemitones:amount];
+    if (attach) YTKACEPitchAttachTap(item, context);
+}
+
+#pragma mark - Hooks
+
+// Only HAM's renderers get a state, so the Shorts editor's renderer is left
+// alone. A renderer HAM rebuilds is picked up the same way.
+static void YTKACEPitchAdoptRenderer(id owner) {
+    SEL selector = NSSelectorFromString(@"underlyingRenderer");
+    if (![owner respondsToSelector:selector]) return;
+    id renderer = ((id (*)(id, SEL))objc_msgSend)(owner, selector);
+    if (![renderer isKindOfClass:AVSampleBufferAudioRenderer.class]) return;
+    if (objc_getAssociatedObject(renderer, YTKACEPitchStateKey) == nil) {
+        objc_setAssociatedObject(renderer, YTKACEPitchStateKey, [YTKACEPitchStreamState new],
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    YTKACEPitchTrack(YTKACEPitchRenderers(), renderer);
+    // YouTube has just set TimeDomain here.
+    if (YTKACEPitchFollowsSpeed()) YTKACEPitchSetRendererAlgorithm(renderer, YES);
+}
+
+static BOOL YTKACEPitchCreateRenderer(id self, SEL _cmd, NSError *__autoreleasing *error) {
+    if (OriginalCreateRenderer == NULL) return NO;
+    const BOOL created =
+        ((BOOL (*)(id, SEL, NSError *__autoreleasing *))OriginalCreateRenderer)(self, _cmd, error);
+    if (created) YTKACEPitchAdoptRenderer(self);
+    return created;
+}
+
+static void YTKACEPitchRendererEnqueue(id self, SEL _cmd, CMSampleBufferRef buffer) {
+    if (OriginalRendererEnqueue == NULL) return;
+    YTKACEPitchStreamState *state = buffer != NULL ? objc_getAssociatedObject(self, YTKACEPitchStateKey) : nil;
+    if (state != nil) {
+        RendererStream *stream = state.stream;
+        CMSampleBufferRef processed = NULL;
+        uint32_t generation = 0;
+        if (YTKACEPitchProcessBuffer(*stream, buffer, YTKACEYouTubePitchAmount.load(), &processed, &generation)) {
+            if (processed != NULL) {
+                // Made before a flush that has since come in: it belongs before it.
+                if (stream->generation.load() == generation) {
+                    ((void (*)(id, SEL, CMSampleBufferRef))OriginalRendererEnqueue)(self, _cmd, processed);
+                }
+                CFRelease(processed);
+            }
+            return;
+        }
+    }
+    ((void (*)(id, SEL, CMSampleBufferRef))OriginalRendererEnqueue)(self, _cmd, buffer);
+}
+
+static void YTKACEPitchResetRenderer(id renderer) {
+    if (renderer == nil) return;
+    YTKACEPitchStreamState *state = objc_getAssociatedObject(renderer, YTKACEPitchStateKey);
+    if (state != nil) YTKACEPitchResetStream(*state.stream);
+}
+
+static void YTKACEPitchRendererFlush(id self, SEL _cmd) {
+    YTKACEPitchResetRenderer(self);
+    if (OriginalRendererFlush != NULL) ((void (*)(id, SEL))OriginalRendererFlush)(self, _cmd);
+}
+
+// YouTube's AVPlayer fallback (AirPlay, offline, DRM, the HLS fix) sets
+// TimeDomain on its item in -load.
+static void YTKACEPitchAssetPlayerLoad(id self, SEL _cmd) {
+    if (OriginalAssetPlayerLoad != NULL) ((void (*)(id, SEL))OriginalAssetPlayerLoad)(self, _cmd);
+    SEL selector = NSSelectorFromString(@"playerItem");
+    if (![self respondsToSelector:selector]) return;
+    id item = ((id (*)(id, SEL))objc_msgSend)(self, selector);
+    if (![item isKindOfClass:AVPlayerItem.class]) return;
+    YTKACEPitchTrack(YTKACEPitchYouTubeItems(), item);
+    // A tap may not run on HLS; the algorithm still does.
+    YTKACEApplyPitchToPlayerItem(item, YTKACEYouTubePitchAmount.load());
+}
+
+void YTKACEInstallPitchHooks(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        YTKACEPitchLoadPreferences();
+        const BOOL create = YTKACEInstallInstanceHook(
+            @"HAMSBARAudioTrackRenderer", @"createRendererAndReturnError:",
+            (IMP)YTKACEPitchCreateRenderer, &OriginalCreateRenderer);
+        const BOOL enqueue = YTKACEInstallInstanceHook(
+            @"AVSampleBufferAudioRenderer", @"enqueueSampleBuffer:",
+            (IMP)YTKACEPitchRendererEnqueue, &OriginalRendererEnqueue);
+        const BOOL flush = YTKACEInstallInstanceHook(
+            @"AVSampleBufferAudioRenderer", @"flush",
+            (IMP)YTKACEPitchRendererFlush, &OriginalRendererFlush);
+        const BOOL load = YTKACEInstallInstanceHook(
+            @"MLAVAssetPlayer", @"load",
+            (IMP)YTKACEPitchAssetPlayerLoad, &OriginalAssetPlayerLoad);
+
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        // The system can flush on its own without calling -flush.
+        [center addObserverForName:AVSampleBufferAudioRendererWasFlushedAutomaticallyNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(NSNotification *note) {
+            YTKACEPitchResetRenderer(note.object);
+        }];
+        // Settings write the keys directly.
+        [center addObserverForName:YTKACEPreferencesDidChangeNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(NSNotification *note) {
+            id key = note.userInfo[@"key"];
+            if (![key isKindOfClass:NSString.class]) return;
+            if ([key isEqualToString:YTKACEPitchSemitonesKey]) {
+                YTKACEPitchOnMain(^{
+                    YTKACEPitchApplyYouTube(YTKACEStoredYouTubePitch());
+                });
+            } else if ([key isEqualToString:YTKACEPitchFollowsSpeedKey]) {
+                YTKACEPitchOnMain(^{
+                    YTKACEPitchApplyFollows(YTKACEStoredFollowsSpeed());
+                });
+            }
+        }];
+        YTKACEDebugLog(@"pitch", @"hooks create=%d enqueue=%d flush=%d load=%d, pitch %@, follows speed %d",
+                       create, enqueue, flush, load, YTKACEPitchText(YTKACEYouTubePitchAmount.load()),
+                       YTKACEFollowsSpeedApplied.load() ? 1 : 0);
+    });
+}

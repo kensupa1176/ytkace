@@ -75,6 +75,20 @@ typedef void (^YTKACEDownloadResultHandler)(YTKACEDownloadOutcome outcome);
                          clipStart:(NSTimeInterval)clipStart
                            clipEnd:(NSTimeInterval)clipEnd
                             result:(nullable YTKACEDownloadResultHandler)result;
+// The same, saved with Pitch: audioEffect is {"semitones", "speed"} as the
+// download menu sets it, nil for none.
+- (BOOL)enqueueDownloadForResponse:(id)response
+                           quality:(NSInteger)quality
+                         audioOnly:(BOOL)audioOnly
+                     savesToPhotos:(BOOL)savesToPhotos
+                        sharesFile:(BOOL)sharesFile
+                            folder:(nullable NSString *)folder
+                       folderIndex:(NSInteger)folderIndex
+                         orderBase:(nullable NSDate *)orderBase
+                         clipStart:(NSTimeInterval)clipStart
+                           clipEnd:(NSTimeInterval)clipEnd
+                            result:(nullable YTKACEDownloadResultHandler)result
+                       audioEffect:(nullable NSDictionary *)audioEffect;
 - (void)beginBatchSharing;
 - (void)flushBatchSharingFromView:(nullable UIView *)sourceView;
 - (void)resolvePlaylistDestinationFromView:(nullable UIView *)sourceView

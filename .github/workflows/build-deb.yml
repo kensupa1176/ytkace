@@ -49,10 +49,14 @@ jobs:
 
       - name: Build
         run: |
+          # Compiler errors become annotations, readable from the API without
+          # opening the log; colour codes are stripped so the matcher sees them.
+          echo "::add-matcher::.github/clang-matcher.json"
+          set -o pipefail
           make clean
           make package FINALPACKAGE=1 \
             THEOS_PACKAGE_SCHEME="${{ matrix.scheme }}" \
-            DISABLE_ROOTLESS_COMPAT_WARNING=1
+            DISABLE_ROOTLESS_COMPAT_WARNING=1 2>&1 | sed -u 's/\x1b\[[0-9;]*m//g'
 
       - name: Name package
         id: name
