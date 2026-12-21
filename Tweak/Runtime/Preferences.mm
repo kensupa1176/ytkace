@@ -258,6 +258,11 @@ void YTKACERegisterDefaults(void) {
         @"YTKACE.Preference.SponsorBlock.SkipAlertSeconds": @4.0,
         @"YTKACE.Preference.SponsorBlock.UnskipAlertSeconds": @4.0,
         @"YTKACE.Preference.Downloads.ClearOnStartup": @NO,
+        // Which conversion of the separation model to fetch: off is the
+        // lighter one, which is what every device should want. Registered
+        // rather than left unwritten, like the switches around it; StemModel
+        // reads it straight out of the defaults.
+        @"YTKACE.Preference.Downloads.StemModelExact": @NO,
         YTKACEDownloadsExcludedFromBackupKey: @NO,
         @"YTKACE.Preference.Tabs.Hidden.Create": @YES,
         @"YTKACE.Preference.Tabs.Hidden.Music": @YES,

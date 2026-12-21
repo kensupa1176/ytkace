@@ -104,6 +104,28 @@ static NSDictionary *YTKACEToggleDetail(NSString *title,
     };
 }
 
+typedef BOOL (^YTKACEBoolReader)(void);
+typedef void (^YTKACEBoolWriter)(BOOL enabled);
+
+// A switch the feature itself owns: it is read and written through the two
+// calls rather than straight out of the preference, so a default other than
+// NO, or anything that has to happen on the way, stays in one place. `key` is
+// still the preference behind it, for the search index and the restart check.
+// `reloads` redraws the page afterwards, for a switch that changes what the
+// rows above it say.
+static NSDictionary *YTKACEToggleBlockDetail(NSString *title,
+                                             NSString *subtitle,
+                                             NSString *key,
+                                             BOOL reloads,
+                                             YTKACEBoolReader reader,
+                                             YTKACEBoolWriter writer) {
+    NSMutableDictionary *row = [YTKACEToggleDetail(title, subtitle, key) mutableCopy];
+    row[@"reader"] = [reader copy];
+    row[@"writer"] = [writer copy];
+    row[@"reloads"] = @(reloads);
+    return row;
+}
+
 static NSDictionary *YTKACEPickerDetail(NSString *title,
                                         NSString *subtitle,
                                         NSString *key,
@@ -961,8 +983,13 @@ willDisplayHeaderView:(UIView *)view
         UISwitch *toggle = [UISwitch new];
         toggle.transform = CGAffineTransformMakeScale(0.95, 0.95);
         toggle.onTintColor = YTKACEAccentColor();
-        id stored = YTKACEPreferenceObject(item[@"key"]);
-        toggle.on = [stored respondsToSelector:@selector(boolValue)] && [stored boolValue];
+        YTKACEBoolReader reader = item[@"reader"];
+        if (reader != nil) {
+            toggle.on = reader();
+        } else {
+            id stored = YTKACEPreferenceObject(item[@"key"]);
+            toggle.on = [stored respondsToSelector:@selector(boolValue)] && [stored boolValue];
+        }
         objc_setAssociatedObject(toggle,
                                  YTKACEItemAssociation,
                                  item,
@@ -1201,7 +1228,17 @@ willDisplayHeaderView:(UIView *)view
 - (void)toggleChanged:(UISwitch *)sender {
     NSDictionary *item = objc_getAssociatedObject(sender, YTKACEItemAssociation);
     NSString *key = item[@"key"];
-    YTKACESetPreference(key, sender.isOn);
+    YTKACEBoolWriter writer = item[@"writer"];
+    if (writer != nil) {
+        writer(sender.isOn);
+    } else {
+        YTKACESetPreference(key, sender.isOn);
+    }
+    // What a row above says can depend on this switch, so the page is built
+    // again; the switch is drawn back on from the same value it just wrote.
+    if ([item[@"reloads"] boolValue]) {
+        [self refreshDefinition];
+    }
     if ([key isEqualToString:YTKACEOLEDKey]) {
         YTKACEApplyAppearance(self);
         self.tableView.backgroundColor = YTKACESettingsBackground();
@@ -2727,6 +2764,13 @@ static NSDictionary *YTKACEBackupDefinition(void) {
     ], @[YTKACELocalized(@"BACKUP"), YTKACELocalized(@"INCLUDED")]);
 }
 
+// The preference behind the switch that picks the exact model. It is read and
+// written through YTKACEStemModelUsesExact and YTKACESetStemModelUsesExact,
+// which the separator owns; the name is only here for the search index and
+// the restart check.
+static NSString *const YTKACEStemModelExactKey =
+    @"YTKACE.Preference.Downloads.StemModelExact";
+
 static NSString *YTKACEStemByteText(unsigned long long bytes) {
     return [NSByteCountFormatter stringFromByteCount:(long long)bytes
                                           countStyle:NSByteCountFormatterCountStyleFile];
@@ -3046,6 +3090,13 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
         ],
         @[
             YTKACEInfo(@"Processing Data", ^NSString *{ return YTKACEStemModelStatusText(); }),
+            // The size Processing Data shows is the model this switch picks,
+            // so the page is built again when it moves.
+            YTKACEToggleBlockDetail(@"Accurate Model (2× Size)",
+                @"Try this if separated songs come out silent. The data for it is fetched the next time a song is separated.",
+                YTKACEStemModelExactKey, YES,
+                ^BOOL { return YTKACEStemModelUsesExact(); },
+                ^(BOOL exact) { YTKACESetStemModelUsesExact(exact); }),
             YTKACEActionDetail(@"Download Now",
                 @"Gets the processing data, so the first song doesn't wait for it.",
                 fetchStemModel),
@@ -3053,10 +3104,12 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
                 YTKACEActionDetail(@"Delete to Free Space",
                                    @"Removes the processing data. It is fetched again when needed.",
                                    removeStemModel),
-                @"Hold a file in the library and pick Backing Track Only or Vocals Only to take a "
-                @"song apart on this iPhone. It needs iOS 16 or later, takes tens of seconds a song, "
-                @"and the result is never perfect: a little of the voice stays in the backing track, "
-                @"and the voice keeps its echo.")
+                @"Hold a file in the library, pick Separate Audio, and choose what to keep: the "
+                @"drums, the bass, the voice, Other — guitars, pianos, strings, whatever is left "
+                @"— or everything but the voice. Those four parts are all the model knows, so a "
+                @"way of playing, like an arpeggio or a solo, can't be asked for. It needs iOS 16 "
+                @"or later, takes tens of seconds a song, and the result is never perfect: a "
+                @"little of the voice stays in the backing track, and the voice keeps its echo.")
         ],
         @[
             YTKACEToggleDetail(@"Exclude Downloads from iCloud Backup",

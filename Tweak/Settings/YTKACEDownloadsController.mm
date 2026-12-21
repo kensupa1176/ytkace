@@ -1671,19 +1671,14 @@ didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
                              symbol:@"info.circle" handler:^(__unused UIAlertAction *action) {
             [self showInfoForURL:url];
         }] ?: NSNull.null,
-        // Only where the model can run at all; on iOS 15 the rows aren't there.
+        // Only where the model can run at all; on iOS 15 the row isn't there.
+        // One row for all five parts: listed one under the other they would
+        // push everything else in this menu off the screen.
         YTKACEStemSeparationAvailable()
-            ? ([self nativeActionWithTitle:YTKACELocalized(@"Backing Track Only")
-                                     asset:@"yt_outline_music_24pt" symbol:@"music.note"
+            ? ([self nativeActionWithTitle:YTKACELocalized(@"Separate Audio")
+                                     asset:@"yt_outline_music_24pt" symbol:@"waveform"
                                    handler:^(__unused UIAlertAction *action) {
-                [self beginStemSeparationForURL:url kind:YTKACEStemBacking];
-            }] ?: NSNull.null)
-            : (id)NSNull.null,
-        YTKACEStemSeparationAvailable()
-            ? ([self nativeActionWithTitle:YTKACELocalized(@"Vocals Only")
-                                     asset:@"yt_outline_mic_24pt" symbol:@"mic"
-                                   handler:^(__unused UIAlertAction *action) {
-                [self beginStemSeparationForURL:url kind:YTKACEStemVocals];
+                [self showStemKindMenuForURL:url sourceView:sourceView];
             }] ?: NSNull.null)
             : (id)NSNull.null,
         [self nativeActionWithTitle:YTKACELocalized(@"Save to Photos") asset:@"ig_icon_photo_outline_24_Normal"
@@ -1738,13 +1733,9 @@ didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
             [self showInfoForURL:url];
         })];
     if (YTKACEStemSeparationAvailable()) {
-        [menu addAction:YTKACEMenuAction(YTKACELocalized(@"Backing Track Only"), @"music.note",
+        [menu addAction:YTKACEMenuAction(YTKACELocalized(@"Separate Audio"), @"waveform",
             UIAlertActionStyleDefault, ^(__unused UIAlertAction *action) {
-                [self beginStemSeparationForURL:url kind:YTKACEStemBacking];
-            })];
-        [menu addAction:YTKACEMenuAction(YTKACELocalized(@"Vocals Only"), @"mic",
-            UIAlertActionStyleDefault, ^(__unused UIAlertAction *action) {
-                [self beginStemSeparationForURL:url kind:YTKACEStemVocals];
+                [self showStemKindMenuForURL:url sourceView:sourceView];
             })];
     }
     [menu addAction:YTKACEMenuAction(YTKACELocalized(@"Save to Photos"), @"photo", UIAlertActionStyleDefault,
@@ -1771,6 +1762,55 @@ didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
         ^(__unused UIAlertAction *action) {
             [self confirmDeleteAll];
         })];
+    [menu addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Cancel")
+        style:UIAlertActionStyleCancel handler:nil]];
+    if (menu.popoverPresentationController != nil) {
+        menu.popoverPresentationController.sourceView = sourceView;
+        menu.popoverPresentationController.sourceRect = sourceView.bounds;
+    }
+    [self presentViewController:menu animated:YES completion:nil];
+}
+
+// The parts the model can write, behind the one Separate Audio row. The names
+// are the separator's, so a part is spelled the same here, in the file it
+// writes and in the download card.
+- (void)showStemKindMenuForURL:(NSURL *)url sourceView:(UIView *)sourceView {
+    // The two a karaoke track is made of first, then the three the backing
+    // track itself is made of.
+    NSArray<NSNumber *> *kinds = @[
+        @(YTKACEStemBacking), @(YTKACEStemVocals), @(YTKACEStemDrums),
+        @(YTKACEStemBass), @(YTKACEStemOther)
+    ];
+    // One glyph per part, in the same order. SF Symbols has no drum, so the
+    // metronome stands in for the rhythm.
+    NSArray<NSString *> *symbols = @[
+        @"music.note", @"mic", @"metronome", @"waveform", @"guitars"
+    ];
+    NSString *title = YTKACELocalized(@"Separate Audio");
+    NSMutableArray *actions = [NSMutableArray arrayWithCapacity:kinds.count];
+    for (NSUInteger index = 0; index < kinds.count; index++) {
+        const YTKACEStemKind kind = (YTKACEStemKind)kinds[index].integerValue;
+        id action = [self nativeActionWithTitle:YTKACEStemKindName(kind)
+                                          asset:@"" symbol:symbols[index]
+                                        handler:^(__unused UIAlertAction *alertAction) {
+            [self beginStemSeparationForURL:url kind:kind];
+        }];
+        [actions addObject:action ?: NSNull.null];
+    }
+    if ([self presentNativeLibrarySheetWithTitle:title actions:actions sourceView:sourceView]) {
+        return;
+    }
+    // YouTube's own sheet isn't there, so the same five rows as a plain one.
+    UIAlertController *menu = [UIAlertController alertControllerWithTitle:title
+        message:url.lastPathComponent.stringByDeletingPathExtension
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSUInteger index = 0; index < kinds.count; index++) {
+        const YTKACEStemKind kind = (YTKACEStemKind)kinds[index].integerValue;
+        [menu addAction:YTKACEMenuAction(YTKACEStemKindName(kind), symbols[index],
+            UIAlertActionStyleDefault, ^(__unused UIAlertAction *action) {
+                [self beginStemSeparationForURL:url kind:kind];
+            })];
+    }
     [menu addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Cancel")
         style:UIAlertActionStyleCancel handler:nil]];
     if (menu.popoverPresentationController != nil) {

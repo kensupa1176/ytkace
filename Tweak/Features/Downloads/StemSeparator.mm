@@ -14,40 +14,77 @@
 #import <stdlib.h>
 #import <string.h>
 
-// The model (UVR-MDX-NET-Inst_HQ_3, converted to CoreML) is only the learned
-// core: the spectrogram it eats and the one it gives back are made out here.
+// The model (SCNet, converted to Core ML) is only the learned core: the
+// spectrogram it eats and the sixteen planes it hands back are made out here.
 // Every number below is part of the contract it was traced with, so a change to
-// any of them doesn't fail loudly - it quietly ruins the sound or swaps the two
-// stems. n_fft is 6144 = 3 * 2^11.
-static const size_t YTKACEStemFFT = 6144;
+// any of them doesn't fail loudly - it quietly ruins the sound or shuffles the
+// parts. The FFTs along the time axis inside the network were replaced by
+// constant matrices, which is why the segment length cannot be moved at all.
+static const size_t YTKACEStemFFT = 4096;
 static const size_t YTKACEStemHop = 1024;
-// n_fft/2 bins: the Nyquist bin is dropped, and the same number happens to be
-// the padding each end of a frame needs.
-static const size_t YTKACEStemBins = YTKACEStemFFT / 2;
+// n_fft/2 + 1 bins: this model keeps the Nyquist bin, where the one before it
+// dropped it.
+static const size_t YTKACEStemBins = YTKACEStemFFT / 2 + 1;
 static const size_t YTKACEStemPad = YTKACEStemFFT / 2;
-static const size_t YTKACEStemFrames = 256;             // dim_t
-static const size_t YTKACEStemPlanes = 4;               // L_re, L_im, R_re, R_im
+static const size_t YTKACEStemFrames = 476;
+static const size_t YTKACEStemPlanes = 4;   // L_re, L_im, R_re, R_im
+static const size_t YTKACEStemPartCount = 4;
+static const size_t YTKACEStemOutPlanes = YTKACEStemPartCount * YTKACEStemPlanes;
 static const double YTKACEStemRate = 44100.0;
 
-// A chunk is hop * (dim_t - 1) samples, not hop * dim_t: with the centred
-// padding a run of L samples gives L/hop + 1 frames, so 261120 is what comes to
-// the 256 frames the model's shape asks for. 262144 would give 257.
-static const size_t YTKACEStemChunk = YTKACEStemHop * (YTKACEStemFrames - 1);
-// The first and last n_fft/2 samples a chunk rebuilds sit against its own edge,
-// where neither the window sum nor the model's view of the sound is whole, so
-// each chunk keeps its middle and the chunks overlap by twice the padding.
-static const size_t YTKACEStemKeep = YTKACEStemChunk - 2 * YTKACEStemPad;
-// A chunk is held with the centred padding around it, which is also exactly how
-// far the last frame reaches: 255 * 1024 + 6144.
-static const size_t YTKACEStemSpan = YTKACEStemChunk + 2 * YTKACEStemPad;
-// Where this chunk's own first kept sample sits in that buffer: once for the
-// centred padding, once for the half chunk that belongs to the chunk before.
-static const size_t YTKACEStemHead = 2 * YTKACEStemPad;
+// The parts the model gives back, in the order it gives them.
+static const size_t YTKACEStemPartDrums = 0;
+static const size_t YTKACEStemPartBass = 1;
+static const size_t YTKACEStemPartOther = 2;
+static const size_t YTKACEStemPartVocals = 3;
 
-// A periodic Hann window squared and summed every hop is flat, at 3/8 of the
-// window count: 6144/1024 = 6 windows, 6 * 0.375 = 2.25. Dividing the
-// overlap-add by it is what makes the rebuild exact.
-static const float YTKACEStemCola = (float)(YTKACEStemFFT / YTKACEStemHop) * 0.375f;
+// The names the conversion gave the two features. Read off the .mlmodel of
+// both packages: spec (1, 4, 2049, 476) in, stems (1, 16, 2049, 476) out.
+static NSString *const YTKACEStemInputName = @"spec";
+static NSString *const YTKACEStemOutputName = @"stems";
+
+// A chunk is hop * (frames - 1) samples, not hop * frames: with the centred
+// padding a run of L samples gives L/hop + 1 frames, so 486400 is what comes to
+// the 476 frames the model's shape asks for. 487424 would give 477. That is
+// 11.03 seconds, the "eleven second segment" the model was trained on.
+static const size_t YTKACEStemChunk = YTKACEStemHop * (YTKACEStemFrames - 1);
+// Chunks are laid over each other by a quarter and crossfaded, so each one
+// moves on by the other three quarters.
+static const size_t YTKACEStemOverlap = YTKACEStemChunk / 4;
+static const size_t YTKACEStemStride = YTKACEStemChunk - YTKACEStemOverlap;
+// A chunk is held with the centred padding around it, which is also exactly how
+// far the last frame reaches: 475 * 1024 + 4096.
+static const size_t YTKACEStemSpan = YTKACEStemChunk + 2 * YTKACEStemPad;
+
+static_assert(YTKACEStemFFT == 4096,
+              "the scales below are written with sqrt(n_fft) as the exact 64");
+static_assert(YTKACEStemFFT % YTKACEStemHop == 0,
+              "a rectangular window only sums flat when the hop divides n_fft");
+static_assert(YTKACEStemChunk % 4 == 0, "a quarter of a chunk has to be whole samples");
+// The crossfade only ever mixes two chunks, and keeps the quarter it shares
+// with the next one in a buffer of exactly that size.
+static_assert(2 * YTKACEStemOverlap <= YTKACEStemChunk,
+              "a sample must not be reached by more than two chunks");
+static_assert(YTKACEStemPad < YTKACEStemChunk, "one mirror has to fill the padding");
+
+// torch.stft(normalized=True) multiplies the forward transform by
+// frame_length^-0.5, which is 1/sqrt(n_fft) here, and vDSP's forward real DFT
+// comes out at twice the mathematical transform. Both go on the bins at once.
+// Checked against an unwindowed, centred, normalised reference: exact.
+static const float YTKACEStemForwardScale = 0.5f / 64.0f;
+// The rebuild undoes that: the model answers in those same normalised units, so
+// the bins want sqrt(n_fft) back, and vDSP's inverse leaves the 1/n_fft of the
+// mathematical transform to the caller - sqrt(n)/n is 1/sqrt(n). The division
+// by the summed window, which is flat at n_fft/hop for a rectangular one, is
+// folded in here too; `taper` below is what is left of it at the two ends.
+static const float YTKACEStemInverseScale =
+    (1.0f / 64.0f) / (float)(YTKACEStemFFT / YTKACEStemHop);
+
+// Apple's simulator handed the fp16 package back as nothing but zeros. No real
+// part of a song is this quiet for eleven seconds, so a rebuild this small out
+// of a chunk that had sound in it is the model's doing, not the music's.
+static const float YTKACEStemSilent = 1.0e-7f;
+static const float YTKACEStemAudible = 1.0e-4f;
 
 // Fetching the model, when it has to happen at all, is the first fifth of what
 // the caller shows.
@@ -60,13 +97,66 @@ static const size_t YTKACEStemWriteChunk = 32768;
 // YouTube's own process, where a second run is what gets the whole app stopped.
 static std::atomic<bool> YTKACEStemBusy(false);
 
+#pragma mark - The parts
+
+NSString *YTKACEStemKindName(YTKACEStemKind kind) {
+    switch (kind) {
+        case YTKACEStemBacking: return YTKACELocalized(@"Backing");
+        case YTKACEStemVocals: return YTKACELocalized(@"Vocals");
+        case YTKACEStemDrums: return YTKACELocalized(@"Drums");
+        // Not the plain "Bass", which this build already shows for the
+        // equalizer's low band ("低音" in Japanese); the instrument needs a key
+        // of its own.
+        case YTKACEStemBass: return YTKACELocalized(@"Bass Line");
+        case YTKACEStemOther: return YTKACELocalized(@"Other");
+    }
+    return YTKACELocalized(@"Backing");
+}
+
+NSString *YTKACEStemKindSuffix(YTKACEStemKind kind) {
+    // " [Vocals]", the shape the library has written since this feature
+    // started. The name is localized, so the two characters a file name cannot
+    // hold are taken out of it rather than trusted not to turn up.
+    NSString *name = YTKACEStemKindName(kind);
+    name = [name stringByReplacingOccurrencesOfString:@"/" withString:@"-"];
+    name = [name stringByReplacingOccurrencesOfString:@":" withString:@"-"];
+    return [NSString stringWithFormat:@" [%@]", name];
+}
+
+// Which of the model's four parts make up `kind`, and how many. Backing is
+// added up out of the other three rather than taken off the mix: see
+// YTKACEStemSynthesise.
+static size_t YTKACEStemPartsForKind(YTKACEStemKind kind, size_t *parts) {
+    switch (kind) {
+        case YTKACEStemDrums:
+            parts[0] = YTKACEStemPartDrums;
+            return 1;
+        case YTKACEStemBass:
+            parts[0] = YTKACEStemPartBass;
+            return 1;
+        case YTKACEStemOther:
+            parts[0] = YTKACEStemPartOther;
+            return 1;
+        case YTKACEStemVocals:
+            parts[0] = YTKACEStemPartVocals;
+            return 1;
+        case YTKACEStemBacking:
+            parts[0] = YTKACEStemPartDrums;
+            parts[1] = YTKACEStemPartBass;
+            parts[2] = YTKACEStemPartOther;
+            return 3;
+    }
+    return 0;
+}
+
 #pragma mark - Half precision
 
-// The model's input and output are real fp16, and whether the C _Float16 type
-// is usable here isn't something this build can check, so halves are carried as
+// The fp16 package's features are real fp16, and whether the C _Float16 type is
+// usable here isn't something this build can check, so halves are carried as
 // uint16_t and converted by hand. Both directions are IEEE 754 binary16 with
 // round-to-nearest-even, checked against a reference over every one of the
-// 65536 half patterns and a spread of floats.
+// 65536 half patterns and a spread of floats. The fp32 package's features are
+// plain floats and skip all of this.
 static uint16_t YTKACEStemHalfFromFloat(float value) {
     uint32_t bits = 0;
     memcpy(&bits, &value, sizeof(bits));
@@ -131,6 +221,23 @@ static float YTKACEStemFloatFromHalf(uint16_t half) {
     return value;
 }
 
+// The two packages differ in the type of their features as well as their
+// weights: fp16 in the 23 MB one, fp32 in the 45 MB one. Both are read and
+// written through these, by element index, because an MLMultiArray's strides
+// count elements whatever the type is.
+static inline void YTKACEStemStore(void *values, size_t index, float value, BOOL half) {
+    if (half) {
+        ((uint16_t *)values)[index] = YTKACEStemHalfFromFloat(value);
+    } else {
+        ((float *)values)[index] = value;
+    }
+}
+
+static inline float YTKACEStemLoad(const void *values, size_t index, BOOL half) {
+    if (half) return YTKACEStemFloatFromHalf(((const uint16_t *)values)[index]);
+    return ((const float *)values)[index];
+}
+
 #pragma mark - Diagnostics
 
 // What iOS counts this process as using. It is the number jetsam watches, and
@@ -153,10 +260,12 @@ struct YTKACEStemWork {
     float *block = nullptr;
     float *chunk[2] = { nullptr, nullptr };   // span each: pad | chunk | pad
     float *sum[2] = { nullptr, nullptr };     // span each: the overlap-add
-    float *analysis = nullptr;                // n_fft: the window, halved
-    float *synthesis = nullptr;               // n_fft: the window, scaled down
+    // The quarter a chunk shares with the next one, already weighted, waiting
+    // for the next chunk to be crossfaded into it.
+    float *carry[2] = { nullptr, nullptr };   // overlap each
     float *frame = nullptr;                   // n_fft: one frame at a time
     float *dft[4] = { nullptr, nullptr, nullptr, nullptr };
+    float *taper = nullptr;                   // n_fft - hop: the short ends
     vDSP_DFT_Setup forward = nullptr;
     vDSP_DFT_Setup inverse = nullptr;
 
@@ -170,7 +279,8 @@ struct YTKACEStemWork {
     YTKACEStemWork &operator=(const YTKACEStemWork &) = delete;
 
     BOOL prepare(void) {
-        const size_t floats = 4 * YTKACEStemSpan + 7 * YTKACEStemFFT;
+        const size_t floats = 4 * YTKACEStemSpan + 2 * YTKACEStemOverlap +
+                              5 * YTKACEStemFFT + (YTKACEStemFFT - YTKACEStemHop);
         // calloc rather than a C++ container: a refused allocation inside
         // YouTube has to turn into a message, not a throw that takes the app
         // down with it.
@@ -185,41 +295,33 @@ struct YTKACEStemWork {
             sum[channel] = cursor;
             cursor += YTKACEStemSpan;
         }
-        analysis = cursor;
-        cursor += YTKACEStemFFT;
-        synthesis = cursor;
-        cursor += YTKACEStemFFT;
+        for (size_t channel = 0; channel < 2; channel++) {
+            carry[channel] = cursor;
+            cursor += YTKACEStemOverlap;
+        }
         frame = cursor;
         cursor += YTKACEStemFFT;
         // The four DFT vectors only carry n_fft/2 values each, but the guide
         // says all four must be at least as long as the setup's length, so
-        // they are: 24 KB apiece against a chance of writing past the end.
+        // they are: 16 KB apiece against a chance of writing past the end.
         for (size_t index = 0; index < 4; index++) {
             dft[index] = cursor;
             cursor += YTKACEStemFFT;
         }
+        taper = cursor;
 
-        // vDSP_hann_window with vDSP_HANN_DENORM is documented as
-        // C[n] = 0.5 * (1 - cos(2*pi*n/N)), with N in the denominator, which is
-        // the periodic window the model was traced with (the symmetric one
-        // divides by N-1).
-        vDSP_hann_window(analysis, (vDSP_Length)YTKACEStemFFT, vDSP_HANN_DENORM);
-        // The rebuild divides by n_fft, for vDSP's reverse scale, and by the
-        // flat sum of squared windows. Folding both into the synthesis window
-        // costs nothing, since the frames are windowed anyway.
-        float scale = 1.0f / ((float)YTKACEStemFFT * YTKACEStemCola);
-        vDSP_vsmul(analysis, 1, &scale, synthesis, 1, (vDSP_Length)YTKACEStemFFT);
-        // vDSP's forward real DFT comes out twice the mathematical transform
-        // ("In the forward direction, the scale is 2"), and the model was traced
-        // on an unnormalized torch.stft, which scales by nothing. Halving the
-        // analysis window undoes it before the transform instead of after,
-        // which is 6144 multiplies a frame rather than 6144 on the bins.
-        scale = 0.5f;
-        vDSP_vsmul(analysis, 1, &scale, analysis, 1, (vDSP_Length)YTKACEStemFFT);
+        // torch.istft divides the overlap-add by the window summed over the
+        // frames that reach each sample. The window is rectangular, so that sum
+        // is simply how many frames reach it: n_fft/hop everywhere except
+        // within n_fft - hop of either end, where there are fewer. The flat
+        // count is already in YTKACEStemInverseScale, and this is the rest.
+        for (size_t index = 0; index < YTKACEStemFFT - YTKACEStemHop; index++) {
+            const size_t reaching = index / YTKACEStemHop + 1;
+            taper[index] = (float)(YTKACEStemFFT / YTKACEStemHop) / (float)reaching;
+        }
 
-        // 6144 is 3 * 2^11, so it is one of the f * 2^n lengths (f of 1, 3, 5 or
-        // 15) this setup takes. vDSP_create_fftsetup would not have it: that one
-        // is powers of two only.
+        // 4096 is 2^12, so it is one of the f * 2^n lengths (f of 1, 3, 5 or 15)
+        // this setup takes, and a multiple of 8 as zrop asks.
         forward = vDSP_DFT_zrop_CreateSetup(NULL, (vDSP_Length)YTKACEStemFFT,
                                             vDSP_DFT_FORWARD);
         inverse = vDSP_DFT_zrop_CreateSetup(NULL, (vDSP_Length)YTKACEStemFFT,
@@ -344,75 +446,149 @@ static void YTKACEStemReflect(float *buffer) {
     }
 }
 
-// Writes the chunk's spectra into the model's input. The halving of vDSP's
-// forward scale is already in the analysis window.
-static void YTKACEStemAnalyse(YTKACEStemWork *work, uint16_t *values,
+// The largest element index the given strides reach, plus one: enough to turn
+// an unexpected layout away instead of reading or writing past the buffer.
+static size_t YTKACEStemReach(size_t planes, size_t planeStride,
+                              size_t binStride, size_t frameStride) {
+    return (planes - 1) * planeStride + (YTKACEStemBins - 1) * binStride +
+           (YTKACEStemFrames - 1) * frameStride + 1;
+}
+
+// Writes the chunk's spectra into the model's input.
+static void YTKACEStemAnalyse(YTKACEStemWork *work, void *values, BOOL half,
                               size_t planeStride, size_t binStride,
                               size_t frameStride) {
     DSPSplitComplex packed = { work->dft[0], work->dft[1] };
     DSPSplitComplex spectrum = { work->dft[2], work->dft[3] };
+    const size_t nyquist = (YTKACEStemBins - 1) * binStride;
     for (size_t frame = 0; frame < YTKACEStemFrames; frame++) {
         for (size_t channel = 0; channel < 2; channel++) {
+            // There is no window to multiply by - the model was traced on a
+            // rectangular one - so the samples go in untouched and the scale
+            // goes on the bins afterwards, which is 2048 multiplies apiece
+            // rather than 4096.
             const float *samples = work->chunk[channel] + frame * YTKACEStemHop;
-            vDSP_vmul(samples, 1, work->analysis, 1, work->frame, 1,
-                      (vDSP_Length)YTKACEStemFFT);
             // Even samples to the real side, odd to the imaginary: the packing
             // the real-to-complex DFT reads its input in.
-            vDSP_ctoz((const DSPComplex *)work->frame, 2, &packed, 1,
+            vDSP_ctoz((const DSPComplex *)samples, 2, &packed, 1,
                       (vDSP_Length)(YTKACEStemFFT / 2));
             vDSP_DFT_Execute(work->forward, packed.realp, packed.imagp,
                              spectrum.realp, spectrum.imagp);
-            uint16_t *re = values + (2 * channel) * planeStride + frame * frameStride;
-            uint16_t *im = values + (2 * channel + 1) * planeStride + frame * frameStride;
-            // The output's first slot holds the two real bins together: DC in
-            // the real part, Nyquist in the imaginary one. The model has no
-            // Nyquist bin, and DC has no imaginary part to give.
-            re[0] = YTKACEStemHalfFromFloat(spectrum.realp[0]);
-            im[0] = 0;
-            for (size_t bin = 1; bin < YTKACEStemBins; bin++) {
-                re[bin * binStride] = YTKACEStemHalfFromFloat(spectrum.realp[bin]);
-                im[bin * binStride] = YTKACEStemHalfFromFloat(spectrum.imagp[bin]);
+            vDSP_vsmul(spectrum.realp, 1, &YTKACEStemForwardScale, spectrum.realp, 1,
+                       (vDSP_Length)(YTKACEStemFFT / 2));
+            vDSP_vsmul(spectrum.imagp, 1, &YTKACEStemForwardScale, spectrum.imagp, 1,
+                       (vDSP_Length)(YTKACEStemFFT / 2));
+            // The planes run [channel][real/imag], so the two of a channel sit
+            // next to each other: L_re, L_im, R_re, R_im.
+            const size_t re = (2 * channel) * planeStride + frame * frameStride;
+            const size_t im = (2 * channel + 1) * planeStride + frame * frameStride;
+            // vDSP keeps the two real bins in one slot: DC in the real part,
+            // Nyquist in the imaginary one. This model wants a bin for each,
+            // and neither of them has an imaginary part to give.
+            YTKACEStemStore(values, re, spectrum.realp[0], half);
+            YTKACEStemStore(values, im, 0.0f, half);
+            YTKACEStemStore(values, re + nyquist, spectrum.imagp[0], half);
+            YTKACEStemStore(values, im + nyquist, 0.0f, half);
+            for (size_t bin = 1; bin < YTKACEStemFFT / 2; bin++) {
+                YTKACEStemStore(values, re + bin * binStride, spectrum.realp[bin], half);
+                YTKACEStemStore(values, im + bin * binStride, spectrum.imagp[bin], half);
             }
         }
     }
 }
 
-// Turns the model's spectra back into sound, overlap-added into `sum`.
-static void YTKACEStemSynthesise(YTKACEStemWork *work, const uint16_t *values,
+// Turns the parts named in `parts` back into sound, overlap-added into `sum`.
+static void YTKACEStemSynthesise(YTKACEStemWork *work, const void *values, BOOL half,
                                  size_t planeStride, size_t binStride,
-                                 size_t frameStride) {
+                                 size_t frameStride, const size_t *parts,
+                                 size_t partCount) {
     memset(work->sum[0], 0, YTKACEStemSpan * sizeof(float));
     memset(work->sum[1], 0, YTKACEStemSpan * sizeof(float));
     // The same two pairs as the analysis, in the same places: the even and odd
     // samples in the first, the bins in the second.
     DSPSplitComplex packed = { work->dft[0], work->dft[1] };
     DSPSplitComplex spectrum = { work->dft[2], work->dft[3] };
+    const size_t nyquist = (YTKACEStemBins - 1) * binStride;
     for (size_t frame = 0; frame < YTKACEStemFrames; frame++) {
         for (size_t channel = 0; channel < 2; channel++) {
-            const uint16_t *re =
-                values + (2 * channel) * planeStride + frame * frameStride;
-            const uint16_t *im =
-                values + (2 * channel + 1) * planeStride + frame * frameStride;
-            spectrum.realp[0] = YTKACEStemFloatFromHalf(re[0]);
-            // The slot the forward transform put Nyquist in. The model doesn't
-            // predict that bin, and the reference loop fills it with zero.
-            spectrum.imagp[0] = 0.0f;
-            for (size_t bin = 1; bin < YTKACEStemBins; bin++) {
-                spectrum.realp[bin] = YTKACEStemFloatFromHalf(re[bin * binStride]);
-                spectrum.imagp[bin] = YTKACEStemFloatFromHalf(im[bin * binStride]);
+            // More than one part is the backing track, and the three are added
+            // up here, as bins, rather than rebuilt one at a time and added as
+            // sound: the transform is linear, so the answer is the same, and
+            // this pays for one inverse instead of three.
+            //
+            // Adding what the model found also beats taking the voice off the
+            // mix. The four parts don't add back up to the mix exactly, so a
+            // subtraction leaves that difference in the backing track as a
+            // ghost of the voice; adding drums, bass and other leaves out
+            // whatever none of them caught, which is only ever quiet.
+            for (size_t part = 0; part < partCount; part++) {
+                // [part][channel][real/imag]: four planes a part.
+                const size_t base = parts[part] * YTKACEStemPlanes;
+                const size_t re = (base + 2 * channel) * planeStride +
+                                  frame * frameStride;
+                const size_t im = (base + 2 * channel + 1) * planeStride +
+                                  frame * frameStride;
+                // Back into the one slot vDSP keeps the two real bins in. The
+                // imaginary part a real bin was given is dropped, which is what
+                // an inverse real transform does with it anyway.
+                const float dc = YTKACEStemLoad(values, re, half);
+                const float top = YTKACEStemLoad(values, re + nyquist, half);
+                if (part == 0) {
+                    spectrum.realp[0] = dc;
+                    spectrum.imagp[0] = top;
+                } else {
+                    spectrum.realp[0] += dc;
+                    spectrum.imagp[0] += top;
+                }
+                for (size_t bin = 1; bin < YTKACEStemFFT / 2; bin++) {
+                    const float real = YTKACEStemLoad(values, re + bin * binStride, half);
+                    const float imaginary =
+                        YTKACEStemLoad(values, im + bin * binStride, half);
+                    if (part == 0) {
+                        spectrum.realp[bin] = real;
+                        spectrum.imagp[bin] = imaginary;
+                    } else {
+                        spectrum.realp[bin] += real;
+                        spectrum.imagp[bin] += imaginary;
+                    }
+                }
             }
             vDSP_DFT_Execute(work->inverse, spectrum.realp, spectrum.imagp,
                              packed.realp, packed.imagp);
             vDSP_ztoc(&packed, 1, (DSPComplex *)work->frame, 2,
                       (vDSP_Length)(YTKACEStemFFT / 2));
-            // D = A * B + C with C and D the same run of samples: window the
-            // frame and add it where it belongs. The 1/n_fft the reverse
-            // transform needs and the window sum are both in `synthesis`.
+            // D = A * B + C with C and D the same run of samples: the
+            // synthesis window is rectangular, so there is nothing to multiply
+            // by but the one scale, and the overlap-add comes with it.
             float *out = work->sum[channel] + frame * YTKACEStemHop;
-            vDSP_vma(work->frame, 1, work->synthesis, 1, out, 1, out, 1,
-                     (vDSP_Length)YTKACEStemFFT);
+            vDSP_vsma(work->frame, 1, &YTKACEStemInverseScale, out, 1, out, 1,
+                      (vDSP_Length)YTKACEStemFFT);
         }
     }
+    // The ends, where fewer frames reached than the flat count already divided
+    // out. Without this the first and last 1024 samples of every chunk come
+    // back a quarter too quiet, which only shows at the start and end of the
+    // song: everywhere else the crossfade has the other chunk's full-strength
+    // copy of those samples.
+    for (size_t channel = 0; channel < 2; channel++) {
+        float *out = work->sum[channel];
+        for (size_t index = 0; index < YTKACEStemFFT - YTKACEStemHop; index++) {
+            out[index] *= work->taper[index];
+            out[YTKACEStemSpan - 1 - index] *= work->taper[index];
+        }
+    }
+}
+
+// The triangular crossfade weight a chunk gives its own sample `index`: one
+// sample's worth at either edge, the whole half chunk in the middle. The scale
+// cancels in the crossfade, so only the shape matters and this stays in whole
+// numbers. Over the quarter two chunks share, the rising weight of one and the
+// falling weight of the other add to a constant, which is what makes this a
+// crossfade and not a dip.
+static float YTKACEStemWeight(size_t index) {
+    const size_t rising = index + 1;
+    const size_t falling = YTKACEStemChunk - index;
+    return (float)(rising < falling ? rising : falling);
 }
 
 #pragma mark - The separation
@@ -423,6 +599,16 @@ API_AVAILABLE(ios(16.0))
 static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
                                double base, void (^progress)(double fraction),
                                BOOL (^cancelled)(void), BOOL *stopped) {
+    size_t partList[YTKACEStemPartCount];
+    const size_t partCount = YTKACEStemPartsForKind(kind, partList);
+    if (partCount == 0) {
+        YTKACEDebugLog(@"stem", @"no parts make up kind %ld", (long)kind);
+        return YTKACELocalized(@"The audio could not be separated.");
+    }
+    // A block cannot take a C array along, and the rebuild below runs inside
+    // one. The pointer is to this frame, which outlives every block here.
+    const size_t *const parts = partList;
+
     YTKACEStemWork work;
     if (!work.prepare()) {
         YTKACEDebugLog(@"stem", @"no room for the working buffers");
@@ -487,7 +673,10 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
     AVAudioPCMBuffer *piece =
         [[AVAudioPCMBuffer alloc] initWithPCMFormat:writer.processingFormat
                                       frameCapacity:(AVAudioFrameCount)YTKACEStemWriteChunk];
-    if (piece == nil || piece.floatChannelData == NULL) {
+    // Both sides are written by index below, and the settings above asked for
+    // two, so a writer that came back with one would be read past its end.
+    if (piece == nil || piece.floatChannelData == NULL ||
+        writer.processingFormat.channelCount < 2u) {
         return YTKACELocalized(@"The separated audio could not be saved.");
     }
 
@@ -514,9 +703,35 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
         CFAbsoluteTimeGetCurrent() - loadStarted, beforeModel >> 20,
         YTKACEStemFootprint() >> 20);
 
+    // What the package says about itself, rather than what this file hopes: the
+    // two packages agree on the shape and the names but not on the type of the
+    // features, fp16 in the lighter one and fp32 in the exact one.
+    MLModelDescription *described = model.modelDescription;
+    MLMultiArrayConstraint *constraint =
+        described.inputDescriptionsByName[YTKACEStemInputName].multiArrayConstraint;
+    MLFeatureDescription *answered = described.outputDescriptionsByName[YTKACEStemOutputName];
+    if (constraint == nil || answered.multiArrayConstraint == nil ||
+        constraint.shape.count != 4 ||
+        constraint.shape[1].unsignedLongValue != YTKACEStemPlanes ||
+        constraint.shape[2].unsignedLongValue != YTKACEStemBins ||
+        constraint.shape[3].unsignedLongValue != YTKACEStemFrames) {
+        YTKACEDebugLog(@"stem", @"this model takes %@ shaped %@ and gives %@, "
+            @"not a %zu x %zu x %zu spectrogram",
+            described.inputDescriptionsByName.allKeys, constraint.shape,
+            described.outputDescriptionsByName.allKeys, YTKACEStemPlanes,
+            YTKACEStemBins, YTKACEStemFrames);
+        return YTKACELocalized(@"The audio tools could not be loaded.");
+    }
+    const MLMultiArrayDataType featureType = constraint.dataType;
+    const BOOL inputHalf = featureType == MLMultiArrayDataTypeFloat16;
+    if (!inputHalf && featureType != MLMultiArrayDataTypeFloat32) {
+        YTKACEDebugLog(@"stem", @"the model's input is of type %ld", (long)featureType);
+        return YTKACELocalized(@"The audio tools could not be loaded.");
+    }
+
     MLMultiArray *feature = [[MLMultiArray alloc]
         initWithShape:@[ @1, @(YTKACEStemPlanes), @(YTKACEStemBins), @(YTKACEStemFrames) ]
-             dataType:MLMultiArrayDataTypeFloat16 error:&error];
+             dataType:featureType error:&error];
     if (feature == nil || feature.strides.count != 4) {
         YTKACEDebugLog(@"stem", @"no room for the model's input: %@",
             error.localizedDescription ?: @"unknown");
@@ -532,46 +747,52 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
         YTKACEDebugLog(@"stem", @"the model's input is laid out as %@", feature.strides);
         return YTKACELocalized(@"The audio could not be separated.");
     }
+    const size_t inUnit = inputHalf ? sizeof(uint16_t) : sizeof(float);
 
     const double ratio = YTKACEStemRate / reading.sampleRate;
     const long long scaled = llround((double)source.file.length * ratio);
     const size_t expected = scaled > 0 ? (size_t)scaled : 1;
-    const size_t rounds = expected / YTKACEStemKeep + 8;
+    const size_t chunkLimit = expected / YTKACEStemStride + 8;
 
     NSString *failure = nil;
     size_t written = 0;
     size_t gathered = 0;
-    size_t round = 0;
+    size_t chunk = 0;
     double reported = -1.0;
     double inference = 0.0;
     unsigned long long peak = beforeModel;
     const CFAbsoluteTime runStarted = CFAbsoluteTimeGetCurrent();
 
     // A pool a chunk: each one makes a fresh provider and a fresh output array,
-    // and six megabytes of those left lying about is how this kills YouTube.
+    // and thirty megabytes of those left lying about is how this kills YouTube.
     while (failure == nil) @autoreleasepool {
         if (cancelled != nil && cancelled()) {
             *stopped = YES;
             break;
         }
-        if (round == 0) {
-            // The mix starts half a frame in, so the model's first frame is
-            // centred on its first sample. The buffer was calloc'd, so the
-            // silence in front of it is already there.
-            gathered += YTKACEStemPull(&source, work.chunk[0] + YTKACEStemHead,
-                work.chunk[1] + YTKACEStemHead, YTKACEStemChunk - YTKACEStemPad);
+        if (chunk >= chunkLimit) {
+            // The input should have run out long before this. Stopping beats
+            // writing a file that grows until the disk is full.
+            YTKACEDebugLog(@"stem", @"gave up after %zu chunks for %zu frames",
+                chunk, expected);
+            failure = YTKACELocalized(@"The audio could not be separated.");
+            break;
+        }
+        // Chunk n holds the song from n * stride to n * stride + chunk. The
+        // first one starts on the first sample, and each one after it keeps the
+        // quarter it shares with the one before and reads the rest.
+        if (chunk == 0) {
+            gathered += YTKACEStemPull(&source, work.chunk[0] + YTKACEStemPad,
+                work.chunk[1] + YTKACEStemPad, YTKACEStemChunk);
         } else {
-            // Slide on by what was kept: the tail the last chunk couldn't use
-            // comes round again as this one's head.
-            const size_t carried = YTKACEStemChunk - YTKACEStemKeep;
             for (size_t channel = 0; channel < 2; channel++) {
                 memmove(work.chunk[channel] + YTKACEStemPad,
-                        work.chunk[channel] + YTKACEStemPad + YTKACEStemKeep,
-                        carried * sizeof(float));
+                        work.chunk[channel] + YTKACEStemPad + YTKACEStemStride,
+                        YTKACEStemOverlap * sizeof(float));
             }
             gathered += YTKACEStemPull(&source,
-                work.chunk[0] + YTKACEStemPad + carried,
-                work.chunk[1] + YTKACEStemPad + carried, YTKACEStemKeep);
+                work.chunk[0] + YTKACEStemPad + YTKACEStemOverlap,
+                work.chunk[1] + YTKACEStemPad + YTKACEStemOverlap, YTKACEStemStride);
         }
         if (source.failure != nil) {
             YTKACEDebugLog(@"stem", @"read failed: %@",
@@ -579,32 +800,46 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
             failure = YTKACELocalized(@"This audio could not be read.");
             break;
         }
-        if (++round > rounds) {
-            // The input should have run out long before this. Stopping beats
-            // writing a file that grows until the disk is full.
-            YTKACEDebugLog(@"stem", @"gave up after %zu chunks for %zu frames",
-                round, expected);
+        YTKACEStemReflect(work.chunk[0]);
+        YTKACEStemReflect(work.chunk[1]);
+        // How loud this chunk of the mix is, for the all-zeros check below: a
+        // model that answers silence is only worth noticing where the song
+        // wasn't silent already.
+        float mixPeak = 0.0f;
+        for (size_t channel = 0; channel < 2; channel++) {
+            float side = 0.0f;
+            vDSP_maxmgv(work.chunk[channel] + YTKACEStemPad, 1, &side,
+                        (vDSP_Length)YTKACEStemChunk);
+            if (side > mixPeak) mixPeak = side;
+        }
+
+        YTKACEStemWork *working = &work;
+        __block BOOL fits = YES;
+        [feature getMutableBytesWithHandler:^(void *bytes, NSInteger size,
+                                              NSArray<NSNumber *> *strides) {
+            (void)strides;
+            const size_t need = YTKACEStemReach(YTKACEStemPlanes, (size_t)inPlane,
+                                                (size_t)inBin, (size_t)inFrame) * inUnit;
+            if (size < 0 || (size_t)size < need) {
+                fits = NO;
+                return;
+            }
+            YTKACEStemAnalyse(working, bytes, inputHalf, (size_t)inPlane,
+                              (size_t)inBin, (size_t)inFrame);
+        }];
+        if (!fits) {
+            YTKACEDebugLog(@"stem", @"the model's input is smaller than its own strides");
             failure = YTKACELocalized(@"The audio could not be separated.");
             break;
         }
-        YTKACEStemReflect(work.chunk[0]);
-        YTKACEStemReflect(work.chunk[1]);
-
-        YTKACEStemWork *working = &work;
-        [feature getMutableBytesWithHandler:^(void *bytes, NSInteger size,
-                                              NSArray<NSNumber *> *strides) {
-            (void)size;
-            (void)strides;
-            YTKACEStemAnalyse(working, (uint16_t *)bytes, (size_t)inPlane,
-                              (size_t)inBin, (size_t)inFrame);
-        }];
 
         const CFAbsoluteTime predictStarted = CFAbsoluteTimeGetCurrent();
         MLDictionaryFeatureProvider *provider = [[MLDictionaryFeatureProvider alloc]
-            initWithDictionary:@{ @"input": feature } error:&error];
+            initWithDictionary:@{ YTKACEStemInputName: feature } error:&error];
         id<MLFeatureProvider> result = provider != nil
             ? [model predictionFromFeatures:provider error:&error] : nil;
-        MLMultiArray *predicted = [result featureValueForName:@"output"].multiArrayValue;
+        MLMultiArray *predicted =
+            [result featureValueForName:YTKACEStemOutputName].multiArrayValue;
         if (predicted == nil) {
             YTKACEDebugLog(@"stem", @"the model gave nothing back: %@",
                 error.localizedDescription ?: @"unknown");
@@ -613,9 +848,11 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
         }
         const CFAbsoluteTime predictEnded = CFAbsoluteTimeGetCurrent();
         inference += predictEnded - predictStarted;
-        if (predicted.dataType != MLMultiArrayDataTypeFloat16 ||
+        const BOOL outputHalf = predicted.dataType == MLMultiArrayDataTypeFloat16;
+        if ((!outputHalf && predicted.dataType != MLMultiArrayDataTypeFloat32) ||
             predicted.strides.count != 4 ||
-            predicted.count != (NSInteger)(YTKACEStemPlanes * YTKACEStemBins * YTKACEStemFrames)) {
+            predicted.count !=
+                (NSInteger)(YTKACEStemOutPlanes * YTKACEStemBins * YTKACEStemFrames)) {
             YTKACEDebugLog(@"stem", @"the model's output is shaped %@ of type %ld",
                 predicted.shape, (long)predicted.dataType);
             failure = YTKACELocalized(@"The audio could not be separated.");
@@ -630,45 +867,89 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
             failure = YTKACELocalized(@"The audio could not be separated.");
             break;
         }
+        const size_t outUnit = outputHalf ? sizeof(uint16_t) : sizeof(float);
         [predicted getBytesWithHandler:^(const void *bytes, NSInteger size) {
-            (void)size;
-            YTKACEStemSynthesise(working, (const uint16_t *)bytes, (size_t)outPlane,
-                                 (size_t)outBin, (size_t)outFrame);
+            const size_t need = YTKACEStemReach(YTKACEStemOutPlanes, (size_t)outPlane,
+                                                (size_t)outBin, (size_t)outFrame) * outUnit;
+            if (size < 0 || (size_t)size < need) {
+                fits = NO;
+                return;
+            }
+            YTKACEStemSynthesise(working, bytes, outputHalf, (size_t)outPlane,
+                                 (size_t)outBin, (size_t)outFrame, parts, partCount);
         }];
+        if (!fits) {
+            YTKACEDebugLog(@"stem", @"the model's output is smaller than its own strides");
+            failure = YTKACELocalized(@"The audio could not be separated.");
+            break;
+        }
+        float rebuiltPeak = 0.0f;
+        for (size_t channel = 0; channel < 2; channel++) {
+            float side = 0.0f;
+            vDSP_maxmgv(work.sum[channel] + YTKACEStemPad, 1, &side,
+                        (vDSP_Length)YTKACEStemChunk);
+            if (side > rebuiltPeak) rebuiltPeak = side;
+        }
+        if (mixPeak > YTKACEStemAudible && rebuiltPeak < YTKACEStemSilent) {
+            // The fp16 package does this in Apple's simulator, and nobody has
+            // said whether a device joins in. Writing eleven minutes of silence
+            // and calling it a stem would be worse than stopping here.
+            YTKACEDebugLog(@"stem", @"chunk %zu came back silent: mix %.6f rebuilt %.9f, "
+                @"%@ model, %@ features", chunk + 1, (double)mixPeak, (double)rebuiltPeak,
+                YTKACEStemModelUsesExact() ? @"exact" : @"light",
+                outputHalf ? @"fp16" : @"fp32");
+            // Named the way the switch itself is, so the person is not left
+            // hunting for it: Downloads > Accurate Model (2x Size).
+            failure = YTKACEStemModelUsesExact()
+                ? YTKACELocalized(@"The audio could not be separated.")
+                : YTKACELocalized(@"The audio tools gave back only silence on this "
+                                  @"iPhone. Turn on Accurate Model in settings and "
+                                  @"try again.");
+            break;
+        }
         const unsigned long long footprint = YTKACEStemFootprint();
         if (footprint > peak) peak = footprint;
         YTKACEDebugLog(@"stem", @"chunk %zu model %.2fs transforms %.2fs footprint %lluMB",
-            round, predictEnded - predictStarted,
+            chunk + 1, predictEnded - predictStarted,
             CFAbsoluteTimeGetCurrent() - predictEnded, footprint >> 20);
 
         if (cancelled != nil && cancelled()) {
             *stopped = YES;
             break;
         }
-        // What is left of the file that hasn't been written yet. Past the end
-        // the chunk is silence the mix never had, and none of it is written.
+        // This chunk settles the song from its own start up to where the next
+        // one begins - a stride of it - and the last chunk settles all of
+        // itself, because nothing else is coming. Past the end of the file the
+        // chunk is silence the mix never had, and none of that is written.
+        const size_t settling = source.spent ? YTKACEStemChunk : YTKACEStemStride;
         const size_t waiting = gathered > written ? gathered - written : 0;
-        size_t left = MIN(YTKACEStemKeep, waiting);
+        const size_t emit = MIN(settling, waiting);
+        const BOOL blending = chunk > 0;
         size_t done = 0;
         const float low = -1.0f;
         const float high = 1.0f;
-        while (left > 0) {
-            const size_t take = MIN(left, YTKACEStemWriteChunk);
+        while (done < emit) {
+            const size_t take = MIN(emit - done, YTKACEStemWriteChunk);
             piece.frameLength = (AVAudioFrameCount)take;
             float *const *planes = piece.floatChannelData;
             for (size_t channel = 0; channel < 2; channel++) {
-                const float *backing =
-                    work.sum[channel] + YTKACEStemHead + done;
+                const float *rebuilt = work.sum[channel] + YTKACEStemPad + done;
+                const float *held = work.carry[channel];
                 float *destination = planes[channel];
-                if (kind == YTKACEStemVocals) {
-                    // The model predicts the backing, and it comes back in step
-                    // with the mix, so the voice is simply what the mix has
-                    // over it. vDSP_vsub takes the vector away from the one
-                    // after it: this is mix - backing, not the other way about.
-                    vDSP_vsub(backing, 1, work.chunk[channel] + YTKACEStemHead + done,
-                              1, destination, 1, (vDSP_Length)take);
-                } else {
-                    memcpy(destination, backing, take * sizeof(float));
+                for (size_t index = 0; index < take; index++) {
+                    const size_t at = done + index;
+                    if (!blending || at >= YTKACEStemOverlap) {
+                        // Only this chunk reaches here, so dividing the
+                        // crossfade by its own weight gives the sample back.
+                        destination[index] = rebuilt[index];
+                        continue;
+                    }
+                    // The quarter two chunks share: each one's triangle over
+                    // the sum of both, which is the same as a straight fade
+                    // from the chunk before into this one.
+                    const float mine = YTKACEStemWeight(at);
+                    const float theirs = YTKACEStemWeight(at + YTKACEStemStride);
+                    destination[index] = (mine * rebuilt[index] + held[at]) / (mine + theirs);
                 }
                 // The rebuild can land a hair outside the range, and an encoder
                 // handed that is better given a clean edge.
@@ -683,10 +964,24 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
                 break;
             }
             done += take;
-            left -= take;
         }
         if (failure != nil) break;
         written += done;
+        if (!source.spent) {
+            // The quarter this chunk shares with the next one, weighted and put
+            // aside for it. It has to be taken before the next rebuild writes
+            // over `sum`, and after the write above has read the quarter the
+            // chunk before left here.
+            for (size_t channel = 0; channel < 2; channel++) {
+                const float *tail =
+                    work.sum[channel] + YTKACEStemPad + YTKACEStemStride;
+                float *held = work.carry[channel];
+                for (size_t index = 0; index < YTKACEStemOverlap; index++) {
+                    held[index] = YTKACEStemWeight(index + YTKACEStemStride) * tail[index];
+                }
+            }
+        }
+        chunk++;
 
         if (progress != nil) {
             const double share = MIN(1.0, (double)written / (double)expected);
@@ -704,9 +999,9 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
     model = nil;
     feature = nil;
     YTKACEDebugLog(@"stem",
-        @"%@ %zu frames of %zu in %zu chunks, %.1fs of model in %.1fs, peak %lluMB",
-        kind == YTKACEStemVocals ? @"voice" : @"backing", written, expected, round,
-        inference, CFAbsoluteTimeGetCurrent() - runStarted, peak >> 20);
+        @"kind %ld: %zu frames of %zu in %zu chunks, %.1fs of model in %.1fs, peak %lluMB",
+        (long)kind, written, expected, chunk, inference,
+        CFAbsoluteTimeGetCurrent() - runStarted, peak >> 20);
     // AVAudioFile has no -close before iOS 18; letting the last reference go is
     // what finishes the file, and the caller moves it as soon as this returns.
     writer = nil;
@@ -720,8 +1015,9 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
 #pragma mark - The way in
 
 BOOL YTKACEStemSeparationAvailable(void) {
-    // The model's input and output are real fp16, and MLMultiArray only speaks
-    // that from iOS 16.
+    // The lighter package's features are real fp16, which MLMultiArray only
+    // speaks from iOS 16, and both packages are spec version 8, which is the
+    // same line.
     if (@available(iOS 16.0, *)) return YES;
     return NO;
 }

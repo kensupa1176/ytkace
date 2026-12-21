@@ -470,12 +470,12 @@ void YTKACESetShortsNewFullscreen(UIView *container, BOOL fullscreen) {
 @end
 
 // "<name> [Backing].m4a" next to the file it was made from, numbered when
-// that name is taken, the way a download's own name is.
+// that name is taken, the way a download's own name is. The suffix is the
+// separator's, so the five parts are spelled the same way everywhere.
 static NSURL *YTKACEStemDestination(NSURL *input, YTKACEStemKind kind) {
     NSURL *directory = input.URLByDeletingLastPathComponent;
-    NSString *base = [NSString stringWithFormat:@"%@ [%@]",
-        input.lastPathComponent.stringByDeletingPathExtension,
-        kind == YTKACEStemVocals ? YTKACELocalized(@"Vocals") : YTKACELocalized(@"Backing")];
+    NSString *base = [input.lastPathComponent.stringByDeletingPathExtension
+        stringByAppendingString:YTKACEStemKindSuffix(kind)];
     NSURL *destination = [directory URLByAppendingPathComponent:
         [base stringByAppendingPathExtension:@"m4a"]];
     for (NSInteger suffix = 2;
@@ -2967,8 +2967,12 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     job.input = url;
     job.kind = kind;
     self.stemJob = job;
+    // The card carries the part in its title: five of them can be asked for,
+    // and the same song is often put through more than once.
     [YTKACEDownloadProgressView.sharedView beginJob:job.identifier
-        title:url.lastPathComponent.stringByDeletingPathExtension thumbnailURL:nil];
+        title:[url.lastPathComponent.stringByDeletingPathExtension
+                  stringByAppendingString:YTKACEStemKindSuffix(kind)]
+        thumbnailURL:nil];
     // The downloads that are running are logged too: they share the memory
     // this needs, and a crash report here starts with that number.
     YTKACEDownloadLog(job.identifier, @"stem queued kind=%ld downloads=%lu file=%@",
