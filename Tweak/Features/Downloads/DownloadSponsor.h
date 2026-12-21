@@ -19,6 +19,10 @@ FOUNDATION_EXPORT void YTKACEAttachEffectSponsorSegments(NSURL *fileURL, NSStrin
                                                        NSTimeInterval clipEnd,
                                                        double speed);
 FOUNDATION_EXPORT NSString * _Nullable YTKACEStoredChannelName(NSURL *fileURL);
+// The video a downloaded file came from, which is what tells the files in a
+// playlist's folder and the playlist itself apart. nil for a file saved
+// before YTKACE wrote the attribute, or imported by hand.
+FOUNDATION_EXPORT NSString * _Nullable YTKACEStoredVideoID(NSURL *fileURL);
 FOUNDATION_EXPORT NSArray<NSDictionary<NSString *, id> *> *YTKACEStoredSponsorSegments(NSURL *fileURL);
 FOUNDATION_EXPORT void YTKACERefreshSponsorSegments(
     NSURL *fileURL, void (^completion)(NSArray<NSDictionary<NSString *, id> *> *segments));

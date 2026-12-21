@@ -104,6 +104,10 @@ void YTKACERegisterDefaults(void) {
         @"YTKACE.Preference.Shorts.ShareHidden": @NO,
         @"YTKACE.Preference.Shorts.SaveHidden": @NO,
         @"YTKACE.Preference.Downloads.PlaylistEnabled": @NO,
+        // Looking for what a downloaded playlist gained is on from the start:
+        // it only reads the playlist and says what it found. Registered rather
+        // than left unwritten, so the switch shows what really happens.
+        @"YTKACE.Preference.Downloads.PlaylistSyncCheck": @YES,
         @"YTKACE.Preference.Playlists.HiddenSection": @YES,
         @"YTKACE.Preference.Downloads.Placement": @0,
         @"YTKACE.Preference.Shorts.CommentsHidden": @NO,

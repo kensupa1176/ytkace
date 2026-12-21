@@ -14,6 +14,8 @@
 #import "../Features/Downloads/MediaArtwork.h"
 #import "../Features/Downloads/DownloadSponsor.h"
 #import "../Features/Downloads/DownloadProgressView.h"
+#import "../Features/Downloads/PlaylistSync.h"
+#import "../Features/Downloads/StemSeparator.h"
 #import "../Features/Playback/PitchShift.h"
 
 #import <AVFoundation/AVFoundation.h>
@@ -542,6 +544,15 @@ static NSArray<NSURL *> *YTKACEFolderMedia(NSURL *folder) {
     return media;
 }
 
+// A playlist folder sits in Downloads/<Video|Audio|Shorts>/, and that is
+// what was written down with it: the same playlist can be held as both.
+static YTKACESyncedPlaylist *YTKACESyncedPlaylistForFolderURL(NSURL *folder) {
+    NSString *name = folder.lastPathComponent;
+    NSString *category = folder.URLByDeletingLastPathComponent.lastPathComponent;
+    if (name.length == 0 || category.length == 0) return nil;
+    return YTKACESyncedPlaylistForFolder(name, category);
+}
+
 // Before a file or folder is deleted: what plays from it stops (stop saves
 // the position, so this comes first), and the positions are forgotten.
 static void YTKACEReleaseDeletedMedia(NSURL *url) {
@@ -998,6 +1009,15 @@ referenceSizeForHeaderInSection:(NSInteger)section {
         style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
             [self openFolderURL:folder];
         }]];
+    // Only for a folder that came from a playlist download: an imported or
+    // renamed folder has nothing written down to compare against.
+    YTKACESyncedPlaylist *synced = YTKACESyncedPlaylistForFolderURL(folder);
+    if (synced != nil) {
+        [sheet addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Check for Updates")
+            style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+                YTKACEPresentPlaylistUpdate(synced, self);
+            }]];
+    }
     [sheet addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Delete Folder")
         style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
             UIAlertController *confirm = [UIAlertController
@@ -1372,8 +1392,16 @@ minimumInteritemSpacingForSectionAtIndex:(NSInteger)section {
         UIImage *image = cover != nil ? [UIImage imageWithContentsOfFile:cover.path] : nil;
         cell.watchedRatio = 0.0;
         cell.nameLabel.text = url.lastPathComponent;
-        cell.metadataLabel.text = [NSString stringWithFormat:@"%@ · %@",
+        NSString *about = [NSString stringWithFormat:@"%@ · %@",
             YTKACELocalized(url.URLByDeletingLastPathComponent.lastPathComponent), count];
+        // What the last check found and hasn't been fetched: said here rather
+        // than as a badge, so nothing moves until the person asks for it.
+        NSUInteger waiting = YTKACESyncedPlaylistForFolderURL(url).pendingIDs.count;
+        if (waiting != 0) {
+            about = [NSString stringWithFormat:@"%@ · %@", about,
+                [NSString stringWithFormat:YTKACELocalized(@"%lu new"), (unsigned long)waiting]];
+        }
+        cell.metadataLabel.text = about;
         cell.thumbnailView.image = image;
         cell.placeholderView.hidden = image != nil;
         cell.resolutionLabel.text = YTKACELocalized(@"Playlist");
@@ -1643,6 +1671,21 @@ didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
                              symbol:@"info.circle" handler:^(__unused UIAlertAction *action) {
             [self showInfoForURL:url];
         }] ?: NSNull.null,
+        // Only where the model can run at all; on iOS 15 the rows aren't there.
+        YTKACEStemSeparationAvailable()
+            ? ([self nativeActionWithTitle:YTKACELocalized(@"Backing Track Only")
+                                     asset:@"yt_outline_music_24pt" symbol:@"music.note"
+                                   handler:^(__unused UIAlertAction *action) {
+                [self beginStemSeparationForURL:url kind:YTKACEStemBacking];
+            }] ?: NSNull.null)
+            : (id)NSNull.null,
+        YTKACEStemSeparationAvailable()
+            ? ([self nativeActionWithTitle:YTKACELocalized(@"Vocals Only")
+                                     asset:@"yt_outline_mic_24pt" symbol:@"mic"
+                                   handler:^(__unused UIAlertAction *action) {
+                [self beginStemSeparationForURL:url kind:YTKACEStemVocals];
+            }] ?: NSNull.null)
+            : (id)NSNull.null,
         [self nativeActionWithTitle:YTKACELocalized(@"Save to Photos") asset:@"ig_icon_photo_outline_24_Normal"
                              symbol:@"photo" handler:^(__unused UIAlertAction *action) {
             YTKACESaveVideoToPhotos(url);
@@ -1694,6 +1737,16 @@ didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
         ^(__unused UIAlertAction *action) {
             [self showInfoForURL:url];
         })];
+    if (YTKACEStemSeparationAvailable()) {
+        [menu addAction:YTKACEMenuAction(YTKACELocalized(@"Backing Track Only"), @"music.note",
+            UIAlertActionStyleDefault, ^(__unused UIAlertAction *action) {
+                [self beginStemSeparationForURL:url kind:YTKACEStemBacking];
+            })];
+        [menu addAction:YTKACEMenuAction(YTKACELocalized(@"Vocals Only"), @"mic",
+            UIAlertActionStyleDefault, ^(__unused UIAlertAction *action) {
+                [self beginStemSeparationForURL:url kind:YTKACEStemVocals];
+            })];
+    }
     [menu addAction:YTKACEMenuAction(YTKACELocalized(@"Save to Photos"), @"photo", UIAlertActionStyleDefault,
         ^(__unused UIAlertAction *action) {
             YTKACESaveVideoToPhotos(url);
@@ -1761,6 +1814,44 @@ didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
     if (!YTKACEShowYouTubeDialog(YTKACELocalized(@"Video Info"), details)) {
         YTKACEShowNotice(YTKACELocalized(@"Video information unavailable"));
     }
+}
+
+// Takes a song apart. The model isn't shipped with the tweak, so the first use
+// asks first: it is a download, and someone on mobile data should get to say
+// no. Everything after that (the card, its cancel, where the file lands) is
+// the coordinator's, so this looks like any other download.
+- (void)beginStemSeparationForURL:(NSURL *)url kind:(YTKACEStemKind)kind {
+    if (!YTKACEStemSeparationAvailable()) {
+        YTKACEShowNotice(YTKACELocalized(@"Separating audio needs iOS 16 or later."));
+        return;
+    }
+    dispatch_block_t start = ^{
+        [YTKACEDownloadCoordinator.sharedCoordinator separateStemForURL:url kind:kind];
+    };
+    // Nothing is asked when the data is already here, or while a separation is
+    // running: the answer wouldn't change what happens next.
+    if (YTKACEStemModelReady() ||
+        [YTKACEDownloadCoordinator.sharedCoordinator isSeparatingStem]) {
+        start();
+        return;
+    }
+    NSString *size = [NSByteCountFormatter
+        stringFromByteCount:(long long)YTKACEStemModelBytes()
+                 countStyle:NSByteCountFormatterCountStyleFile];
+    NSString *title = YTKACELocalized(@"Separate Audio");
+    NSString *message = [NSString stringWithFormat:YTKACELocalized(
+        @"Separating audio downloads %@ of processing data, once. Download it now?"), size];
+    NSString *confirm = YTKACELocalized(@"Download");
+    if (YTKACEShowYouTubeConfirmation(title, message, confirm, start)) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+        message:message preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Cancel")
+        style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:confirm
+        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+            start();
+        }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)saveArtworkForURL:(NSURL *)url {

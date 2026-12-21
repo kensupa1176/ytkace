@@ -14,7 +14,11 @@
 #import "../UI/Notice.h"
 #import "../Features/Downloads/YTKACEBackupManager.h"
 #import "../Features/Downloads/YTKACEMediaImporter.h"
+#import "../Features/Downloads/PlaylistSync.h"
 #import "../Features/Downloads/WaybackLookup.h"
+#import "../Features/Downloads/StemSeparator.h"
+// Only for the size on disk, which is what the row that frees it has to show.
+#import "../Features/Downloads/StemModel.h"
 #import "../Features/SponsorBlock/SponsorPreferences.h"
 #import "../Features/SponsorBlock/DeArrow.h"
 #import "../Features/Appearance/BackgroundImage.h"
@@ -1556,12 +1560,14 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     if (_backupRunning) return;
     __weak YTKACEOptionsController *weakSelf = self;
     YTKACEPresentChoiceMenu(self, self.view, YTKACELocalized(@"Create Backup"),
-        @[YTKACELocalized(@"Everything: settings and downloaded videos"),
-          YTKACELocalized(@"Settings only: no downloaded videos")],
-        @[@"Everything", @"Settings"],
+        @[YTKACELocalized(@"Settings only: no downloaded videos"),
+          YTKACELocalized(@"Everything: settings and downloaded videos")],
+        @[@"Settings", @"Everything"],
         @"YTKACEBackupType", 0, ^(NSUInteger index) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                [weakSelf performBackupIncludingDownloads:index == 0];
+                // Settings first: a backup with the videos in it runs to
+                // gigabytes, and the picture and fonts come either way.
+                [weakSelf performBackupIncludingDownloads:index == 1];
             });
         });
 }
@@ -2721,9 +2727,204 @@ static NSDictionary *YTKACEBackupDefinition(void) {
     ], @[YTKACELocalized(@"BACKUP"), YTKACELocalized(@"INCLUDED")]);
 }
 
+static NSString *YTKACEStemByteText(unsigned long long bytes) {
+    return [NSByteCountFormatter stringFromByteCount:(long long)bytes
+                                          countStyle:NSByteCountFormatterCountStyleFile];
+}
+
+// Whether the separation model is on the iPhone, and how big it is. Worked
+// out each time the page shows, so fetching or deleting it reads back at once.
+// Installed shows what it takes up on disk, which is the compiled model and
+// not the three files that were downloaded; not installed shows the download,
+// which is what it would cost.
+static NSString *YTKACEStemModelStatusText(void) {
+    if (!YTKACEStemSeparationAvailable()) return YTKACELocalized(@"Needs iOS 16");
+    const BOOL ready = YTKACEStemModelReady();
+    NSString *size = YTKACEStemByteText(ready ? YTKACEStemModelDiskBytes()
+                                              : YTKACEStemModelBytes());
+    return [NSString stringWithFormat:ready
+        ? YTKACELocalized(@"Installed · %@") : YTKACELocalized(@"Not installed · %@"), size];
+}
+
+// When a downloaded playlist was last looked at for additions.
+static NSString *YTKACESyncCheckedText(NSDate *date) {
+    if (![date isKindOfClass:NSDate.class]) return YTKACELocalized(@"Never checked");
+    return [NSString stringWithFormat:YTKACELocalized(@"Checked %@"),
+        [NSDateFormatter localizedStringFromDate:date
+                                       dateStyle:NSDateFormatterShortStyle
+                                       timeStyle:NSDateFormatterShortStyle]];
+}
+
+// How many playlists are written down, and when the newest check was, for the
+// row that opens the list. Worked out each time the page shows.
+static NSString *YTKACESyncedPlaylistsSummary(void) {
+    NSArray<YTKACESyncedPlaylist *> *playlists = YTKACESyncedPlaylists();
+    if (playlists.count == 0) return YTKACELocalized(@"No playlists");
+    NSDate *latest = nil;
+    for (YTKACESyncedPlaylist *playlist in playlists) {
+        NSDate *checked = playlist.checkedAt;
+        if (![checked isKindOfClass:NSDate.class]) continue;
+        if (latest == nil || [checked compare:latest] == NSOrderedDescending) latest = checked;
+    }
+    return [NSString stringWithFormat:@"%@ · %@",
+        [NSString stringWithFormat:YTKACELocalized(@"%lu playlists"),
+            (unsigned long)playlists.count],
+        YTKACESyncCheckedText(latest)];
+}
+
+// The playlists that were downloaded into the library and can be kept up to
+// date. Forgetting one leaves its files alone; only the note of which
+// playlist they came from goes.
+@interface YTKACESyncedPlaylistsController : UITableViewController
+@end
+
+@implementation YTKACESyncedPlaylistsController {
+    NSArray<YTKACESyncedPlaylist *> *_playlists;
+}
+
+- (instancetype)init {
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    if (self != nil) self.title = YTKACELocalized(@"Downloaded Playlists");
+    return self;
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    if (YTKACEOwnsNavigationController(self.navigationController)) {
+        [self.navigationController setNavigationBarHidden:NO animated:NO];
+    }
+    YTKACEApplyAppearance(self);
+    self.tableView.backgroundColor = YTKACESettingsBackground();
+    _playlists = YTKACESyncedPlaylists();
+    [self.tableView reloadData];
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    (void)tableView;
+    (void)section;
+    return (NSInteger)MAX(_playlists.count, 1);
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    (void)tableView;
+    (void)section;
+    return _playlists.count == 0
+        ? YTKACELocalized(@"A playlist is listed here once you download it into the library. Hold its folder in Downloads to look for new videos.")
+        : YTKACELocalized(@"Swipe left to forget a playlist. Its files stay in the library.");
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    static NSString *identifier = @"YTKACESyncedPlaylistCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:identifier]
+        ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                  reuseIdentifier:identifier];
+    cell.backgroundColor = YTKACESettingsCellBackground();
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    cell.textLabel.font = [UIFont systemFontOfSize:17.0];
+    cell.detailTextLabel.font = [UIFont systemFontOfSize:12.0];
+    cell.detailTextLabel.numberOfLines = 2;
+    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+    if (_playlists.count == 0) {
+        cell.textLabel.text = YTKACELocalized(@"No playlists");
+        cell.textLabel.textColor = UIColor.secondaryLabelColor;
+        cell.detailTextLabel.text = @"";
+        return cell;
+    }
+    YTKACESyncedPlaylist *playlist = _playlists[(NSUInteger)indexPath.row];
+    cell.textLabel.textColor = UIColor.labelColor;
+    cell.textLabel.text = playlist.title.length != 0 ? playlist.title : playlist.folder;
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    if (playlist.category.length != 0) [parts addObject:YTKACELocalized(playlist.category)];
+    [parts addObject:[NSString stringWithFormat:YTKACELocalized(@"%lu videos"),
+        (unsigned long)playlist.videoIDs.count]];
+    [parts addObject:YTKACESyncCheckedText(playlist.checkedAt)];
+    if (playlist.pendingIDs.count != 0) {
+        [parts addObject:[NSString stringWithFormat:YTKACELocalized(@"%lu new"),
+            (unsigned long)playlist.pendingIDs.count]];
+    }
+    cell.detailTextLabel.text = [parts componentsJoinedByString:@" · "];
+    return cell;
+}
+
+- (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath {
+    (void)tableView;
+    (void)indexPath;
+    return _playlists.count != 0;
+}
+
+- (void)tableView:(UITableView *)tableView
+    commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
+     forRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (editingStyle != UITableViewCellEditingStyleDelete || _playlists.count == 0) return;
+    YTKACESyncedPlaylist *playlist = _playlists[(NSUInteger)indexPath.row];
+    YTKACEForgetSyncedPlaylist(playlist.playlistID, playlist.category);
+    _playlists = YTKACESyncedPlaylists();
+    // The list falls back to one "no playlists" row, so it is redrawn whole.
+    [tableView reloadData];
+}
+
+@end
+
 static NSDictionary *YTKACEDownloadsDefinition(void) {
     YTKACEAction importMedia = ^(UIViewController *controller) {
         [(YTKACEOptionsController *)controller chooseImportCategory];
+    };
+    YTKACEAction fetchStemModel = ^(UIViewController *controller) {
+        YTKACEOptionsController *page = (YTKACEOptionsController *)controller;
+        if (!YTKACEStemSeparationAvailable()) {
+            [page showResult:YTKACELocalized(@"Separate Audio")
+                     message:YTKACELocalized(@"Separating audio needs iOS 16 or later.")];
+            return;
+        }
+        if (YTKACEStemModelReady()) {
+            [page showResult:YTKACELocalized(@"Separate Audio")
+                     message:YTKACELocalized(@"The processing data is already on this iPhone.")];
+            return;
+        }
+        // The real state of the one fetch there can be, not a flag of this
+        // page's own: a separation started from the library fetches the same
+        // thing, and this row has to see that one too.
+        if (YTKACEStemModelFetchRunning()) {
+            [page showResult:YTKACELocalized(@"Separate Audio")
+                     message:YTKACELocalized(@"Already downloading.")];
+            return;
+        }
+        YTKACEShowNotice(YTKACELocalized(@"Getting the audio tools"));
+        __weak YTKACEOptionsController *weakPage = page;
+        YTKACEFetchStemModel(nil, ^(BOOL ready, NSString *error) {
+            YTKACEOptionsController *strongPage = weakPage;
+            if (strongPage == nil) {
+                if (!ready) YTKACEShowNotice(error.length != 0 ? error
+                    : YTKACELocalized(@"The audio tools could not be downloaded."));
+                return;
+            }
+            [strongPage showResult:YTKACELocalized(@"Separate Audio")
+                           message:ready ? YTKACELocalized(@"The processing data is ready.")
+                               : (error.length != 0 ? error
+                                  : YTKACELocalized(@"The audio tools could not be downloaded."))];
+            [strongPage refreshDefinition];
+        });
+    };
+    YTKACEAction removeStemModel = ^(UIViewController *controller) {
+        YTKACEOptionsController *page = (YTKACEOptionsController *)controller;
+        // What is on the disk, not whether the model is usable: a fetch that
+        // was killed partway leaves tens of megabytes under a part-built name,
+        // and this row is the only way to get them back.
+        const unsigned long long onDisk = YTKACEStemModelDiskBytes();
+        if (onDisk == 0) {
+            [page showResult:YTKACELocalized(@"Separate Audio")
+                     message:YTKACELocalized(@"Nothing to delete.")];
+            return;
+        }
+        // Read before the delete, and from the disk rather than the download:
+        // what is freed is the compiled model, which is not the same number.
+        NSString *size = YTKACEStemByteText(onDisk);
+        const BOOL removed = YTKACERemoveStemModel();
+        [page showResult:YTKACELocalized(@"Separate Audio")
+                 message:removed
+                     ? [NSString stringWithFormat:YTKACELocalized(@"Freed %@."), size]
+                     : YTKACELocalized(@"The processing data could not be deleted.")];
+        [page refreshDefinition];
     };
     YTKACEAction clearCache = ^(UIViewController *controller) {
         NSFileManager *manager = NSFileManager.defaultManager;
@@ -2761,6 +2962,14 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
                          @[@0, @1, @2, @3], 0),
             YTKACEToggle(@"Playlist Download Button",
                          @"YTKACE.Preference.Downloads.PlaylistEnabled", @"", @""),
+            YTKACEToggleDetail(@"Check Playlists for Updates",
+                @"Once a day, when YouTube opens, look for videos added to a playlist you downloaded. It only tells you; nothing is downloaded until you pick it.",
+                @"YTKACE.Preference.Downloads.PlaylistSyncCheck"),
+            YTKACEActionDetail(@"Downloaded Playlists", YTKACESyncedPlaylistsSummary(),
+                               ^(UIViewController *controller) {
+                [controller.navigationController
+                    pushViewController:[YTKACESyncedPlaylistsController new] animated:YES];
+            }),
             YTKACEPicker(@"Save Videos To",
                          @"YTKACE.Preference.Downloads.SaveLocation",
                          @[@"YTKACE Library", @"Photos", @"Ask", @"Share Sheet"],
@@ -2836,6 +3045,20 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
             YTKACEActionDetail(@"Import", @"Add video, audio, Shorts, artwork, or subtitles.", importMedia)
         ],
         @[
+            YTKACEInfo(@"Processing Data", ^NSString *{ return YTKACEStemModelStatusText(); }),
+            YTKACEActionDetail(@"Download Now",
+                @"Gets the processing data, so the first song doesn't wait for it.",
+                fetchStemModel),
+            YTKACEWithFooter(
+                YTKACEActionDetail(@"Delete to Free Space",
+                                   @"Removes the processing data. It is fetched again when needed.",
+                                   removeStemModel),
+                @"Hold a file in the library and pick Backing Track Only or Vocals Only to take a "
+                @"song apart on this iPhone. It needs iOS 16 or later, takes tens of seconds a song, "
+                @"and the result is never perfect: a little of the voice stays in the backing track, "
+                @"and the voice keeps its echo.")
+        ],
+        @[
             YTKACEToggleDetail(@"Exclude Downloads from iCloud Backup",
                 @"Downloaded videos and audio aren't included in this iPhone's iCloud backup. They stay on the iPhone.",
                 @"YTKACE.Preference.Downloads.ExcludeFromBackup"),
@@ -2843,7 +3066,8 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
                                @"YTKACE.Preference.Downloads.ClearOnStartup"),
             YTKACEActionDetail(@"Clear Cache Now", @"Delete temporary files and YouTube's cache.", clearCache)
         ]
-    ], @[YTKACELocalized(@"DOWNLOADS"), YTKACELocalized(@"STORAGE")]);
+    ], @[YTKACELocalized(@"DOWNLOADS"), YTKACELocalized(@"SEPARATE AUDIO"),
+         YTKACELocalized(@"STORAGE")]);
 }
 
 static NSDictionary *YTKACEGestureOptionsDefinition(void) {

@@ -52,6 +52,14 @@ The tab bar selection lens uses UIKit's private `_UILiquidLensView`. How to crea
 
 How to raise YouTube's volume past 100% in `Tweak/Features/Playback/YouTubeVolume.mm` was learned from [VolumeBoostYT](https://github.com/irum0320/VolumeBoostYT) by vasirakcalgux, released under the MIT licence. No code from that project is included.
 
+## UVR MDX-Net separation model
+
+Separate Audio runs `UVR-MDX-NET-Inst_HQ_3`, a Core ML conversion of an Ultimate Vocal Remover MDX-Net model. The weights are **not shipped in the build**: `Tweak/Features/Downloads/StemModel.mm` fetches the three files of the `.mlpackage` on first use from a pinned commit of [gyoom/UVR-MDX-CoreML](https://huggingface.co/gyoom/UVR-MDX-CoreML), checks their SHA-256, and compiles them on the device. Only the STFT around the model and the overlap-add that rebuilds the sound were written for YTKACE.
+
+The models themselves are by **Anjok07** and **Kimberley Jensen** (UVR-MDX-NET Inst HQ 3), distributed through https://github.com/TRvlvr/model_repo and mirrored at [Politrees/UVR_resources](https://huggingface.co/Politrees/UVR_resources). The repository that converted them to Core ML states that it redistributes them under the MIT licence, on the grounds that TRvlvr/model_repo does.
+
+That claim could not be confirmed at its source. `TRvlvr/model_repo` carries no licence file, and the licence of Ultimate Vocal Remover itself covers the code only: models are not part of UVR, each one belongs to its authors, and its terms are shown in UVR's own Download Center. The weights are used here on the converter's word, and the question is open.
+
 ## Apple frameworks
 
 YTKACE uses UIKit, AVFoundation and SF Symbols supplied by iOS. SF Symbols artwork is requested at runtime and is not included as a redistributed asset pack.

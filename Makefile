@@ -32,6 +32,8 @@ YTKACE_FILES = \
 	Tweak/Features/Downloads/DownloadDetails.mm \
 	Tweak/Features/Downloads/FFmpegMuxer.mm \
 	Tweak/Features/Downloads/AudioEffectRenderer.mm \
+	Tweak/Features/Downloads/StemModel.mm \
+	Tweak/Features/Downloads/StemSeparator.mm \
 	Tweak/Features/Downloads/YTKACEBackupManager.mm \
 	Tweak/Features/Downloads/YTKACEMediaImporter.mm \
 	Tweak/Features/Downloads/MediaArtwork.mm \
@@ -43,6 +45,7 @@ YTKACE_FILES = \
 	Tweak/Features/Downloads/DownloadHooks.mm \
 	Tweak/Features/Downloads/PlaylistDownloader.mm \
 	Tweak/Features/Downloads/PlaylistHiddenVideos.mm \
+	Tweak/Features/Downloads/PlaylistSync.mm \
 	Tweak/Features/Downloads/WaybackLookup.mm \
 	Tweak/Features/Downloads/PlaylistHiddenSection.mm \
 	Tweak/Features/Downloads/YTKACEDownloadPlayerController.mm \
@@ -150,7 +153,9 @@ YTKACE_CFLAGS += -Wno-module-import-in-extern-c
 YTKACE_CFLAGS += -I$(THEOS_PROJECT_DIR)/Vendor/FFmpeg/include
 YTKACE_CFLAGS += -I$(THEOS_PROJECT_DIR)/Vendor/DuoKit
 YTKACE_CCFLAGS = -std=c++17
-YTKACE_FRAMEWORKS = Foundation UIKit JavaScriptCore AVFoundation AVKit AudioToolbox Photos QuartzCore MediaPlayer PhotosUI CoreImage CoreText CoreVideo ImageIO Security SystemConfiguration UniformTypeIdentifiers VideoToolbox CoreMedia SafariServices MediaToolbox
+# CoreML and Accelerate are for the audio separation: the model runs on CoreML
+# and its STFT is done with vDSP.
+YTKACE_FRAMEWORKS = Foundation UIKit JavaScriptCore AVFoundation AVKit AudioToolbox Photos QuartzCore MediaPlayer PhotosUI CoreImage CoreText CoreVideo ImageIO Security SystemConfiguration UniformTypeIdentifiers VideoToolbox CoreMedia SafariServices MediaToolbox CoreML Accelerate
 YTKACE_LIBRARIES = z icucore
 YTKACE_LDFLAGS = -Wl,-install_name,@rpath/YTKACE.dylib
 YTKACE_LDFLAGS += $(THEOS_PROJECT_DIR)/Vendor/FFmpeg/lib/libavformat.a

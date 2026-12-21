@@ -7,6 +7,8 @@
 #import "DownloadLog.h"
 #import "DownloadControl.h"
 #import "PlaylistHiddenVideos.h"
+#import "PlaylistSync.h"
+#import "PlaylistSyncQueue.h"
 #import "SABRDownloader.h"
 
 #import <UIKit/UIKit.h>
@@ -27,6 +29,19 @@ static __weak UIViewController *YTKACEPlaylistBrowseController;
 static NSString *YTKACECurrentPlaylistTitle;
 // The menu's playlist name: downloads from it go in a folder of that name.
 static NSString *YTKACEBatchFolder;
+// The playlist the menu was opened over, and its name, carried the same way
+// the folder is: a download started from the menu is written down under them,
+// so what it gained can be fetched later. Empty for a list that isn't a
+// playlist (a queue, a channel), which isn't written down.
+static NSString *YTKACEBatchPlaylistID;
+static NSString *YTKACEBatchTitle;
+
+// The coordinator replaces the characters a folder name can't hold before it
+// writes anything, and what is written down has to name the folder the
+// library really holds, not the playlist's title.
+@interface YTKACEDownloadCoordinator (YTKACEPlaylistSync)
+- (NSString *)safeFilename:(NSString *)filename;
+@end
 
 static NSArray<NSDictionary *> *YTKACECurrentPlaylistItems(void);
 
@@ -464,21 +479,39 @@ static void YTKACERunPlaylistQueue(NSArray<NSDictionary *> *queue,
     });
 }
 
+static NSString *YTKACEPlaylistFolderOnDisk(NSString *folder) {
+    if (folder.length == 0) return @"";
+    YTKACEDownloadCoordinator *coordinator = YTKACEDownloadCoordinator.sharedCoordinator;
+    // The name is worked out inside the coordinator; if that ever moves, the
+    // playlist's title is still closer to the truth than nothing.
+    if (![coordinator respondsToSelector:@selector(safeFilename:)]) return folder;
+    return [coordinator safeFilename:folder] ?: folder;
+}
+
 static void YTKACEStartPlaylistDownload(NSArray<NSDictionary *> *items,
                                         NSSet<NSString *> *selection,
                                         NSInteger quality,
                                         BOOL audioOnly,
                                         UIView *source) {
     NSMutableArray<NSDictionary *> *queue = [NSMutableArray array];
+    NSMutableArray<NSString *> *videoIDs = [NSMutableArray array];
     for (NSUInteger position = 0; position < items.count; position++) {
         NSDictionary *item = items[position];
         if (selection == nil || [selection containsObject:item[@"videoId"]]) {
             NSMutableDictionary *entry = [item mutableCopy];
             entry[@"position"] = @(position + 1);
             [queue addObject:entry];
+            NSString *videoID = item[@"videoId"];
+            if (videoID.length != 0) [videoIDs addObject:videoID];
         }
     }
     NSString *folder = YTKACEBatchFolder;
+    NSString *playlistID = [YTKACEBatchPlaylistID copy];
+    NSString *playlistTitle = YTKACEBatchTitle.length != 0 ? [YTKACEBatchTitle copy] : folder;
+    // The tallest height that was allowed, in plain digits; nothing means the
+    // best there is. An addition is fetched with the same.
+    NSString *qualityText = quality > 0
+        ? [NSString stringWithFormat:@"%ld", (long)quality] : nil;
     NSDate *orderBase = NSDate.date;
     if (queue.count == 0) {
         YTKACEShowNotice(YTKACELocalized(@"No videos selected"));
@@ -496,6 +529,19 @@ static void YTKACEStartPlaylistDownload(NSArray<NSDictionary *> *items,
                                  audioOnly:audioOnly
                                       then:^(BOOL savesToPhotos,
                                              BOOL sharesFile) {
+            // Written down only once the destination is known: a playlist
+            // that goes to Photos or to the share sheet leaves no folder in
+            // the library, so there is nothing to keep up to date.
+            if (playlistID.length != 0 && !savesToPhotos && !sharesFile) {
+                YTKACERememberSyncedPlaylist(playlistID, playlistTitle,
+                                             audioOnly ? @"Audio" : @"Video",
+                                             YTKACEPlaylistFolderOnDisk(folder),
+                                             videoIDs, qualityText, audioOnly, orderBase);
+                YTKACEDownloadLog(@"sync",
+                                  @"remembered playlist=%@ folder=%@ audioOnly=%d count=%lu",
+                                  playlistID, folder, audioOnly,
+                                  (unsigned long)videoIDs.count);
+            }
             YTKACEShowNotice([NSString stringWithFormat:
                 YTKACELocalized(@"Preparing %lu videos"),
                 (unsigned long)queue.count]);
@@ -512,6 +558,190 @@ static void YTKACEStartPlaylistDownload(NSArray<NSDictionary *> *items,
         }];
 }
 
+
+// What a downloaded playlist gained since: the queue above is run again with
+// only the additions, in the folder the playlist already has.
+
+void YTKACERunPlaylistAdditions(NSArray<NSDictionary *> *items, NSString *folder,
+                                NSDate *orderBase, NSInteger quality, BOOL audioOnly,
+                                BOOL savesToPhotos, BOOL sharesFile) {
+    if (items.count == 0) return;
+    // From here on everything is the main queue's (the queue waits on the
+    // coordinator between videos); a check can report from anywhere.
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            YTKACERunPlaylistAdditions(items, folder, orderBase, quality, audioOnly,
+                                       savesToPhotos, sharesFile);
+        });
+        return;
+    }
+    // There is one queue, one place it has got to and one record of it to
+    // offer again: a second run takes all three over, and the videos the
+    // first run hasn't reached yet are fetched twice, side by side. Asked
+    // here as well as where a check offers its additions, so no later caller
+    // can start one over a playlist that is already being downloaded.
+    if (YTKACEPlaylistDownloadIsRunning()) {
+        YTKACEShowNotice(YTKACELocalized(@"A playlist is already downloading."));
+        return;
+    }
+    if (!YTKACEPlaybackTemplateReady()) {
+        YTKACEShowNotice(YTKACELocalized(
+            @"Play any video once so YTKACE can prepare downloads, then try again."));
+        return;
+    }
+    NSMutableArray<NSDictionary *> *queue = [NSMutableArray arrayWithCapacity:items.count];
+    for (NSDictionary *item in items) {
+        if ([item[@"videoId"] length] == 0) continue;
+        NSMutableDictionary *entry = [item mutableCopy];
+        // Numbered with its place in the playlist, as the first download was.
+        if (entry[@"position"] == nil) entry[@"position"] = @0;
+        [queue addObject:entry];
+    }
+    if (queue.count == 0) return;
+    // The folder isn't put into YTKACEBatchFolder: that one is only what the
+    // menu was opened over, and a run cut off by YouTube closing takes its
+    // folder from the batch the queue writes down (YTKACESavePendingBatch).
+    YTKACEDownloadLog(@"sync", @"additions folder=%@ count=%lu quality=%ld audioOnly=%d",
+                      folder, (unsigned long)queue.count, (long)quality, audioOnly);
+    YTKACEShowNotice([NSString stringWithFormat:YTKACELocalized(@"Preparing %lu videos"),
+                      (unsigned long)queue.count]);
+    if (sharesFile) [YTKACEDownloadCoordinator.sharedCoordinator beginBatchSharing];
+    YTKACESetPlaylistDownloadRunning(YES);
+    NSUInteger generation = YTKACEPlaylistGeneration;
+    YTKACEWaitForIdleDownloads(0, ^{
+        YTKACERunPlaylistQueue([queue copy], 0, quality, audioOnly, savesToPhotos,
+                               sharesFile, folder, orderBase ?: NSDate.date,
+                               [YTKACEPlaylistTally new], generation);
+    });
+}
+
+// Where a sheet of ours comes up: the screen that asked for it, or whatever
+// it has put on top of itself since.
+static UIViewController *YTKACESyncPresenter(UIViewController *presenter) {
+    UIViewController *host = presenter;
+    while (host.presentedViewController != nil) {
+        host = host.presentedViewController;
+    }
+    if (host == nil || host.viewIfLoaded.window == nil) {
+        host = YTKACEPlaylistTopController();
+    }
+    return host;
+}
+
+// The playlist as it was written down, whichever of video and audio it is
+// held as. The playlist's own screen offers to look for additions only when
+// one of them is there.
+static YTKACESyncedPlaylist *YTKACESyncedPlaylistForID(NSString *playlistID) {
+    if (playlistID.length == 0) return nil;
+    for (YTKACESyncedPlaylist *playlist in YTKACESyncedPlaylists()) {
+        if ([playlist.playlistID isEqualToString:playlistID]) return playlist;
+    }
+    return nil;
+}
+
+static void YTKACEPickPlaylistAdditions(YTKACESyncedPlaylist *playlist,
+                                        NSArray<NSDictionary *> *additions,
+                                        UIViewController *presenter) {
+    YTKACEPlaylistPickerController *picker = [[YTKACEPlaylistPickerController alloc]
+        initWithStyle:UITableViewStylePlain];
+    picker.items = additions;
+    picker.selection = [NSMutableSet set];
+    for (NSDictionary *item in additions) {
+        [picker.selection addObject:item[@"videoId"]];
+    }
+    picker.onDone = ^(NSSet<NSString *> *selection) {
+        NSMutableArray<NSDictionary *> *chosen = [NSMutableArray array];
+        for (NSDictionary *item in additions) {
+            if ([selection containsObject:item[@"videoId"]]) [chosen addObject:item];
+        }
+        if (chosen.count == 0) {
+            YTKACEShowNotice(YTKACELocalized(@"No videos selected"));
+            return;
+        }
+        // The picker is still going away; what the download puts up waits.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            YTKACEDownloadPlaylistAdditions(playlist, chosen, presenter);
+        });
+    };
+    UINavigationController *navigation = [[UINavigationController alloc]
+        initWithRootViewController:picker];
+    [YTKACESyncPresenter(presenter) presentViewController:navigation animated:YES completion:nil];
+}
+
+void YTKACEPresentPlaylistUpdate(YTKACESyncedPlaylist *playlist, UIViewController *presenter) {
+    // No playlist to look up, so nothing to look for.
+    if (playlist.playlistID.length == 0) return;
+    // A playlist is already downloading, and there is only one queue to run
+    // one in: whatever this found couldn't be fetched until that ends. Said
+    // here rather than after the read, so the playlist isn't fetched over the
+    // network only to offer something that would be turned down.
+    if (YTKACEPlaylistDownloadIsRunning()) {
+        YTKACEShowNotice(YTKACELocalized(@"A playlist is already downloading."));
+        return;
+    }
+    YTKACEShowNotice(YTKACELocalized(@"Checking for new videos…"));
+    YTKACECheckPlaylistForAdditions(playlist, ^(NSArray<NSDictionary *> *additions,
+                                                NSString *error) {
+        // nil is "the playlist couldn't be read"; empty is "nothing new".
+        if (additions == nil) {
+            YTKACEShowNotice(error.length != 0 ? error
+                : YTKACELocalized(@"Couldn't load this playlist."));
+            return;
+        }
+        if (additions.count == 0) {
+            YTKACEShowNotice(YTKACELocalized(@"No new videos"));
+            return;
+        }
+        NSString *name = playlist.title.length != 0 ? playlist.title : playlist.folder;
+        UIAlertController *sheet = [UIAlertController
+            alertControllerWithTitle:name
+                             message:[NSString stringWithFormat:
+                                 YTKACELocalized(@"%lu new videos have been added."),
+                                 (unsigned long)additions.count]
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [sheet addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Download All")
+            style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+                YTKACEDownloadPlaylistAdditions(playlist, additions, presenter);
+            }]];
+        [sheet addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Select videos")
+            style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+                YTKACEPickPlaylistAdditions(playlist, additions, presenter);
+            }]];
+        [sheet addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Later")
+            style:UIAlertActionStyleCancel handler:nil]];
+        [YTKACESyncPresenter(presenter) presentViewController:sheet animated:YES completion:nil];
+    });
+}
+
+void YTKACEAnnouncePlaylistAdditions(NSArray<YTKACESyncedPlaylist *> *playlists) {
+    NSMutableArray<YTKACESyncedPlaylist *> *found = [NSMutableArray array];
+    NSUInteger total = 0;
+    for (YTKACESyncedPlaylist *playlist in playlists) {
+        if (playlist.pendingIDs.count == 0) continue;
+        [found addObject:playlist];
+        total += playlist.pendingIDs.count;
+    }
+    if (found.count == 0) return;
+    YTKACEDownloadLog(@"sync", @"announce playlists=%lu videos=%lu",
+                      (unsigned long)found.count, (unsigned long)total);
+    // Several at once would be a stack of dialogs: the count is enough, and
+    // the library's own folders say which playlists they are.
+    if (found.count > 1) {
+        YTKACEShowNotice([NSString stringWithFormat:
+            YTKACELocalized(@"%lu playlists have new videos"), (unsigned long)found.count]);
+        return;
+    }
+    YTKACESyncedPlaylist *playlist = found.firstObject;
+    NSString *name = playlist.title.length != 0 ? playlist.title : playlist.folder;
+    NSString *message = [NSString stringWithFormat:
+        YTKACELocalized(@"%lu new videos have been added."), (unsigned long)total];
+    BOOL asked = YTKACEShowYouTubeConfirmation(name, message, YTKACELocalized(@"Show"), ^{
+        YTKACEPresentPlaylistUpdate(playlist, YTKACEPlaylistTopController());
+    });
+    // Nothing is fetched on its own: without the dialog it is only said.
+    if (!asked) YTKACEShowNotice([NSString stringWithFormat:@"%@\n%@", name, message]);
+}
 
 // Downloads that were running when YouTube was closed: a playlist batch with
 // the place it reached, and single downloads still in progress. Offered once
@@ -1146,6 +1376,10 @@ static void YTKACEShowVideoListMenu(UIView *source, NSArray<NSDictionary *> *ite
                                     NSString *title, NSString *name,
                                     NSString *playlistID, NSArray<NSDictionary *> *full) {
     YTKACEBatchFolder = [title copy];
+    // Carried alongside the folder so the download can be written down, and
+    // cleared for a list that isn't a playlist (playlistID is then nil).
+    YTKACEBatchPlaylistID = [playlistID copy];
+    YTKACEBatchTitle = [title copy];
     YTKACEDownloadCoordinator *coordinator =
         YTKACEDownloadCoordinator.sharedCoordinator;
     NSMutableArray *actions = [NSMutableArray array];
@@ -1188,6 +1422,19 @@ static void YTKACEShowVideoListMenu(UIView *source, NSArray<NSDictionary *> *ite
         [actions addObject:[coordinator nativeSheetAction:
             YTKACELocalized(@"Hidden videos") icon:@"eye.slash" handler:^{
                 YTKACEPresentPlaylistHiddenVideos(playlistID, full, source);
+            }]];
+    }
+    // Only for a playlist that is already downloaded: there is nothing to
+    // compare the newest list against otherwise.
+    YTKACESyncedPlaylist *synced = YTKACESyncedPlaylistForID(playlistID);
+    if (synced != nil) {
+        // The screen the sheet came from, while it is still there: the sheet
+        // outlives it when YouTube moves on.
+        __weak UIViewController *weakOwner = YTKACEOwningController(source);
+        [actions addObject:[coordinator nativeSheetAction:
+            YTKACELocalized(@"Check for Updates") icon:@"arrow.triangle.2.circlepath" handler:^{
+                UIViewController *owner = weakOwner;
+                YTKACEPresentPlaylistUpdate(synced, owner ?: YTKACEPlaylistTopController());
             }]];
     }
     [coordinator presentPlaylistSheetWithTitle:title
@@ -1562,4 +1809,7 @@ void YTKACEInstallPlaylistDownloaderHooks(void) {
                               (IMP)YTKACEBrowseDisappear,
                               &OriginalBrowseDisappear);
     YTKACEInstallPlaylistHiddenSection();
+    // The once-a-day look for additions rides on YouTube coming to the front,
+    // like the resume offer does.
+    YTKACEInstallPlaylistSync();
 }

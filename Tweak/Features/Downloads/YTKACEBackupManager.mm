@@ -931,7 +931,7 @@ static BOOL YTKACEInstallBackup(NSURL *unpacked,
 @implementation YTKACEBackupManager
 
 + (void)createBackupWithCompletion:(YTKACEBackupCreationCompletion)completion {
-    [self createBackupIncludingDownloads:YES completion:completion];
+    [self createBackupIncludingDownloads:NO completion:completion];
 }
 
 + (void)createBackupIncludingDownloads:(BOOL)includeDownloads

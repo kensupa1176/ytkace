@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import "StemSeparator.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -89,6 +90,15 @@ typedef void (^YTKACEDownloadResultHandler)(YTKACEDownloadOutcome outcome);
                            clipEnd:(NSTimeInterval)clipEnd
                             result:(nullable YTKACEDownloadResultHandler)result
                        audioEffect:(nullable NSDictionary *)audioEffect;
+// Writes the backing track, or the voice, of a file that is already in the
+// library, next to it as "<name> [Backing].m4a". The work is shown on the
+// usual download card, whose cancel stops it, and the library is told to
+// reload itself when the file is there. NO when it didn't start: iOS 15, or
+// another song is still being separated (only one runs at a time, as the
+// model is large and this lives inside YouTube's own process).
+- (BOOL)separateStemForURL:(NSURL *)url kind:(YTKACEStemKind)kind;
+// YES while a song is being separated.
+- (BOOL)isSeparatingStem;
 - (void)beginBatchSharing;
 - (void)flushBatchSharingFromView:(nullable UIView *)sourceView;
 - (void)resolvePlaylistDestinationFromView:(nullable UIView *)sourceView
