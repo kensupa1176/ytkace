@@ -18,6 +18,9 @@ FOUNDATION_EXPORT void YTKACEAttachEffectSponsorSegments(NSURL *fileURL, NSStrin
                                                        NSTimeInterval clipStart,
                                                        NSTimeInterval clipEnd,
                                                        double speed);
+// For a file made out of another one in the library: the same video, channel
+// and segments. A file without any leaves the new one without them too.
+FOUNDATION_EXPORT void YTKACECopyDownloadInfo(NSURL *source, NSURL *destination);
 FOUNDATION_EXPORT NSString * _Nullable YTKACEStoredChannelName(NSURL *fileURL);
 // The video a downloaded file came from, which is what tells the files in a
 // playlist's folder and the playlist itself apart. nil for a file saved

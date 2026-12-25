@@ -6,11 +6,15 @@
 
 #import <AVFoundation/AVFoundation.h>
 #import <Accelerate/Accelerate.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <CoreML/CoreML.h>
+#import <UIKit/UIKit.h>
 #import <mach/mach.h>
 #import <mach/task_info.h>
+#import <os/proc.h>
 
 #import <atomic>
+#import <cmath>
 #import <stdlib.h>
 #import <string.h>
 
@@ -38,8 +42,8 @@ static const size_t YTKACEStemPartBass = 1;
 static const size_t YTKACEStemPartOther = 2;
 static const size_t YTKACEStemPartVocals = 3;
 
-// The names the conversion gave the two features. Read off the .mlmodel of
-// both packages: spec (1, 4, 2049, 476) in, stems (1, 16, 2049, 476) out.
+// The names the conversion gave the two features: spec (1, 4, 2049, 476) in,
+// stems (1, 16, 2049, 476) out.
 static NSString *const YTKACEStemInputName = @"spec";
 static NSString *const YTKACEStemOutputName = @"stems";
 
@@ -80,15 +84,25 @@ static const float YTKACEStemForwardScale = 0.5f / 64.0f;
 static const float YTKACEStemInverseScale =
     (1.0f / 64.0f) / (float)(YTKACEStemFFT / YTKACEStemHop);
 
-// Apple's simulator handed the fp16 package back as nothing but zeros. No real
-// part of a song is this quiet for eleven seconds, so a rebuild this small out
-// of a chunk that had sound in it is the model's doing, not the music's.
+// No real part of a song is this quiet for eleven seconds, so a rebuild this
+// small out of a chunk that had sound in it is the hardware's doing, not the
+// music's.
 static const float YTKACEStemSilent = 1.0e-7f;
 static const float YTKACEStemAudible = 1.0e-4f;
+// The four parts add back up to the mix, nearly: over music they leave out a
+// few thousandths of its energy, and a twentieth or more once a number inside
+// the network has gone wrong. Only a chunk this loud can tell; noise and single
+// clicks leave out more by nature.
+static const float YTKACEStemLoud = 0.05f;
+static const double YTKACEStemMostLeftOut = 0.01;
 
-// Fetching the model, when it has to happen at all, is the first fifth of what
-// the caller shows.
-static const double YTKACEStemFetchShare = 0.2;
+// What has to be left of the memory iOS gives the app, or it is stopped without
+// a word. The weights, what the network works in and the arrays around it come
+// to about 300 MB at the least, and YouTube needs some over. Both are guesses
+// until a device's log says better.
+static const size_t YTKACEStemRoomToStart = (size_t)500 << 20;
+static const size_t YTKACEStemRoomToGoOn = (size_t)120 << 20;
+
 // Frames read from the file and handed to the writer at a time.
 static const AVAudioFrameCount YTKACEStemReadChunk = 16384;
 static const size_t YTKACEStemWriteChunk = 32768;
@@ -149,96 +163,7 @@ static size_t YTKACEStemPartsForKind(YTKACEStemKind kind, size_t *parts) {
     return 0;
 }
 
-#pragma mark - Half precision
-
-// The fp16 package's features are real fp16, and whether the C _Float16 type is
-// usable here isn't something this build can check, so halves are carried as
-// uint16_t and converted by hand. Both directions are IEEE 754 binary16 with
-// round-to-nearest-even, checked against a reference over every one of the
-// 65536 half patterns and a spread of floats. The fp32 package's features are
-// plain floats and skip all of this.
-static uint16_t YTKACEStemHalfFromFloat(float value) {
-    uint32_t bits = 0;
-    memcpy(&bits, &value, sizeof(bits));
-    const uint32_t sign = (bits >> 16) & 0x8000u;
-    const int32_t exponent = (int32_t)((bits >> 23) & 0xFFu) - 127;
-    uint32_t mantissa = bits & 0x7FFFFFu;
-    if (exponent == 128) {
-        // Infinity or NaN. A NaN has to keep a mantissa bit, or it would come
-        // out the other side as an infinity.
-        return (uint16_t)(sign | 0x7C00u | (mantissa != 0 ? 0x200u : 0u));
-    }
-    if (exponent > 15) return (uint16_t)(sign | 0x7C00u);  // too big: infinity
-    if (exponent >= -14) {
-        // Normal. Rounding up carries into the exponent on its own, and from
-        // the largest exponent it carries into infinity, which is correct.
-        uint32_t half = ((uint32_t)(exponent + 15) << 10) | (mantissa >> 13);
-        const uint32_t dropped = mantissa & 0x1FFFu;
-        if (dropped > 0x1000u || (dropped == 0x1000u && (half & 1u) != 0u)) half++;
-        return (uint16_t)(sign | half);
-    }
-    if (exponent >= -25) {
-        // Subnormal: the implied one comes back and the whole thing shifts down
-        // to the fixed exponent. At -25 the value is at most half of the
-        // smallest subnormal, which ties to even, so nothing below that matters.
-        mantissa |= 0x800000u;
-        const uint32_t shift = (uint32_t)(-14 - exponent) + 13u;
-        uint32_t half = mantissa >> shift;
-        const uint32_t dropped = mantissa & ((1u << shift) - 1u);
-        const uint32_t tie = 1u << (shift - 1u);
-        if (dropped > tie || (dropped == tie && (half & 1u) != 0u)) half++;
-        return (uint16_t)(sign | half);
-    }
-    return (uint16_t)sign;  // too small: a signed zero
-}
-
-static float YTKACEStemFloatFromHalf(uint16_t half) {
-    const uint32_t sign = (uint32_t)(half & 0x8000u) << 16;
-    const uint32_t exponent = ((uint32_t)half >> 10) & 0x1Fu;
-    const uint32_t mantissa = (uint32_t)(half & 0x3FFu);
-    uint32_t bits = 0;
-    if (exponent == 0u) {
-        if (mantissa == 0u) {
-            bits = sign;
-        } else {
-            // Subnormal: shift until the implied one shows up, and pay for each
-            // shift with one off the exponent. 113 is 127 - 14.
-            uint32_t shifted = mantissa;
-            uint32_t shift = 0;
-            while ((shifted & 0x400u) == 0u) {
-                shifted <<= 1;
-                shift++;
-            }
-            bits = sign | ((113u - shift) << 23) | ((shifted & 0x3FFu) << 13);
-        }
-    } else if (exponent == 0x1Fu) {
-        bits = sign | 0x7F800000u | (mantissa << 13);
-    } else {
-        bits = sign | ((exponent + 127u - 15u) << 23) | (mantissa << 13);
-    }
-    float value = 0.0f;
-    memcpy(&value, &bits, sizeof(value));
-    return value;
-}
-
-// The two packages differ in the type of their features as well as their
-// weights: fp16 in the 23 MB one, fp32 in the 45 MB one. Both are read and
-// written through these, by element index, because an MLMultiArray's strides
-// count elements whatever the type is.
-static inline void YTKACEStemStore(void *values, size_t index, float value, BOOL half) {
-    if (half) {
-        ((uint16_t *)values)[index] = YTKACEStemHalfFromFloat(value);
-    } else {
-        ((float *)values)[index] = value;
-    }
-}
-
-static inline float YTKACEStemLoad(const void *values, size_t index, BOOL half) {
-    if (half) return YTKACEStemFloatFromHalf(((const uint16_t *)values)[index]);
-    return ((const float *)values)[index];
-}
-
-#pragma mark - Diagnostics
+#pragma mark - Memory
 
 // What iOS counts this process as using. It is the number jetsam watches, and
 // the one worth knowing after a separation, because this is YouTube's process.
@@ -249,6 +174,12 @@ static unsigned long long YTKACEStemFootprint(void) {
         task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count);
     if (result != KERN_SUCCESS) return 0;
     return (unsigned long long)info.phys_footprint;
+}
+
+// How much more it may use. Nothing to say is no reason to stop.
+static size_t YTKACEStemRoom(void) {
+    const size_t room = os_proc_available_memory();
+    return room != 0 ? room : SIZE_MAX;
 }
 
 #pragma mark - Working buffers
@@ -391,8 +322,7 @@ static size_t YTKACEStemPull(YTKACEStemSource *source, float *left, float *right
         const float *first = planes[0] + source->taken;
         // A one channel file is converted as one channel and copied to both
         // sides here, because what a converter makes of one channel becoming
-        // two isn't written down anywhere; everything else is taken to stereo,
-        // where its downmix is.
+        // two isn't written down anywhere.
         const float *second = source->mono ? first : planes[1] + source->taken;
         memcpy(left + filled, first, take * sizeof(float));
         memcpy(right + filled, second, take * sizeof(float));
@@ -405,6 +335,60 @@ static size_t YTKACEStemPull(YTKACEStemSource *source, float *left, float *right
         memset(right + filled, 0, rest);
     }
     return filled;
+}
+
+// For a file that doesn't open as audio, like Opus in an mp4 or a movie from
+// the camera: its sound as plain samples, about 10 MB a minute, in `folder`.
+// Nil when that can't be had either.
+static NSURL *YTKACEStemPlainCopy(NSURL *input, NSURL *folder, BOOL (^cancelled)(void)) {
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:input options:nil];
+    AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
+    NSError *error = nil;
+    AVAssetReader *reader = track != nil
+        ? [[AVAssetReader alloc] initWithAsset:asset error:&error] : nil;
+    if (reader == nil) return nil;
+    NSDictionary<NSString *, id> *settings = @{
+        AVFormatIDKey: @((UInt32)kAudioFormatLinearPCM),
+        AVSampleRateKey: @(YTKACEStemRate),
+        AVNumberOfChannelsKey: @2,
+        AVLinearPCMBitDepthKey: @16,
+        AVLinearPCMIsFloatKey: @NO,
+        AVLinearPCMIsBigEndianKey: @NO,
+        AVLinearPCMIsNonInterleaved: @NO
+    };
+    AVAssetReaderAudioMixOutput *mix = [AVAssetReaderAudioMixOutput
+        assetReaderAudioMixOutputWithAudioTracks:@[track] audioSettings:settings];
+    if (![reader canAddOutput:mix]) return nil;
+    [reader addOutput:mix];
+    NSURL *plain = [folder URLByAppendingPathComponent:@"input.caf"];
+    AVAudioFile *file = [[AVAudioFile alloc] initForWriting:plain settings:settings
+        commonFormat:AVAudioPCMFormatInt16 interleaved:YES error:&error];
+    if (file == nil || ![reader startReading]) return nil;
+    BOOL going = YES;
+    while (going) @autoreleasepool {
+        if (cancelled != nil && cancelled()) {
+            [reader cancelReading];
+            return nil;
+        }
+        CMSampleBufferRef sample = [mix copyNextSampleBuffer];
+        if (sample == NULL) break;
+        const CMItemCount frames = CMSampleBufferGetNumSamples(sample);
+        if (frames > 0) {
+            AVAudioPCMBuffer *piece = [[AVAudioPCMBuffer alloc]
+                initWithPCMFormat:file.processingFormat frameCapacity:(AVAudioFrameCount)frames];
+            piece.frameLength = (AVAudioFrameCount)frames;
+            going = piece != nil && CMSampleBufferCopyPCMDataIntoAudioBufferList(
+                sample, 0, (int32_t)frames, piece.mutableAudioBufferList) == noErr &&
+                [file writeFromBuffer:piece error:&error];
+        }
+        CFRelease(sample);
+    }
+    // Letting go of it is what finishes the file.
+    file = nil;
+    if (going && reader.status == AVAssetReaderStatusCompleted) return plain;
+    YTKACEDownloadLog(@"stem", @"unpacking failed: %@",
+        (error ?: reader.error).localizedDescription ?: @"unknown");
+    return nil;
 }
 
 #pragma mark - Writing the output
@@ -455,9 +439,8 @@ static size_t YTKACEStemReach(size_t planes, size_t planeStride,
 }
 
 // Writes the chunk's spectra into the model's input.
-static void YTKACEStemAnalyse(YTKACEStemWork *work, void *values, BOOL half,
-                              size_t planeStride, size_t binStride,
-                              size_t frameStride) {
+static void YTKACEStemAnalyse(YTKACEStemWork *work, float *values, size_t planeStride,
+                              size_t binStride, size_t frameStride) {
     DSPSplitComplex packed = { work->dft[0], work->dft[1] };
     DSPSplitComplex spectrum = { work->dft[2], work->dft[3] };
     const size_t nyquist = (YTKACEStemBins - 1) * binStride;
@@ -485,20 +468,20 @@ static void YTKACEStemAnalyse(YTKACEStemWork *work, void *values, BOOL half,
             // vDSP keeps the two real bins in one slot: DC in the real part,
             // Nyquist in the imaginary one. This model wants a bin for each,
             // and neither of them has an imaginary part to give.
-            YTKACEStemStore(values, re, spectrum.realp[0], half);
-            YTKACEStemStore(values, im, 0.0f, half);
-            YTKACEStemStore(values, re + nyquist, spectrum.imagp[0], half);
-            YTKACEStemStore(values, im + nyquist, 0.0f, half);
+            values[re] = spectrum.realp[0];
+            values[im] = 0.0f;
+            values[re + nyquist] = spectrum.imagp[0];
+            values[im + nyquist] = 0.0f;
             for (size_t bin = 1; bin < YTKACEStemFFT / 2; bin++) {
-                YTKACEStemStore(values, re + bin * binStride, spectrum.realp[bin], half);
-                YTKACEStemStore(values, im + bin * binStride, spectrum.imagp[bin], half);
+                values[re + bin * binStride] = spectrum.realp[bin];
+                values[im + bin * binStride] = spectrum.imagp[bin];
             }
         }
     }
 }
 
 // Turns the parts named in `parts` back into sound, overlap-added into `sum`.
-static void YTKACEStemSynthesise(YTKACEStemWork *work, const void *values, BOOL half,
+static void YTKACEStemSynthesise(YTKACEStemWork *work, const float *values,
                                  size_t planeStride, size_t binStride,
                                  size_t frameStride, const size_t *parts,
                                  size_t partCount) {
@@ -531,8 +514,8 @@ static void YTKACEStemSynthesise(YTKACEStemWork *work, const void *values, BOOL 
                 // Back into the one slot vDSP keeps the two real bins in. The
                 // imaginary part a real bin was given is dropped, which is what
                 // an inverse real transform does with it anyway.
-                const float dc = YTKACEStemLoad(values, re, half);
-                const float top = YTKACEStemLoad(values, re + nyquist, half);
+                const float dc = values[re];
+                const float top = values[re + nyquist];
                 if (part == 0) {
                     spectrum.realp[0] = dc;
                     spectrum.imagp[0] = top;
@@ -541,9 +524,8 @@ static void YTKACEStemSynthesise(YTKACEStemWork *work, const void *values, BOOL 
                     spectrum.imagp[0] += top;
                 }
                 for (size_t bin = 1; bin < YTKACEStemFFT / 2; bin++) {
-                    const float real = YTKACEStemLoad(values, re + bin * binStride, half);
-                    const float imaginary =
-                        YTKACEStemLoad(values, im + bin * binStride, half);
+                    const float real = values[re + bin * binStride];
+                    const float imaginary = values[im + bin * binStride];
                     if (part == 0) {
                         spectrum.realp[bin] = real;
                         spectrum.imagp[bin] = imaginary;
@@ -591,27 +573,224 @@ static float YTKACEStemWeight(size_t index) {
     return (float)(rising < falling ? rising : falling);
 }
 
+#pragma mark - Being in the background
+
+// iOS doesn't let an app use the GPU from the background, and what the model
+// answers around then can't be trusted: it may fail, or come back with parts
+// of it never worked out.
+static std::atomic<bool> YTKACEStemAway(false);
+static std::atomic<unsigned> YTKACEStemTimesAway(0);
+
+// On the main queue.
+static void YTKACEStemWatchApp(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        [center addObserverForName:UIApplicationDidEnterBackgroundNotification
+                            object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+            YTKACEStemTimesAway.fetch_add(1);
+            YTKACEStemAway.store(true);
+        }];
+        [center addObserverForName:UIApplicationWillEnterForegroundNotification
+                            object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+            YTKACEStemAway.store(false);
+        }];
+    });
+    YTKACEStemAway.store(UIApplication.sharedApplication.applicationState ==
+                         UIApplicationStateBackground);
+}
+
+// Comes back once the app is in front. NO when `cancelled` said to stop.
+static BOOL YTKACEStemWaitForApp(BOOL (^cancelled)(void)) {
+    while (YTKACEStemAway.load()) {
+        if (cancelled != nil && cancelled()) return NO;
+        [NSThread sleepForTimeInterval:0.3];
+    }
+    return cancelled == nil || !cancelled();
+}
+
+#pragma mark - The model
+
+// The model on the given hardware, or nil with a line to show in `message`,
+// which stays nil when it was cancelled.
+API_AVAILABLE(ios(17.0))
+static MLModel *YTKACEStemEngine(MLComputeUnits units, BOOL (^cancelled)(void),
+                                 NSString **message) {
+    while (YTKACEStemWaitForApp(cancelled)) {
+        const unsigned before = YTKACEStemTimesAway.load();
+        NSString *failure = nil;
+        MLModel *model = nil;
+        @autoreleasepool {
+            model = YTKACELoadStemModel(units, &failure);
+        }
+        if (model != nil) return model;
+        // Making it ready uses the GPU too.
+        if (YTKACEStemTimesAway.load() != before) continue;
+        *message = failure;
+        return nil;
+    }
+    return nil;
+}
+
+// Whether the package is the one this file is written for.
+API_AVAILABLE(ios(17.0))
+static BOOL YTKACEStemModelFits(MLModel *model) {
+    MLModelDescription *described = model.modelDescription;
+    MLMultiArrayConstraint *constraint =
+        described.inputDescriptionsByName[YTKACEStemInputName].multiArrayConstraint;
+    MLFeatureDescription *answered = described.outputDescriptionsByName[YTKACEStemOutputName];
+    if (constraint != nil && answered.multiArrayConstraint != nil &&
+        constraint.dataType == MLMultiArrayDataTypeFloat32 && constraint.shape.count == 4 &&
+        constraint.shape[1].unsignedLongValue == YTKACEStemPlanes &&
+        constraint.shape[2].unsignedLongValue == YTKACEStemBins &&
+        constraint.shape[3].unsignedLongValue == YTKACEStemFrames) return YES;
+    YTKACEDownloadLog(@"stem", @"this model takes %@ shaped %@ of type %ld and gives %@",
+        described.inputDescriptionsByName.allKeys, constraint.shape, (long)constraint.dataType,
+        described.outputDescriptionsByName.allKeys);
+    return NO;
+}
+
+// Asks the model about the chunk in `feature`. Nil when it gave nothing, or
+// when `cancelled` said to stop.
+API_AVAILABLE(ios(17.0))
+static MLMultiArray *YTKACEStemPredict(MLModel *model, MLMultiArray *feature,
+                                       BOOL (^cancelled)(void)) {
+    NSUInteger failures = 0;
+    while (YTKACEStemWaitForApp(cancelled)) {
+        const unsigned before = YTKACEStemTimesAway.load();
+        NSError *failure = nil;
+        MLMultiArray *answer = nil;
+        // Of its own, so an answer that isn't used is gone before the next.
+        @autoreleasepool {
+            MLDictionaryFeatureProvider *provider = [[MLDictionaryFeatureProvider alloc]
+                initWithDictionary:@{ YTKACEStemInputName: feature } error:&failure];
+            id<MLFeatureProvider> result = provider != nil
+                ? [model predictionFromFeatures:provider error:&failure] : nil;
+            answer = [result featureValueForName:YTKACEStemOutputName].multiArrayValue;
+        }
+        if (YTKACEStemTimesAway.load() != before) {
+            YTKACEDownloadLog(@"stem", @"went to the background, asking again");
+            continue;
+        }
+        if (answer != nil) return answer;
+        failures += 1;
+        YTKACEDownloadLog(@"stem", @"no answer: %@ %ld %@", failure.domain, (long)failure.code,
+            failure.localizedDescription ?: @"unknown");
+        if (failures == 2) return nil;
+        // The GPU can come back a moment after the app does.
+        [NSThread sleepForTimeInterval:1.0];
+    }
+    return nil;
+}
+
+// Writes the chunk's spectra into the model's input. The strides are read each
+// time: the array may hand over other memory, laid out another way, from one
+// call to the next.
+API_AVAILABLE(ios(17.0))
+static BOOL YTKACEStemFill(YTKACEStemWork *work, MLMultiArray *feature) {
+    __block BOOL fits = NO;
+    [feature getMutableBytesWithHandler:^(void *bytes, NSInteger size,
+                                          NSArray<NSNumber *> *strides) {
+        if (strides.count != 4) return;
+        const NSInteger plane = strides[1].integerValue;
+        const NSInteger bin = strides[2].integerValue;
+        const NSInteger frame = strides[3].integerValue;
+        if (plane <= 0 || bin <= 0 || frame <= 0 || size < 0) return;
+        const size_t need = YTKACEStemReach(YTKACEStemPlanes, (size_t)plane, (size_t)bin,
+                                            (size_t)frame) * sizeof(float);
+        if ((size_t)size < need) return;
+        YTKACEStemAnalyse(work, (float *)bytes, (size_t)plane, (size_t)bin, (size_t)frame);
+        fits = YES;
+    }];
+    return fits;
+}
+
+// Rebuilds the parts named in `parts` out of the model's answer, into
+// work->sum. NO when the answer isn't laid out the way it has to be.
+API_AVAILABLE(ios(17.0))
+static BOOL YTKACEStemRebuild(YTKACEStemWork *work, MLMultiArray *answer, const size_t *parts,
+                              size_t partCount) {
+    NSArray<NSNumber *> *strides = answer.strides;
+    if (answer.dataType != MLMultiArrayDataTypeFloat32 || strides.count != 4 ||
+        answer.count != (NSInteger)(YTKACEStemOutPlanes * YTKACEStemBins * YTKACEStemFrames)) {
+        return NO;
+    }
+    const NSInteger plane = strides[1].integerValue;
+    const NSInteger bin = strides[2].integerValue;
+    const NSInteger frame = strides[3].integerValue;
+    if (plane <= 0 || bin <= 0 || frame <= 0) return NO;
+    const size_t need = YTKACEStemReach(YTKACEStemOutPlanes, (size_t)plane, (size_t)bin,
+                                        (size_t)frame) * sizeof(float);
+    __block BOOL fits = NO;
+    [answer getBytesWithHandler:^(const void *bytes, NSInteger size) {
+        if (size < 0 || (size_t)size < need) return;
+        YTKACEStemSynthesise(work, (const float *)bytes, (size_t)plane, (size_t)bin,
+                             (size_t)frame, parts, partCount);
+        fits = YES;
+    }];
+    return fits;
+}
+
+#pragma mark - Whether an answer can be right
+
+// The loudest sample of the two sides of a chunk, or NaN when something in them
+// isn't a number.
+static float YTKACEStemPeak(float *const *sides) {
+    float peak = 0.0f;
+    for (size_t channel = 0; channel < 2; channel++) {
+        const float *samples = sides[channel] + YTKACEStemPad;
+        float energy = 0.0f;
+        vDSP_svesq(samples, 1, &energy, (vDSP_Length)YTKACEStemChunk);
+        if (!std::isfinite(energy)) return NAN;
+        float side = 0.0f;
+        vDSP_maxmgv(samples, 1, &side, (vDSP_Length)YTKACEStemChunk);
+        if (side > peak) peak = side;
+    }
+    return peak;
+}
+
+// How much of the mix is missing from the four parts put back together in
+// work->sum, as a share of its energy.
+static double YTKACEStemLeftover(const YTKACEStemWork *work) {
+    double whole = 0.0;
+    double missing = 0.0;
+    for (size_t channel = 0; channel < 2; channel++) {
+        const float *mix = work->chunk[channel] + YTKACEStemPad;
+        const float *sum = work->sum[channel] + YTKACEStemPad;
+        for (size_t index = 0; index < YTKACEStemChunk; index++) {
+            const double wanted = mix[index];
+            const double lost = wanted - sum[index];
+            whole += wanted * wanted;
+            missing += lost * lost;
+        }
+    }
+    return whole > 0.0 ? missing / whole : 0.0;
+}
+
 #pragma mark - The separation
 
 // Runs the whole thing on the calling thread and answers nil, or a line to show
 // the person. `stopped` is set when the caller asked for it to stop.
-API_AVAILABLE(ios(16.0))
+API_AVAILABLE(ios(17.0))
 static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
-                               double base, void (^progress)(double fraction),
+                               void (^progress)(double fraction),
                                BOOL (^cancelled)(void), BOOL *stopped) {
     size_t partList[YTKACEStemPartCount];
     const size_t partCount = YTKACEStemPartsForKind(kind, partList);
     if (partCount == 0) {
-        YTKACEDebugLog(@"stem", @"no parts make up kind %ld", (long)kind);
-        return YTKACELocalized(@"The audio could not be separated.");
+        YTKACEDownloadLog(@"stem", @"no parts make up kind %ld", (long)kind);
+        return YTKACELocalized(@"Something went wrong partway. Try again.");
     }
-    // A block cannot take a C array along, and the rebuild below runs inside
-    // one. The pointer is to this frame, which outlives every block here.
-    const size_t *const parts = partList;
+    static const size_t everyPart[YTKACEStemPartCount] = {
+        YTKACEStemPartDrums, YTKACEStemPartBass, YTKACEStemPartOther, YTKACEStemPartVocals
+    };
 
+    const size_t room = YTKACEStemRoom();
+    YTKACEDownloadLog(@"stem", @"room %zuMB footprint %lluMB", room >> 20,
+        YTKACEStemFootprint() >> 20);
     YTKACEStemWork work;
-    if (!work.prepare()) {
-        YTKACEDebugLog(@"stem", @"no room for the working buffers");
+    if (room < YTKACEStemRoomToStart || !work.prepare()) {
+        YTKACEDownloadLog(@"stem", @"not enough room to start");
         return YTKACELocalized(@"There wasn't enough memory to separate this audio.");
     }
 
@@ -619,13 +798,19 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
     NSError *error = nil;
     source.file = [[AVAudioFile alloc] initForReading:input error:&error];
     if (source.file == nil) {
-        YTKACEDebugLog(@"stem", @"open failed: %@", error.localizedDescription ?: @"unknown");
-        return YTKACELocalized(@"This audio could not be read.");
+        YTKACEDownloadLog(@"stem", @"open failed: %@, unpacking it instead",
+            error.localizedDescription ?: @"unknown");
+        NSURL *plain = YTKACEStemPlainCopy(input, output.URLByDeletingLastPathComponent, cancelled);
+        if (cancelled != nil && cancelled()) {
+            *stopped = YES;
+            return nil;
+        }
+        if (plain != nil) source.file = [[AVAudioFile alloc] initForReading:plain error:&error];
     }
     AVAudioFormat *reading = source.file.processingFormat;
-    if (source.file.length <= 0 || reading.channelCount == 0 ||
+    if (source.file == nil || source.file.length <= 0 || reading.channelCount == 0 ||
         !(reading.sampleRate > 0.0)) {
-        YTKACEDebugLog(@"stem", @"nothing to separate: %lld frames %u channels %.0f Hz",
+        YTKACEDownloadLog(@"stem", @"nothing to separate: %lld frames %u channels %.0f Hz",
             (long long)source.file.length, (unsigned)reading.channelCount,
             reading.sampleRate);
         return YTKACELocalized(@"This audio could not be read.");
@@ -636,13 +821,16 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
                     channels:(source.mono ? 1 : 2) interleaved:NO];
     source.converter = pulled != nil
         ? [[AVAudioConverter alloc] initFromFormat:reading toFormat:pulled] : nil;
+    // Surround is mixed down. Left to itself the converter only picks channels,
+    // and the voice sits in one of its own.
+    if (reading.channelCount > 2) source.converter.downmix = YES;
     source.read = [[AVAudioPCMBuffer alloc] initWithPCMFormat:reading
                                                 frameCapacity:YTKACEStemReadChunk];
     source.ready = pulled != nil
         ? [[AVAudioPCMBuffer alloc] initWithPCMFormat:pulled
                                         frameCapacity:YTKACEStemReadChunk] : nil;
     if (source.converter == nil || source.read == nil || source.ready == nil) {
-        YTKACEDebugLog(@"stem", @"no converter from %.0f Hz %u channels",
+        YTKACEDownloadLog(@"stem", @"no converter from %.0f Hz %u channels",
             reading.sampleRate, (unsigned)reading.channelCount);
         return YTKACELocalized(@"This audio could not be read.");
     }
@@ -652,7 +840,12 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
         (void)packets;
         NSError *readError = nil;
         if (![state->file readIntoBuffer:state->read error:&readError]) {
-            if (state->failure == nil) state->failure = readError;
+            // How the end of a file comes back isn't written down: with nothing
+            // read, or as a failure, which is then no failure.
+            const BOOL ended = readError == nil ||
+                readError.code == kAudioFileEndOfFileError ||
+                state->file.framePosition >= state->file.length;
+            if (!ended && state->failure == nil) state->failure = readError;
             *status = AVAudioConverterInputStatus_EndOfStream;
             return nil;
         }
@@ -667,7 +860,7 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
     [NSFileManager.defaultManager removeItemAtURL:output error:nil];
     AVAudioFile *writer = YTKACEStemWriter(output, &error);
     if (writer == nil) {
-        YTKACEDebugLog(@"stem", @"create failed: %@", error.localizedDescription ?: @"unknown");
+        YTKACEDownloadLog(@"stem", @"create failed: %@", error.localizedDescription ?: @"unknown");
         return YTKACELocalized(@"The separated audio could not be saved.");
     }
     AVAudioPCMBuffer *piece =
@@ -680,91 +873,53 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
         return YTKACELocalized(@"The separated audio could not be saved.");
     }
 
-    NSURL *modelURL = YTKACEStemModelURL();
-    if (modelURL == nil) {
-        YTKACEDebugLog(@"stem", @"the model isn't there");
-        return YTKACELocalized(@"The audio tools could not be loaded.");
+    // The GPU, or the CPU where that can't be had. Not the Neural Engine, which
+    // only works in Float16: this network doesn't fit in that (StemModel.h).
+    NSString *failure = nil;
+    BOOL onCPU = NO;
+    MLModel *model = YTKACEStemEngine(MLComputeUnitsCPUAndGPU, cancelled, &failure);
+    if (model == nil && failure != nil) {
+        NSString *second = nil;
+        model = YTKACEStemEngine(MLComputeUnitsCPUOnly, cancelled, &second);
+        onCPU = YES;
     }
-    const unsigned long long beforeModel = YTKACEStemFootprint();
-    const CFAbsoluteTime loadStarted = CFAbsoluteTimeGetCurrent();
-    MLModelConfiguration *configuration = [MLModelConfiguration new];
-    // The Neural Engine first, then the GPU, then the CPU. Which one it really
-    // lands on is worth reading off the log on a device: a separation model on
-    // CPU only is many times slower.
-    configuration.computeUnits = MLComputeUnitsAll;
-    MLModel *model = [MLModel modelWithContentsOfURL:modelURL
-                                       configuration:configuration error:&error];
-    if (model == nil) {
-        YTKACEDebugLog(@"stem", @"model load failed: %@",
-            error.localizedDescription ?: @"unknown");
-        return YTKACELocalized(@"The audio tools could not be loaded.");
+    if (cancelled != nil && cancelled()) {
+        *stopped = YES;
+        return nil;
     }
-    YTKACEDebugLog(@"stem", @"model loaded in %.2fs footprint %lluMB -> %lluMB",
-        CFAbsoluteTimeGetCurrent() - loadStarted, beforeModel >> 20,
-        YTKACEStemFootprint() >> 20);
-
-    // What the package says about itself, rather than what this file hopes: the
-    // two packages agree on the shape and the names but not on the type of the
-    // features, fp16 in the lighter one and fp32 in the exact one.
-    MLModelDescription *described = model.modelDescription;
-    MLMultiArrayConstraint *constraint =
-        described.inputDescriptionsByName[YTKACEStemInputName].multiArrayConstraint;
-    MLFeatureDescription *answered = described.outputDescriptionsByName[YTKACEStemOutputName];
-    if (constraint == nil || answered.multiArrayConstraint == nil ||
-        constraint.shape.count != 4 ||
-        constraint.shape[1].unsignedLongValue != YTKACEStemPlanes ||
-        constraint.shape[2].unsignedLongValue != YTKACEStemBins ||
-        constraint.shape[3].unsignedLongValue != YTKACEStemFrames) {
-        YTKACEDebugLog(@"stem", @"this model takes %@ shaped %@ and gives %@, "
-            @"not a %zu x %zu x %zu spectrogram",
-            described.inputDescriptionsByName.allKeys, constraint.shape,
-            described.outputDescriptionsByName.allKeys, YTKACEStemPlanes,
-            YTKACEStemBins, YTKACEStemFrames);
-        return YTKACELocalized(@"The audio tools could not be loaded.");
-    }
-    const MLMultiArrayDataType featureType = constraint.dataType;
-    const BOOL inputHalf = featureType == MLMultiArrayDataTypeFloat16;
-    if (!inputHalf && featureType != MLMultiArrayDataTypeFloat32) {
-        YTKACEDebugLog(@"stem", @"the model's input is of type %ld", (long)featureType);
-        return YTKACELocalized(@"The audio tools could not be loaded.");
-    }
+    if (model == nil) return failure ?: YTKACELocalized(@"The audio tools could not be loaded.");
+    failure = nil;
+    if (!YTKACEStemModelFits(model)) return YTKACELocalized(@"The audio tools could not be loaded.");
 
     MLMultiArray *feature = [[MLMultiArray alloc]
         initWithShape:@[ @1, @(YTKACEStemPlanes), @(YTKACEStemBins), @(YTKACEStemFrames) ]
-             dataType:featureType error:&error];
-    if (feature == nil || feature.strides.count != 4) {
-        YTKACEDebugLog(@"stem", @"no room for the model's input: %@",
+             dataType:MLMultiArrayDataTypeFloat32 error:&error];
+    if (feature == nil) {
+        YTKACEDownloadLog(@"stem", @"no room for the model's input: %@",
             error.localizedDescription ?: @"unknown");
         return YTKACELocalized(@"There wasn't enough memory to separate this audio.");
     }
-    // The packing is [plane][bin][frame], which is what the strides say for a
-    // fresh array; they are read rather than assumed, so a change in how CoreML
-    // lays one out can't quietly scramble the sound.
-    const NSInteger inPlane = feature.strides[1].integerValue;
-    const NSInteger inBin = feature.strides[2].integerValue;
-    const NSInteger inFrame = feature.strides[3].integerValue;
-    if (inPlane <= 0 || inBin <= 0 || inFrame <= 0) {
-        YTKACEDebugLog(@"stem", @"the model's input is laid out as %@", feature.strides);
-        return YTKACELocalized(@"The audio could not be separated.");
-    }
-    const size_t inUnit = inputHalf ? sizeof(uint16_t) : sizeof(float);
 
     const double ratio = YTKACEStemRate / reading.sampleRate;
     const long long scaled = llround((double)source.file.length * ratio);
     const size_t expected = scaled > 0 ? (size_t)scaled : 1;
     const size_t chunkLimit = expected / YTKACEStemStride + 8;
 
-    NSString *failure = nil;
     size_t written = 0;
     size_t gathered = 0;
     size_t chunk = 0;
     double reported = -1.0;
     double inference = 0.0;
-    unsigned long long peak = beforeModel;
+    // Whether the model has been seen to work, on a chunk loud enough to tell,
+    // and what the GPU left out when it didn't look like it.
+    BOOL proved = NO;
+    double doubted = -1.0;
+    BOOL heard = NO;
+    unsigned long long peak = YTKACEStemFootprint();
     const CFAbsoluteTime runStarted = CFAbsoluteTimeGetCurrent();
 
     // A pool a chunk: each one makes a fresh provider and a fresh output array,
-    // and thirty megabytes of those left lying about is how this kills YouTube.
+    // and sixty megabytes of those left lying about is how this kills YouTube.
     while (failure == nil) @autoreleasepool {
         if (cancelled != nil && cancelled()) {
             *stopped = YES;
@@ -773,9 +928,15 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
         if (chunk >= chunkLimit) {
             // The input should have run out long before this. Stopping beats
             // writing a file that grows until the disk is full.
-            YTKACEDebugLog(@"stem", @"gave up after %zu chunks for %zu frames",
+            YTKACEDownloadLog(@"stem", @"gave up after %zu chunks for %zu frames",
                 chunk, expected);
-            failure = YTKACELocalized(@"The audio could not be separated.");
+            failure = YTKACELocalized(@"Something went wrong partway. Try again.");
+            break;
+        }
+        if (YTKACEStemRoom() < YTKACEStemRoomToGoOn) {
+            YTKACEDownloadLog(@"stem", @"room %zuMB footprint %lluMB, stopping",
+                YTKACEStemRoom() >> 20, YTKACEStemFootprint() >> 20);
+            failure = YTKACELocalized(@"There wasn't enough memory to separate this audio.");
             break;
         }
         // Chunk n holds the song from n * stride to n * stride + chunk. The
@@ -795,123 +956,97 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
                 work.chunk[1] + YTKACEStemPad + YTKACEStemOverlap, YTKACEStemStride);
         }
         if (source.failure != nil) {
-            YTKACEDebugLog(@"stem", @"read failed: %@",
+            YTKACEDownloadLog(@"stem", @"read failed: %@",
                 source.failure.localizedDescription ?: @"unknown");
             failure = YTKACELocalized(@"This audio could not be read.");
             break;
         }
         YTKACEStemReflect(work.chunk[0]);
         YTKACEStemReflect(work.chunk[1]);
-        // How loud this chunk of the mix is, for the all-zeros check below: a
-        // model that answers silence is only worth noticing where the song
-        // wasn't silent already.
-        float mixPeak = 0.0f;
-        for (size_t channel = 0; channel < 2; channel++) {
-            float side = 0.0f;
-            vDSP_maxmgv(work.chunk[channel] + YTKACEStemPad, 1, &side,
-                        (vDSP_Length)YTKACEStemChunk);
-            if (side > mixPeak) mixPeak = side;
-        }
+        // How loud this chunk of the mix is. A quiet one says nothing about
+        // whether the model works.
+        const float mixPeak = YTKACEStemPeak(work.chunk);
 
-        YTKACEStemWork *working = &work;
-        __block BOOL fits = YES;
-        [feature getMutableBytesWithHandler:^(void *bytes, NSInteger size,
-                                              NSArray<NSNumber *> *strides) {
-            (void)strides;
-            const size_t need = YTKACEStemReach(YTKACEStemPlanes, (size_t)inPlane,
-                                                (size_t)inBin, (size_t)inFrame) * inUnit;
-            if (size < 0 || (size_t)size < need) {
-                fits = NO;
-                return;
-            }
-            YTKACEStemAnalyse(working, bytes, inputHalf, (size_t)inPlane,
-                              (size_t)inBin, (size_t)inFrame);
-        }];
-        if (!fits) {
-            YTKACEDebugLog(@"stem", @"the model's input is smaller than its own strides");
-            failure = YTKACELocalized(@"The audio could not be separated.");
+        if (!YTKACEStemFill(&work, feature)) {
+            YTKACEDownloadLog(@"stem", @"the model's input is laid out as %@", feature.strides);
+            failure = YTKACELocalized(@"Something went wrong partway. Try again.");
             break;
         }
 
-        const CFAbsoluteTime predictStarted = CFAbsoluteTimeGetCurrent();
-        MLDictionaryFeatureProvider *provider = [[MLDictionaryFeatureProvider alloc]
-            initWithDictionary:@{ YTKACEStemInputName: feature } error:&error];
-        id<MLFeatureProvider> result = provider != nil
-            ? [model predictionFromFeatures:provider error:&error] : nil;
-        MLMultiArray *predicted =
-            [result featureValueForName:YTKACEStemOutputName].multiArrayValue;
-        if (predicted == nil) {
-            YTKACEDebugLog(@"stem", @"the model gave nothing back: %@",
-                error.localizedDescription ?: @"unknown");
-            failure = YTKACELocalized(@"The audio could not be separated.");
-            break;
-        }
-        const CFAbsoluteTime predictEnded = CFAbsoluteTimeGetCurrent();
-        inference += predictEnded - predictStarted;
-        const BOOL outputHalf = predicted.dataType == MLMultiArrayDataTypeFloat16;
-        if ((!outputHalf && predicted.dataType != MLMultiArrayDataTypeFloat32) ||
-            predicted.strides.count != 4 ||
-            predicted.count !=
-                (NSInteger)(YTKACEStemOutPlanes * YTKACEStemBins * YTKACEStemFrames)) {
-            YTKACEDebugLog(@"stem", @"the model's output is shaped %@ of type %ld",
-                predicted.shape, (long)predicted.dataType);
-            failure = YTKACELocalized(@"The audio could not be separated.");
-            break;
-        }
-        const NSInteger outPlane = predicted.strides[1].integerValue;
-        const NSInteger outBin = predicted.strides[2].integerValue;
-        const NSInteger outFrame = predicted.strides[3].integerValue;
-        if (outPlane <= 0 || outBin <= 0 || outFrame <= 0) {
-            YTKACEDebugLog(@"stem", @"the model's output is laid out as %@",
-                predicted.strides);
-            failure = YTKACELocalized(@"The audio could not be separated.");
-            break;
-        }
-        const size_t outUnit = outputHalf ? sizeof(uint16_t) : sizeof(float);
-        [predicted getBytesWithHandler:^(const void *bytes, NSInteger size) {
-            const size_t need = YTKACEStemReach(YTKACEStemOutPlanes, (size_t)outPlane,
-                                                (size_t)outBin, (size_t)outFrame) * outUnit;
-            if (size < 0 || (size_t)size < need) {
-                fits = NO;
-                return;
+        // Until there is an answer to go on with: the GPU's, or the CPU's when
+        // the GPU's can't be right.
+        while (failure == nil) {
+            const CFAbsoluteTime asked = CFAbsoluteTimeGetCurrent();
+            MLMultiArray *predicted = YTKACEStemPredict(model, feature, cancelled);
+            if (cancelled != nil && cancelled()) {
+                *stopped = YES;
+                break;
             }
-            YTKACEStemSynthesise(working, bytes, outputHalf, (size_t)outPlane,
-                                 (size_t)outBin, (size_t)outFrame, parts, partCount);
-        }];
-        if (!fits) {
-            YTKACEDebugLog(@"stem", @"the model's output is smaller than its own strides");
-            failure = YTKACELocalized(@"The audio could not be separated.");
-            break;
+            const double took = CFAbsoluteTimeGetCurrent() - asked;
+            inference += took;
+            NSString *fault = predicted == nil ? @"no answer" : nil;
+            double leftover = -1.0;
+            if (predicted != nil && !proved && mixPeak > YTKACEStemLoud) {
+                leftover = YTKACEStemRebuild(&work, predicted, everyPart, YTKACEStemPartCount)
+                    ? YTKACEStemLeftover(&work) : 1.0;
+                YTKACEDownloadLog(@"stem", @"chunk %zu took %.2fs cpu=%d, the parts leave out %.1f dB",
+                    chunk + 1, took, onCPU, 10.0 * log10(leftover + 1.0e-12));
+                if (onCPU || leftover < YTKACEStemMostLeftOut) {
+                    proved = YES;
+                } else {
+                    doubted = leftover;
+                    fault = @"the parts don't add up";
+                }
+            }
+            if (fault == nil && !YTKACEStemRebuild(&work, predicted, partList, partCount)) {
+                YTKACEDownloadLog(@"stem", @"the model's output is shaped %@ laid out as %@ of type %ld",
+                    predicted.shape, predicted.strides, (long)predicted.dataType);
+                fault = @"another layout";
+            }
+            if (fault == nil) {
+                const float rebuilt = YTKACEStemPeak(work.sum);
+                if (!std::isfinite(rebuilt)) {
+                    fault = @"not a number";
+                } else if (mixPeak > YTKACEStemAudible && rebuilt < YTKACEStemSilent) {
+                    // Taken for an answer from the CPU, which has nothing to
+                    // lose it in.
+                    if (!onCPU) fault = @"silence";
+                } else {
+                    heard = YES;
+                }
+            }
+            if (fault == nil) {
+                // Music that doesn't add up on the CPU either is just like
+                // that, and the GPU is many times faster.
+                if (onCPU && doubted >= 0.0 && leftover > doubted * 0.5) {
+                    YTKACEDownloadLog(@"stem", @"back to the GPU");
+                    predicted = nil;
+                    model = nil;
+                    model = YTKACEStemEngine(MLComputeUnitsCPUAndGPU, cancelled, &failure);
+                    onCPU = NO;
+                }
+                doubted = -1.0;
+                break;
+            }
+            YTKACEDownloadLog(@"stem", @"chunk %zu: %@ cpu=%d footprint %lluMB", chunk + 1, fault,
+                onCPU, YTKACEStemFootprint() >> 20);
+            if (onCPU) {
+                failure = YTKACELocalized(@"Something went wrong partway. Try again.");
+                break;
+            }
+            // One of them at a time: each takes a few hundred megabytes.
+            predicted = nil;
+            model = nil;
+            model = YTKACEStemEngine(MLComputeUnitsCPUOnly, cancelled, &failure);
+            onCPU = YES;
+            if (model == nil && failure == nil) {
+                *stopped = YES;
+                break;
+            }
         }
-        float rebuiltPeak = 0.0f;
-        for (size_t channel = 0; channel < 2; channel++) {
-            float side = 0.0f;
-            vDSP_maxmgv(work.sum[channel] + YTKACEStemPad, 1, &side,
-                        (vDSP_Length)YTKACEStemChunk);
-            if (side > rebuiltPeak) rebuiltPeak = side;
-        }
-        if (mixPeak > YTKACEStemAudible && rebuiltPeak < YTKACEStemSilent) {
-            // The fp16 package does this in Apple's simulator, and nobody has
-            // said whether a device joins in. Writing eleven minutes of silence
-            // and calling it a stem would be worse than stopping here.
-            YTKACEDebugLog(@"stem", @"chunk %zu came back silent: mix %.6f rebuilt %.9f, "
-                @"%@ model, %@ features", chunk + 1, (double)mixPeak, (double)rebuiltPeak,
-                YTKACEStemModelUsesExact() ? @"exact" : @"light",
-                outputHalf ? @"fp16" : @"fp32");
-            // Named the way the switch itself is, so the person is not left
-            // hunting for it: Downloads > Accurate Model (2x Size).
-            failure = YTKACEStemModelUsesExact()
-                ? YTKACELocalized(@"The audio could not be separated.")
-                : YTKACELocalized(@"The audio tools gave back only silence on this "
-                                  @"iPhone. Turn on Accurate Model in settings and "
-                                  @"try again.");
-            break;
-        }
+        if (failure != nil || *stopped) break;
         const unsigned long long footprint = YTKACEStemFootprint();
         if (footprint > peak) peak = footprint;
-        YTKACEDebugLog(@"stem", @"chunk %zu model %.2fs transforms %.2fs footprint %lluMB",
-            chunk + 1, predictEnded - predictStarted,
-            CFAbsoluteTimeGetCurrent() - predictEnded, footprint >> 20);
 
         if (cancelled != nil && cancelled()) {
             *stopped = YES;
@@ -958,7 +1093,7 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
             }
             NSError *writeError = nil;
             if (![writer writeFromBuffer:piece error:&writeError]) {
-                YTKACEDebugLog(@"stem", @"write failed: %@",
+                YTKACEDownloadLog(@"stem", @"write failed: %@",
                     writeError.localizedDescription ?: @"unknown");
                 failure = YTKACELocalized(@"The separated audio could not be saved.");
                 break;
@@ -984,8 +1119,7 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
         chunk++;
 
         if (progress != nil) {
-            const double share = MIN(1.0, (double)written / (double)expected);
-            const double fraction = base + (1.0 - base) * share;
+            const double fraction = MIN(1.0, (double)written / (double)expected);
             if (fraction - reported >= 0.01 || fraction >= 1.0) {
                 reported = fraction;
                 dispatch_async(dispatch_get_main_queue(), ^{ progress(fraction); });
@@ -998,9 +1132,9 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
     // here by far, and nothing below needs it.
     model = nil;
     feature = nil;
-    YTKACEDebugLog(@"stem",
-        @"kind %ld: %zu frames of %zu in %zu chunks, %.1fs of model in %.1fs, peak %lluMB",
-        (long)kind, written, expected, chunk, inference,
+    YTKACEDownloadLog(@"stem",
+        @"%zu frames of %zu in %zu chunks cpu=%d, %.1fs of model in %.1fs, peak %lluMB",
+        written, expected, chunk, onCPU, inference,
         CFAbsoluteTimeGetCurrent() - runStarted, peak >> 20);
     // AVAudioFile has no -close before iOS 18; letting the last reference go is
     // what finishes the file, and the caller moves it as soon as this returns.
@@ -1009,17 +1143,23 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
     if (failure == nil && !*stopped && written == 0) {
         failure = YTKACELocalized(@"This audio could not be read.");
     }
+    if (failure == nil && !*stopped && !heard) {
+        YTKACEDownloadLog(@"stem", @"nothing but silence came back");
+        failure = YTKACELocalized(@"Something went wrong partway. Try again.");
+    }
     return failure;
 }
 
 #pragma mark - The way in
 
 BOOL YTKACEStemSeparationAvailable(void) {
-    // The lighter package's features are real fp16, which MLMultiArray only
-    // speaks from iOS 16, and both packages are spec version 8, which is the
-    // same line.
-    if (@available(iOS 16.0, *)) return YES;
+    // The model is specification version 8, which Core ML reads from iOS 17 on.
+    if (@available(iOS 17.0, *)) return YES;
     return NO;
+}
+
+BOOL YTKACEStemSeparationRunning(void) {
+    return YTKACEStemBusy.load();
 }
 
 void YTKACESeparateStem(NSURL *input, NSURL *output, YTKACEStemKind kind,
@@ -1028,15 +1168,10 @@ void YTKACESeparateStem(NSURL *input, NSURL *output, YTKACEStemKind kind,
                         void (^completion)(BOOL saved, NSString *error)) {
     // Always a turn later, never inside the caller's own frame.
     void (^answer)(BOOL, NSString *) = ^(BOOL saved, NSString *message) {
-        if (completion == nil) return;
         dispatch_async(dispatch_get_main_queue(), ^{ completion(saved, message); });
     };
     if (!YTKACEStemSeparationAvailable()) {
-        answer(NO, YTKACELocalized(@"Separating audio needs iOS 16 or later."));
-        return;
-    }
-    if (input == nil || output == nil) {
-        answer(NO, YTKACELocalized(@"This audio could not be read."));
+        answer(NO, YTKACELocalized(@"Separating audio needs iOS 17 or later."));
         return;
     }
     bool idle = false;
@@ -1044,62 +1179,35 @@ void YTKACESeparateStem(NSURL *input, NSURL *output, YTKACEStemKind kind,
         answer(NO, YTKACELocalized(@"One song at a time. Wait for the first one to finish."));
         return;
     }
-    void (^settle)(BOOL, NSString *) = ^(BOOL saved, NSString *message) {
-        YTKACEStemBusy.store(false);
-        answer(saved, message);
-    };
-
-    void (^separate)(double) = ^(double base) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        YTKACEStemWatchApp();
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             const CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
             NSString *failure = nil;
             BOOL stopped = NO;
-            if (@available(iOS 16.0, *)) {
-                // Everything is let go of inside the pool, which finishes the
-                // new file before the caller is told about it.
-                @autoreleasepool {
-                    failure = YTKACEStemRun(input, output, kind, base, progress,
-                                            cancelled, &stopped);
+            // Everything is let go of inside the pool, which finishes the new
+            // file before the caller is told about it.
+            @autoreleasepool {
+                // An exception here would take YouTube down with it.
+                @try {
+                    if (@available(iOS 17.0, *)) {
+                        failure = YTKACEStemRun(input, output, kind, progress, cancelled, &stopped);
+                    }
+                } @catch (NSException *exception) {
+                    YTKACEDownloadLog(@"stem", @"exception %@: %@", exception.name,
+                        exception.reason ?: @"");
+                    failure = YTKACELocalized(@"Something went wrong partway. Try again.");
                 }
-            } else {
-                failure = YTKACELocalized(@"Separating audio needs iOS 16 or later.");
             }
             if (failure != nil || stopped) {
                 [NSFileManager.defaultManager removeItemAtURL:output error:nil];
             }
-            YTKACEDebugLog(@"stem", @"separated kind=%ld elapsed=%.1fs stopped=%d error=%@",
-                (long)kind, CFAbsoluteTimeGetCurrent() - started, stopped ? 1 : 0,
-                failure ?: @"none");
+            YTKACEDownloadLog(@"stem", @"kind=%ld ended after %.1fs stopped=%d error=%@",
+                (long)kind, CFAbsoluteTimeGetCurrent() - started, stopped, failure ?: @"none");
+            YTKACEStemBusy.store(false);
             // A stop the caller asked for isn't something to show it as a
             // failure.
-            settle(failure == nil && !stopped, stopped ? nil : failure);
-        });
-    };
-
-    // The model isn't shipped with the tweak. Asking for it and fetching it are
-    // done on the main queue, which is where the fetch reports from.
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (YTKACEStemModelReady()) {
-            separate(0.0);
-            return;
-        }
-        YTKACEFetchStemModel(^(double fraction) {
-            if (progress == nil) return;
-            const double clamped = isfinite(fraction) ? MIN(MAX(fraction, 0.0), 1.0) : 0.0;
-            progress(clamped * YTKACEStemFetchShare);
-        }, ^(BOOL ready, NSString *error) {
-            if (!ready) {
-                settle(NO, error.length != 0 ? error
-                    : YTKACELocalized(@"The audio tools could not be loaded."));
-                return;
-            }
-            // Cancelling doesn't stop the fetch, which has no way to be
-            // stopped, but it does stop the separation from starting.
-            if (cancelled != nil && cancelled()) {
-                settle(NO, nil);
-                return;
-            }
-            separate(YTKACEStemFetchShare);
+            answer(failure == nil && !stopped, stopped ? nil : failure);
         });
     });
 }

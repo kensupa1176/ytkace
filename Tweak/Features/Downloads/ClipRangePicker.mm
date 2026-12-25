@@ -1,7 +1,10 @@
 #import "ClipRangePicker.h"
 #import "ClipUploader.h"
+#import "DownloadProgressView.h"
+#import "../../YTKACE.h"
 #import "../../Runtime/Localization.h"
 #import "../../UI/Assets.h"
+#import "../../UI/Notice.h"
 
 // Download a Range. The sheet is no taller than leaves the video above it
 // showing: dragging a handle moves the player to that frame, and Preview plays
@@ -16,6 +19,7 @@ static const NSUInteger YTKACEClipTitleLength = 100;
 // The choices at the bottom of the sheet.
 static const NSInteger YTKACEClipKindAudio = 1;
 static const NSInteger YTKACEClipKindPost = 2;
+static const NSInteger YTKACEClipPrivacyPublic = 2;
 static const NSTimeInterval YTKACEClipMinimumLength = 0.5;
 static const CGFloat YTKACEClipHandleWidth = 16.0;
 
@@ -28,6 +32,12 @@ NSString *YTKACEClipPreciseText(NSTimeInterval seconds) {
         ? [NSString stringWithFormat:@"%ld:%02ld:%02ld", whole / 3600, whole / 60 % 60, whole % 60]
         : [NSString stringWithFormat:@"%ld:%02ld", whole / 60, whole % 60];
     return fraction == 0 ? base : [NSString stringWithFormat:@"%@.%ld", base, fraction];
+}
+
+static BOOL YTKACEClipSheetVisible;
+
+BOOL YTKACEClipRangeSheetVisible(void) {
+    return YTKACEClipSheetVisible;
 }
 
 static NSTimeInterval YTKACEClipRound(NSTimeInterval value) {
@@ -601,6 +611,7 @@ static UIView *YTKACEClipPlainView(void) {
 @property(nonatomic, assign) CFTimeInterval repeatBegan;
 @property(nonatomic, strong) UIButton *previewButton;
 @property(nonatomic, strong) UIButton *downloadButton;
+@property(nonatomic, strong) UIScrollView *scroll;
 @property(nonatomic, strong) UIStackView *content;
 @property(nonatomic, strong) UIStackView *footer;
 @property(nonatomic, strong) UISegmentedControl *kindControl;
@@ -608,8 +619,10 @@ static UIView *YTKACEClipPlainView(void) {
 @property(nonatomic, strong) UISegmentedControl *privacyControl;
 @property(nonatomic, strong) UITextField *titleField;
 @property(nonatomic, strong) UIButton *titleButton;
-// The post's title follows the range until it's typed over.
+// The post's title follows the range until it's typed over; after that only the
+// range in it does, which reads as titleRange now.
 @property(nonatomic, assign) BOOL titleEdited;
+@property(nonatomic, copy) NSString *titleRange;
 @property(nonatomic, copy) NSString *detentBeforeTyping;
 @property(nonatomic, strong) NSTimer *timer;
 @property(nonatomic, assign) BOOL previewing;
@@ -727,6 +740,8 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     [self.lengthLabel setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     UIStackView *times = [self row:@[self.startButton, self.lengthLabel, self.endButton] spacing:10.0];
     times.alignment = UIStackViewAlignmentFill;
+    // As the bar is drawn, in every language.
+    times.semanticContentAttribute = UISemanticContentAttributeForceLeftToRight;
     [self.startButton.widthAnchor constraintEqualToAnchor:self.endButton.widthAnchor].active = YES;
 
     self.timeline = [YTKACEClipTimeline new];
@@ -768,6 +783,7 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     self.nowButton.hidden = ![self live];
     UIStackView *nudgeRow = [self row:nudges spacing:6.0];
     nudgeRow.distribution = UIStackViewDistributionFillProportionally;
+    nudgeRow.semanticContentAttribute = UISemanticContentAttributeForceLeftToRight;
 
     // Quick lengths from the start.
     UILabel *lengthTitle = YTKACEClipLabel([UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold],
@@ -819,6 +835,7 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     stack.translatesAutoresizingMaskIntoConstraints = NO;
 
     UIScrollView *scroll = [YTKACEClipScrollView new];
+    self.scroll = scroll;
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
     scroll.alwaysBounceVertical = YES;
     // The handles follow the finger from the first touch.
@@ -830,12 +847,21 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     UIButtonConfiguration *previewConfiguration = UIButtonConfiguration.grayButtonConfiguration;
     previewConfiguration.cornerStyle = UIButtonConfigurationCornerStyleLarge;
     previewConfiguration.imagePadding = 6.0;
+    previewConfiguration.contentInsets = NSDirectionalEdgeInsetsMake(7.0, 8.0, 7.0, 8.0);
+    previewConfiguration.titleLineBreakMode = NSLineBreakByTruncatingTail;
+    previewConfiguration.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *attributes) {
+        NSMutableDictionary *result = [attributes mutableCopy];
+        result[NSFontAttributeName] = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
+        return result;
+    };
     self.previewButton = [UIButton buttonWithConfiguration:previewConfiguration primaryAction:nil];
     [self.previewButton addTarget:self action:@selector(previewTapped) forControlEvents:UIControlEventTouchUpInside];
     self.previewButton.hidden = ![self live];
     UIButtonConfiguration *downloadConfiguration = UIButtonConfiguration.filledButtonConfiguration;
     downloadConfiguration.cornerStyle = UIButtonConfigurationCornerStyleLarge;
     downloadConfiguration.titleAlignment = UIButtonConfigurationTitleAlignmentCenter;
+    downloadConfiguration.titleLineBreakMode = NSLineBreakByTruncatingTail;
+    downloadConfiguration.subtitleLineBreakMode = NSLineBreakByTruncatingTail;
     self.downloadButton = [UIButton buttonWithConfiguration:downloadConfiguration primaryAction:nil];
     [self.downloadButton addTarget:self action:@selector(downloadTapped) forControlEvents:UIControlEventTouchUpInside];
     UIStackView *actions = [self row:@[self.previewButton, self.downloadButton] spacing:10.0];
@@ -900,6 +926,8 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     UILabel *privacyLabel = YTKACEClipLabel(small, UIColor.secondaryLabelColor);
     privacyLabel.text = YTKACELocalized(@"Privacy");
     [privacyLabel setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [privacyLabel setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                                  forAxis:UILayoutConstraintAxisHorizontal];
     self.privacyControl = [[UISegmentedControl alloc] initWithItems:@[YTKACELocalized(@"Private"),
                                                                       YTKACELocalized(@"Unlisted"),
                                                                       YTKACELocalized(@"Public")]];
@@ -910,7 +938,8 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     UILabel *titleLabel = YTKACEClipLabel(small, UIColor.secondaryLabelColor);
     titleLabel.text = YTKACELocalized(@"Title");
     UIButtonConfiguration *configuration = UIButtonConfiguration.plainButtonConfiguration;
-    configuration.contentInsets = NSDirectionalEdgeInsetsZero;
+    configuration.contentInsets = NSDirectionalEdgeInsetsMake(0.0, 12.0, 0.0, 0.0);
+    configuration.baseForegroundColor = UIColor.labelColor;
     configuration.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *attributes) {
         NSMutableDictionary *result = [attributes mutableCopy];
         result[NSFontAttributeName] = [UIFont systemFontOfSize:13.0];
@@ -920,16 +949,27 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     [self.titleButton addTarget:self action:@selector(titleButtonTapped)
                forControlEvents:UIControlEventTouchUpInside];
     [self.titleButton setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    // As tall as a finger needs for the button.
     UIStackView *titleRow = [self row:@[titleLabel, self.titleButton] spacing:12.0];
-    [titleRow.heightAnchor constraintEqualToConstant:20.0].active = YES;
+    titleRow.alignment = UIStackViewAlignmentFill;
+    [titleRow.heightAnchor constraintEqualToConstant:30.0].active = YES;
 
     self.titleField = [UITextField new];
     self.titleField.font = [UIFont systemFontOfSize:15.0];
+    // A long title gives way in the middle: the range is at its end.
+    NSMutableParagraphStyle *titleStyle = [NSMutableParagraphStyle new];
+    titleStyle.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    NSMutableDictionary<NSAttributedStringKey, id> *titleText =
+        [self.titleField.defaultTextAttributes mutableCopy] ?: [NSMutableDictionary dictionary];
+    titleText[NSParagraphStyleAttributeName] = titleStyle;
+    self.titleField.defaultTextAttributes = titleText;
     self.titleField.backgroundColor = UIColor.tertiarySystemFillColor;
     self.titleField.layer.cornerRadius = 10.0;
     self.titleField.layer.cornerCurve = kCACornerCurveContinuous;
     self.titleField.leftView = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 10.0, 1.0)];
     self.titleField.leftViewMode = UITextFieldViewModeAlways;
+    self.titleField.rightView = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 10.0, 1.0)];
+    self.titleField.rightViewMode = UITextFieldViewModeUnlessEditing;
     self.titleField.clearButtonMode = UITextFieldViewModeWhileEditing;
     self.titleField.returnKeyType = UIReturnKeyDone;
     self.titleField.accessibilityLabel = titleLabel.text;
@@ -940,10 +980,17 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     UIStackView *form = [[UIStackView alloc] initWithArrangedSubviews:@[privacyRow, titleRow, self.titleField]];
     form.axis = UILayoutConstraintAxisVertical;
     form.spacing = 10.0;
-    [form setCustomSpacing:4.0 afterView:titleRow];
+    [form setCustomSpacing:4.0 afterView:privacyRow];
+    [form setCustomSpacing:0.0 afterView:titleRow];
+    NSMutableArray<NSString *> *notes = [NSMutableArray array];
+    NSString *channel = YTKACEAccountName();
+    if (channel != nil) [notes addObject:[NSString stringWithFormat:YTKACELocalized(@"Posts to: %@"), channel]];
     if (self.postDropsEffects) {
+        [notes addObject:YTKACELocalized(@"Posted with the original sound, without the pitch or effects.")];
+    }
+    if (notes.count != 0) {
         UILabel *note = YTKACEClipLabel([UIFont systemFontOfSize:12.0], UIColor.secondaryLabelColor);
-        note.text = YTKACELocalized(@"Posted with the original sound, without the pitch or effects.");
+        note.text = [notes componentsJoinedByString:@"\n"];
         note.numberOfLines = 0;
         [form addArrangedSubview:note];
     }
@@ -990,19 +1037,19 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     }
     [NSLayoutConstraint activateConstraints:@[
         [row.heightAnchor constraintEqualToConstant:30.0],
-        [self.windowStartLabel.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [self.windowStartLabel.leftAnchor constraintEqualToAnchor:row.leftAnchor],
         [self.windowStartLabel.topAnchor constraintEqualToAnchor:row.topAnchor],
-        [self.durationLabel.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+        [self.durationLabel.rightAnchor constraintEqualToAnchor:row.rightAnchor],
         [self.durationLabel.topAnchor constraintEqualToAnchor:row.topAnchor],
         [self.zoomButton.centerXAnchor constraintEqualToAnchor:row.centerXAnchor],
         [self.zoomButton.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
         [self.zoomButton.heightAnchor constraintLessThanOrEqualToAnchor:row.heightAnchor],
         [self.hintLabel.centerXAnchor constraintEqualToAnchor:row.centerXAnchor],
         [self.hintLabel.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-        [self.hintLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.windowStartLabel.trailingAnchor
-                                                                  constant:8.0],
-        [self.hintLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.durationLabel.leadingAnchor
-                                                                constant:-8.0],
+        [self.hintLabel.leftAnchor constraintGreaterThanOrEqualToAnchor:self.windowStartLabel.rightAnchor
+                                                               constant:8.0],
+        [self.hintLabel.rightAnchor constraintLessThanOrEqualToAnchor:self.durationLabel.leftAnchor
+                                                             constant:-8.0],
     ]];
     return row;
 }
@@ -1025,6 +1072,39 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     for (UIView *view in views) height = MAX(height, view.intrinsicContentSize.height);
     [scroll.heightAnchor constraintEqualToConstant:MAX(height, 34.0)].active = YES;
     return scroll;
+}
+
+// The progress card and the library's mini player float over everything at the
+// bottom of the screen, which is where the sheet keeps its choices.
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    YTKACEClipSheetVisible = YES;
+    YTKACEDownloadProgressView.sharedView.suppressed = YES;
+}
+
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    YTKACEClipSheetVisible = NO;
+    YTKACEDownloadProgressView.sharedView.suppressed = NO;
+}
+
+// The three privacies are equally wide, unless a language has one that needs
+// more than a third.
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    UISegmentedControl *control = self.privacyControl;
+    const NSUInteger count = control.numberOfSegments;
+    const CGFloat width = CGRectGetWidth(control.bounds);
+    if (count == 0 || width <= 0.0) return;
+    NSDictionary *font = @{NSFontAttributeName: [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold]};
+    BOOL crowded = NO;
+    for (NSUInteger index = 0; index < count; index++) {
+        NSString *name = [control titleForSegmentAtIndex:index];
+        if ([name sizeWithAttributes:font].width + 16.0 > width / (CGFloat)count) crowded = YES;
+    }
+    if (control.apportionsSegmentWidthsByContent != crowded) {
+        control.apportionsSegmentWidthsByContent = crowded;
+    }
 }
 
 - (void)viewDidAppear:(BOOL)animated {
@@ -1133,20 +1213,37 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     return self.kindControl.selectedSegmentIndex == YTKACEClipKindPost;
 }
 
-- (NSString *)automaticTitle {
+- (NSDictionary *)titleInfo {
     NSMutableDictionary *info = [self.postInfo mutableCopy] ?: [NSMutableDictionary dictionary];
     if (info[@"title"] == nil) info[@"title"] = self.videoTitle;
     info[@"start"] = @(self.start);
     info[@"end"] = @(self.end);
-    return YTKACEClipAutomaticTitle(info);
+    return info;
+}
+
+- (NSString *)automaticTitle {
+    return YTKACEClipAutomaticTitle([self titleInfo]);
 }
 
 // Left alone, the field shows the title the post will get, range included; it
-// can be edited from there, and emptying it goes back to that title.
+// can be edited from there, and emptying it goes back to that title. In an
+// edited one, the range it was given still follows the handles.
 - (void)refreshTitle {
     NSString *automatic = [self automaticTitle];
     self.titleField.placeholder = automatic;
-    if (!self.titleEdited && !self.titleField.isFirstResponder) self.titleField.text = automatic;
+    if (!self.titleField.isFirstResponder) {
+        NSString *range = YTKACEClipTitleRange([self titleInfo]) ?: @"";
+        NSString *text = self.titleField.text ?: @"";
+        if (!self.titleEdited) {
+            self.titleField.text = automatic;
+        } else if (self.titleRange.length != 0 && range.length != 0) {
+            const NSRange old = [text rangeOfString:self.titleRange options:NSBackwardsSearch];
+            if (old.length != 0) {
+                self.titleField.text = [text stringByReplacingCharactersInRange:old withString:range];
+            }
+        }
+        self.titleRange = range;
+    }
     UIButtonConfiguration *configuration = self.titleButton.configuration;
     configuration.title = self.titleEdited ? YTKACELocalized(@"Use Automatic Title") : YTKACELocalized(@"Auto");
     self.titleButton.configuration = configuration;
@@ -1354,6 +1451,14 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
             [sheet invalidateDetents];
         }];
     }
+    // With the post's fields there may be less room for the timeline's part
+    // than it takes: this shows that it scrolls.
+    if (![self posting]) return;
+    __weak UIScrollView *weakScroll = self.scroll;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakScroll flashScrollIndicators];
+    });
 }
 
 - (void)titleChanged {
@@ -1417,6 +1522,35 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
 
 - (void)downloadTapped {
     [self.view endEditing:YES];
+    // Rather than after all of it has been downloaded.
+    if ([self posting] && YTKACEAccountSignedOut()) {
+        YTKACEShowNotice(YTKACELocalized(@"Sign in to YouTube and play any video first."));
+        return;
+    }
+    if (![self posting] || self.privacyControl.selectedSegmentIndex != YTKACEClipPrivacyPublic ||
+        YTKACEClipDefaultPrivacy() == YTKACEClipPrivacyPublic) {
+        [self startAndClose];
+        return;
+    }
+    // Not what Downloads has set, and there for everyone the moment it's up.
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:YTKACELocalized(@"Post as Public?")
+                         message:YTKACELocalized(@"Anyone can watch it as soon as it's posted.")
+                  preferredStyle:UIAlertControllerStyleAlert];
+    __weak YTKACEClipRangeController *weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Cancel")
+                                              style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Post to YouTube")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *action) {
+        [weakSelf startAndClose];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)startAndClose {
+    // Once: a second tap while the sheet leaves would post it twice.
+    self.downloadButton.enabled = NO;
     BOOL audio = self.kindControl.selectedSegmentIndex == YTKACEClipKindAudio;
     NSDictionary *post = nil;
     if ([self posting]) {
@@ -1428,13 +1562,14 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     NSTimeInterval start = self.start;
     NSTimeInterval end = self.end;
     YTKACEClipRangeHandler handler = self.handler;
-    [self dismissViewControllerAnimated:YES completion:^{
+    [self.presentingViewController dismissViewControllerAnimated:YES completion:^{
         if (handler != nil) handler(start, end, audio, post);
     }];
 }
 
 // Tall enough for everything in it, up to what's free under the video of an
-// iPhone held upright: about two thirds of the screen.
+// iPhone held upright: about two thirds of the screen, and on all but the
+// smallest a little more while the post's fields are there.
 - (CGFloat)sheetHeightWithin:(CGFloat)maximum {
     CGFloat width = MAX(CGRectGetWidth(self.view.bounds) - YTKACEClipSheetMargin * 2.0, 240.0);
     CGFloat height = YTKACEClipSheetTop + YTKACEClipSheetGap * 3.0;
@@ -1443,7 +1578,8 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
                       withHorizontalFittingPriority:UILayoutPriorityRequired
                             verticalFittingPriority:UILayoutPriorityFittingSizeLevel].height;
     }
-    return MIN(ceil(height), floor(maximum * 0.68));
+    const CGFloat share = [self posting] && maximum >= 700.0 ? 0.715 : 0.68;
+    return MIN(ceil(height), floor(maximum * share));
 }
 
 - (void)presentFromViewController:(UIViewController *)presenter {

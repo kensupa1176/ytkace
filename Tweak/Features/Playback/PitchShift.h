@@ -25,6 +25,10 @@ NSArray<NSNumber *> *YTKACEPitchPresets(void);
 // speed that is left to do that because it helps a pitch of `semitones` along:
 // `speed`, or 1 when the sound is stretched to it instead.
 double YTKACEPitchSharedSpeed(double semitones, double speed);
+// How far playing at `speed` moves the sound on its own, in semitones.
+double YTKACEPitchOfSpeed(double speed);
+// What is left to do of `semitones` once that speed has done its part.
+double YTKACEPitchLeftAtSpeed(double semitones, double sharedSpeed);
 
 // YouTube's own player. Setting saves the value, applies it at once (the
 // audio already queued is replaced) and posts the notification.
@@ -45,9 +49,11 @@ BOOL YTKACEPitchSkipsPlayer(id player);
 void YTKACEPitchRequeueAudioSoon(void);
 
 // The tweak's own AVPlayer items (downloaded files, the PiP fallback). Shifts
-// the item's sound by `semitones`, and sets the varispeed algorithm while pitch
-// follows speed. Call it once the item exists; calling it again on the same
-// item just changes the amount.
+// the item's sound by `semitones`, puts the sound effects on it, and sets the
+// varispeed algorithm while pitch follows speed. Call it once the item exists,
+// whatever the pitch is: with nothing to do the item is left as it is, and an
+// effect turned on later still reaches it. Calling it again on the same item
+// just changes the amount.
 void YTKACEApplyPitchToPlayerItem(AVPlayerItem *item, double semitones);
 // The same for an item whose speed is known, so the speed can take over its
 // share of the pitch. Call it again when the speed changes.

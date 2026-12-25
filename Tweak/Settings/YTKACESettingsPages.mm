@@ -14,11 +14,10 @@
 #import "../UI/Notice.h"
 #import "../Features/Downloads/YTKACEBackupManager.h"
 #import "../Features/Downloads/YTKACEMediaImporter.h"
+#import "../Features/Downloads/DownloadProgressView.h"
 #import "../Features/Downloads/PlaylistSync.h"
 #import "../Features/Downloads/WaybackLookup.h"
 #import "../Features/Downloads/StemSeparator.h"
-// Only for the size on disk, which is what the row that frees it has to show.
-#import "../Features/Downloads/StemModel.h"
 #import "../Features/SponsorBlock/SponsorPreferences.h"
 #import "../Features/SponsorBlock/DeArrow.h"
 #import "../Features/Appearance/BackgroundImage.h"
@@ -77,6 +76,23 @@ static NSDictionary *YTKACEWithFooter(NSDictionary *item, NSString *footer) {
     return copy;
 }
 
+// More words a row is found by in the settings search: its name isn't always
+// what it is looked for as.
+static NSDictionary *YTKACEWithKeywords(NSDictionary *item, NSString *keywords) {
+    NSMutableDictionary *copy = [item mutableCopy];
+    copy[@"keywords"] = YTKACELocalized(keywords);
+    return copy;
+}
+
+// `placeholder` is what an empty field comes to. `help` is told where it is
+// typed in. One that is `required` goes back to its default when emptied.
+static NSDictionary *YTKACETemplateInput(NSDictionary *item, NSString *help, BOOL required) {
+    NSMutableDictionary *copy = [item mutableCopy];
+    copy[@"help"] = YTKACELocalized(help);
+    copy[@"required"] = @(required);
+    return copy;
+}
+
 static NSDictionary *YTKACEInput(NSString *title, NSString *subtitle, NSString *key, NSString *placeholder) {
     return @{
         @"type": @"input",
@@ -102,28 +118,6 @@ static NSDictionary *YTKACEToggleDetail(NSString *title,
         @"asset": @"",
         @"symbol": @""
     };
-}
-
-typedef BOOL (^YTKACEBoolReader)(void);
-typedef void (^YTKACEBoolWriter)(BOOL enabled);
-
-// A switch the feature itself owns: it is read and written through the two
-// calls rather than straight out of the preference, so a default other than
-// NO, or anything that has to happen on the way, stays in one place. `key` is
-// still the preference behind it, for the search index and the restart check.
-// `reloads` redraws the page afterwards, for a switch that changes what the
-// rows above it say.
-static NSDictionary *YTKACEToggleBlockDetail(NSString *title,
-                                             NSString *subtitle,
-                                             NSString *key,
-                                             BOOL reloads,
-                                             YTKACEBoolReader reader,
-                                             YTKACEBoolWriter writer) {
-    NSMutableDictionary *row = [YTKACEToggleDetail(title, subtitle, key) mutableCopy];
-    row[@"reader"] = [reader copy];
-    row[@"writer"] = [writer copy];
-    row[@"reloads"] = @(reloads);
-    return row;
 }
 
 static NSDictionary *YTKACEPickerDetail(NSString *title,
@@ -710,6 +704,70 @@ NSString *YTKACEPickerSummary(NSString *key,
 
 @end
 
+// What a picker or a typed row holds now, at its right edge.
+static UILabel *YTKACERowValueLabel(NSDictionary *item) {
+    UILabel *value = [UILabel new];
+    CGFloat widest = CGFLOAT_MAX;
+    if ([item[@"type"] isEqualToString:@"picker"]) {
+        value.text = YTKACEPickerSummary(item[@"key"], item[@"titles"], item[@"values"],
+                                         [item[@"default"] unsignedIntegerValue]);
+    } else {
+        widest = 160.0;
+        id stored = YTKACEPreferenceObject(item[@"key"]);
+        if ([item[@"numeric"] boolValue]) {
+            // A number row shows the amount with its unit, as the sliders do.
+            value.text = YTKACESliderValueText(item, YTKACEStoredRowValue(item));
+        } else {
+            value.text = [stored isKindOfClass:NSString.class] && [stored length] != 0 ? stored : item[@"placeholder"];
+        }
+    }
+    value.font = [UIFont systemFontOfSize:15.0];
+    value.textColor = YTKACEAccentColor();
+    value.textAlignment = NSTextAlignmentRight;
+    value.lineBreakMode = NSLineBreakByTruncatingTail;
+    [value sizeToFit];
+    if (CGRectGetWidth(value.frame) > widest) {
+        value.frame = CGRectMake(0.0, 0.0, widest, CGRectGetHeight(value.frame));
+    }
+    return value;
+}
+
+// Rows whose text takes as many lines as it needs: cut short, what a setting
+// is called or does says half of it.
+static BOOL YTKACERowGrows(NSDictionary *item) {
+    NSString *type = item[@"type"];
+    if ([type isEqualToString:@"slider"] || [type isEqualToString:@"info"] ||
+        [type isEqualToString:@"text"] || [item[@"stacked"] boolValue]) return NO;
+    // Without a line under its title, a picker's value shares the title's.
+    return ![type isEqualToString:@"picker"] || [item[@"subtitle"] length] != 0;
+}
+
+// How wide what stands at such a row's right edge is.
+static CGFloat YTKACERowAccessoryWidth(NSDictionary *item) {
+    static CGFloat toggle, stepper;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        toggle = CGRectGetWidth([UISwitch new].bounds);
+        stepper = CGRectGetWidth([UIStepper new].bounds);
+    });
+    NSString *type = item[@"type"];
+    if ([type isEqualToString:@"toggle"]) return toggle;
+    if ([type isEqualToString:@"stepper"]) return stepper;
+    if ([type isEqualToString:@"segmented"]) return MAX(128.0, [item[@"titles"] count] * 68.0);
+    if ([type isEqualToString:@"picker"] || [type isEqualToString:@"input"]) {
+        return CGRectGetWidth(YTKACERowValueLabel(item).bounds);
+    }
+    return 28.0;
+}
+
+static CGFloat YTKACETextHeight(NSString *text, CGFloat size, CGFloat width) {
+    if (text.length == 0) return 0.0;
+    return ceil([text boundingRectWithSize:CGSizeMake(width, CGFLOAT_MAX)
+                                   options:NSStringDrawingUsesLineFragmentOrigin
+                                attributes:@{NSFontAttributeName: [UIFont systemFontOfSize:size]}
+                                   context:nil].size.height);
+}
+
 @interface YTKACEOptionsController : UITableViewController
     <UIDocumentPickerDelegate, UIColorPickerViewControllerDelegate>
 - (instancetype)initWithTitle:(NSString *)title
@@ -742,7 +800,9 @@ NSString *YTKACEPickerSummary(NSString *key,
 - (instancetype)initWithTitle:(NSString *)title
                       sections:(NSArray<NSArray<NSDictionary *> *> *)sections
                 sectionTitles:(NSArray<NSString *> *)sectionTitles {
-    self = [super initWithStyle:UITableViewStylePlain];
+    // Plain would hold a footer at the bottom of the screen, over the rows it
+    // is about, until the whole section is in sight.
+    self = [super initWithStyle:UITableViewStyleGrouped];
     if (self != nil) {
         self.title = title;
         _sections = [sections copy];
@@ -758,6 +818,11 @@ NSString *YTKACEPickerSummary(NSString *key,
     self.tableView.rowHeight = 50.0;
     if (@available(iOS 15.0, *)) {
         self.tableView.sectionHeaderTopPadding = 0.0;
+    }
+    if ([self.definitionPage isEqualToString:@"downloads"]) {
+        // The once-a-day check can end while this page is showing.
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refreshDefinition)
+            name:YTKACESyncedPlaylistsDidChangeNotification object:nil];
     }
 }
 
@@ -810,8 +875,10 @@ NSString *YTKACEPickerSummary(NSString *key,
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForFooterInSection:(NSInteger)section {
+    (void)tableView;
     id footer = _sections[(NSUInteger)section].lastObject[@"footer"];
-    return [footer isKindOfClass:NSString.class] ? UITableViewAutomaticDimension : tableView.sectionFooterHeight;
+    // Zero would mean the height a grouped table gives on its own.
+    return [footer isKindOfClass:NSString.class] ? UITableViewAutomaticDimension : CGFLOAT_MIN;
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
@@ -900,16 +967,29 @@ NSString *YTKACEPickerSummary(NSString *key,
     if ([type isEqualToString:@"segmented"] && [item[@"stacked"] boolValue]) {
         return 74.0;
     }
-    return [item[@"subtitle"] length] == 0 ? 40.0 : 56.0;
+    const CGFloat least = [item[@"subtitle"] length] == 0 ? 40.0 : 56.0;
+    if (!YTKACERowGrows(item)) return least;
+    // A little less than there is beside the switch or the value: a line
+    // counted too many is some space, a line too few is text cut off.
+    const UIEdgeInsets margins = tableView.layoutMargins;
+    const CGFloat width = CGRectGetWidth(tableView.bounds) - margins.left - margins.right -
+        YTKACERowAccessoryWidth(item) - 16.0;
+    if (width < 60.0) return least;
+    NSString *title = [type isEqualToString:@"stepper"]
+        ? YTKACEStepperText(item, [item[@"maximum"] doubleValue]) : item[@"title"];
+    const CGFloat text = YTKACETextHeight(title, 17.0, width) +
+        YTKACETextHeight(item[@"subtitle"], 12.0, width);
+    // One line, and two under it, fit a row as it always was.
+    return text <= least - 6.0 ? least : text + 18.0;
 }
 
 - (void)tableView:(UITableView *)tableView
 willDisplayHeaderView:(UIView *)view
         forSection:(NSInteger)section {
-    (void)tableView;
-    (void)section;
     if ([view isKindOfClass:UITableViewHeaderFooterView.class]) {
         UITableViewHeaderFooterView *header = (UITableViewHeaderFooterView *)view;
+        // A grouped table puts it in capitals, YouTube's name included.
+        header.textLabel.text = [self tableView:tableView titleForHeaderInSection:section];
         header.textLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightRegular];
         header.textLabel.textColor = UIColor.secondaryLabelColor;
     }
@@ -969,8 +1049,8 @@ willDisplayHeaderView:(UIView *)view
     cell.detailTextLabel.text = item[@"subtitle"];
     cell.textLabel.font = [UIFont systemFontOfSize:17.0];
     cell.detailTextLabel.font = [UIFont systemFontOfSize:12.0];
-    cell.textLabel.numberOfLines = 1;
-    cell.detailTextLabel.numberOfLines = 2;
+    cell.textLabel.numberOfLines = YTKACERowGrows(item) ? 0 : 1;
+    cell.detailTextLabel.numberOfLines = YTKACERowGrows(item) ? 0 : 2;
     cell.textLabel.textColor = UIColor.labelColor;
     cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
     cell.backgroundColor = YTKACESettingsCellBackground();
@@ -983,13 +1063,8 @@ willDisplayHeaderView:(UIView *)view
         UISwitch *toggle = [UISwitch new];
         toggle.transform = CGAffineTransformMakeScale(0.95, 0.95);
         toggle.onTintColor = YTKACEAccentColor();
-        YTKACEBoolReader reader = item[@"reader"];
-        if (reader != nil) {
-            toggle.on = reader();
-        } else {
-            id stored = YTKACEPreferenceObject(item[@"key"]);
-            toggle.on = [stored respondsToSelector:@selector(boolValue)] && [stored boolValue];
-        }
+        id stored = YTKACEPreferenceObject(item[@"key"]);
+        toggle.on = [stored respondsToSelector:@selector(boolValue)] && [stored boolValue];
         objc_setAssociatedObject(toggle,
                                  YTKACEItemAssociation,
                                  item,
@@ -1153,41 +1228,15 @@ willDisplayHeaderView:(UIView *)view
         cell.accessoryView = accessory;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     } else if ([type isEqualToString:@"picker"]) {
-        NSString *summary = YTKACEPickerSummary(
-            item[@"key"],
-            item[@"titles"],
-            item[@"values"],
-            [item[@"default"] unsignedIntegerValue]
-        );
         if ([item[@"subtitle"] length] == 0) {
-            cell.detailTextLabel.text = summary;
+            cell.detailTextLabel.text = YTKACERowValueLabel(item).text;
             cell.detailTextLabel.textColor = YTKACEAccentColor();
         } else {
-            UILabel *value = [UILabel new];
-            value.text = summary;
-            value.font = [UIFont systemFontOfSize:15.0];
-            value.textColor = YTKACEAccentColor();
-            value.textAlignment = NSTextAlignmentRight;
-            [value sizeToFit];
-            cell.accessoryView = value;
+            cell.accessoryView = YTKACERowValueLabel(item);
         }
         cell.accessoryType = UITableViewCellAccessoryNone;
     } else if ([type isEqualToString:@"input"]) {
-        id stored = YTKACEPreferenceObject(item[@"key"]);
-        UILabel *value = [UILabel new];
-        if ([item[@"numeric"] boolValue]) {
-            // A number row shows the amount with its unit, as the sliders do.
-            value.text = YTKACESliderValueText(item, YTKACEStoredRowValue(item));
-        } else {
-            value.text = [stored isKindOfClass:NSString.class] && [stored length] != 0 ? stored : item[@"placeholder"];
-        }
-        value.font = [UIFont systemFontOfSize:15.0];
-        value.textColor = YTKACEAccentColor();
-        value.textAlignment = NSTextAlignmentRight;
-        [value sizeToFit];
-        if (CGRectGetWidth(value.frame) > 160.0) value.frame = CGRectMake(0.0, 0.0, 160.0, CGRectGetHeight(value.frame));
-        value.lineBreakMode = NSLineBreakByTruncatingTail;
-        cell.accessoryView = value;
+        cell.accessoryView = YTKACERowValueLabel(item);
         cell.accessoryType = UITableViewCellAccessoryNone;
     } else if ([type isEqualToString:@"color"]) {
         NSString *stored = YTKACEPreferenceObject(item[@"key"]);
@@ -1228,17 +1277,7 @@ willDisplayHeaderView:(UIView *)view
 - (void)toggleChanged:(UISwitch *)sender {
     NSDictionary *item = objc_getAssociatedObject(sender, YTKACEItemAssociation);
     NSString *key = item[@"key"];
-    YTKACEBoolWriter writer = item[@"writer"];
-    if (writer != nil) {
-        writer(sender.isOn);
-    } else {
-        YTKACESetPreference(key, sender.isOn);
-    }
-    // What a row above says can depend on this switch, so the page is built
-    // again; the switch is drawn back on from the same value it just wrote.
-    if ([item[@"reloads"] boolValue]) {
-        [self refreshDefinition];
-    }
+    YTKACESetPreference(key, sender.isOn);
     if ([key isEqualToString:YTKACEOLEDKey]) {
         YTKACEApplyAppearance(self);
         self.tableView.backgroundColor = YTKACESettingsBackground();
@@ -1329,7 +1368,7 @@ willDisplayHeaderView:(UIView *)view
     } else if ([type isEqualToString:@"input"]) {
         const BOOL numeric = [item[@"numeric"] boolValue];
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:item[@"title"]
-                                                                       message:item[@"subtitle"]
+                                                                       message:item[@"help"] ?: item[@"subtitle"]
                                                                 preferredStyle:UIAlertControllerStyleAlert];
         [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
             id stored = YTKACEPreferenceObject(item[@"key"]);
@@ -1376,7 +1415,8 @@ willDisplayHeaderView:(UIView *)view
                 [self refreshDefinition];
                 return;
             }
-            YTKACESetPreferenceObject(item[@"key"], text ?: @"");
+            YTKACESetPreferenceObject(item[@"key"],
+                text.length == 0 && [item[@"required"] boolValue] ? nil : text ?: @"");
             [self.tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
         }]];
         [self presentViewController:alert animated:YES completion:nil];
@@ -2765,32 +2805,6 @@ static NSDictionary *YTKACEBackupDefinition(void) {
     ], @[YTKACELocalized(@"BACKUP"), YTKACELocalized(@"INCLUDED")]);
 }
 
-// The preference behind the switch that picks the exact model. It is read and
-// written through YTKACEStemModelUsesExact and YTKACESetStemModelUsesExact,
-// which the separator owns; the name is only here for the search index and
-// the restart check.
-static NSString *const YTKACEStemModelExactKey =
-    @"YTKACE.Preference.Downloads.StemModelExact";
-
-static NSString *YTKACEStemByteText(unsigned long long bytes) {
-    return [NSByteCountFormatter stringFromByteCount:(long long)bytes
-                                          countStyle:NSByteCountFormatterCountStyleFile];
-}
-
-// Whether the separation model is on the iPhone, and how big it is. Worked
-// out each time the page shows, so fetching or deleting it reads back at once.
-// Installed shows what it takes up on disk, which is the compiled model and
-// not the three files that were downloaded; not installed shows the download,
-// which is what it would cost.
-static NSString *YTKACEStemModelStatusText(void) {
-    if (!YTKACEStemSeparationAvailable()) return YTKACELocalized(@"Needs iOS 16");
-    const BOOL ready = YTKACEStemModelReady();
-    NSString *size = YTKACEStemByteText(ready ? YTKACEStemModelDiskBytes()
-                                              : YTKACEStemModelBytes());
-    return [NSString stringWithFormat:ready
-        ? YTKACELocalized(@"Installed · %@") : YTKACELocalized(@"Not installed · %@"), size];
-}
-
 // When a downloaded playlist was last looked at for additions.
 static NSString *YTKACESyncCheckedText(NSDate *date) {
     if (![date isKindOfClass:NSDate.class]) return YTKACELocalized(@"Never checked");
@@ -2835,12 +2849,20 @@ static NSString *YTKACESyncedPlaylistsSummary(void) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    // The check a tap starts ends while the list is still showing.
-    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(playlistsChanged)
-        name:YTKACESyncedPlaylistsDidChangeNotification object:nil];
+    // The check a tap starts ends while the list is still showing, and so may
+    // the download it leads to: each row says how many files there are.
+    for (NSNotificationName name in @[YTKACESyncedPlaylistsDidChangeNotification,
+                                      @"YTKACEDownloadLibraryChanged"]) {
+        [NSNotificationCenter.defaultCenter addObserver:self
+            selector:@selector(playlistsChanged) name:name object:nil];
+    }
 }
 
 - (void)playlistsChanged {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self playlistsChanged]; });
+        return;
+    }
     _playlists = YTKACESyncedPlaylists();
     [self.tableView reloadData];
 }
@@ -2866,7 +2888,7 @@ static NSString *YTKACESyncedPlaylistsSummary(void) {
     (void)tableView;
     (void)section;
     return _playlists.count == 0
-        ? YTKACELocalized(@"A playlist is listed here once you download it into the library. Hold its folder in Downloads to look for new videos.")
+        ? YTKACELocalized(@"Turn on Playlist Download Button, open a playlist in YouTube, and tap the download button at the top right. A playlist you download into the library is listed here; tap it to look for new videos. One you downloaded before is listed once you pick Check for Updates in its download menu.")
         : YTKACELocalized(@"Tap a playlist to look for new videos. Swipe left to forget it; its files stay in the library.");
 }
 
@@ -2902,7 +2924,7 @@ static NSString *YTKACESyncedPlaylistsSummary(void) {
         (unsigned long)YTKACESyncedPlaylistFileCount(playlist)]];
     [parts addObject:YTKACESyncCheckedText(playlist.checkedAt)];
     if (playlist.pendingIDs.count != 0) {
-        [parts addObject:[NSString stringWithFormat:YTKACELocalized(@"%lu new"),
+        [parts addObject:[NSString stringWithFormat:YTKACELocalized(@"%lu to download"),
             (unsigned long)playlist.pendingIDs.count]];
     }
     cell.detailTextLabel.text = [parts componentsJoinedByString:@" · "];
@@ -2934,66 +2956,30 @@ static NSString *YTKACESyncedPlaylistsSummary(void) {
 
 @end
 
+UIViewController *YTKACEMakeSyncedPlaylistsController(void) {
+    YTKACESyncedPlaylistsController *list = [YTKACESyncedPlaylistsController new];
+    __weak YTKACESyncedPlaylistsController *weakList = list;
+    list.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemClose
+                      primaryAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
+            [weakList dismissViewControllerAnimated:YES completion:nil];
+        }]];
+    return list;
+}
+
 static NSDictionary *YTKACEDownloadsDefinition(void) {
     YTKACEAction importMedia = ^(UIViewController *controller) {
         [(YTKACEOptionsController *)controller chooseImportCategory];
     };
-    YTKACEAction fetchStemModel = ^(UIViewController *controller) {
-        YTKACEOptionsController *page = (YTKACEOptionsController *)controller;
+    YTKACEAction explainBacking = ^(UIViewController *controller) {
+        NSString *message = YTKACELocalized(@"Open a video, tap the download button, and pick Backing Track Only. For a file you already have, tap ⋮ beside it in the YTKACE tab and pick Separate Vocals and Backing.");
         if (!YTKACEStemSeparationAvailable()) {
-            [page showResult:YTKACELocalized(@"Separate Audio")
-                     message:YTKACELocalized(@"Separating audio needs iOS 16 or later.")];
-            return;
+            message = YTKACELocalized(@"Separating audio needs iOS 17 or later.");
+        } else if (!YTKACEDownloadsEnabled()) {
+            message = YTKACELocalized(@"Turn on Download Button on this page first.");
         }
-        if (YTKACEStemModelReady()) {
-            [page showResult:YTKACELocalized(@"Separate Audio")
-                     message:YTKACELocalized(@"The processing data is already on this iPhone.")];
-            return;
-        }
-        // The real state of the one fetch there can be, not a flag of this
-        // page's own: a separation started from the library fetches the same
-        // thing, and this row has to see that one too.
-        if (YTKACEStemModelFetchRunning()) {
-            [page showResult:YTKACELocalized(@"Separate Audio")
-                     message:YTKACELocalized(@"Already downloading.")];
-            return;
-        }
-        YTKACEShowNotice(YTKACELocalized(@"Getting the audio tools"));
-        __weak YTKACEOptionsController *weakPage = page;
-        YTKACEFetchStemModel(nil, ^(BOOL ready, NSString *error) {
-            YTKACEOptionsController *strongPage = weakPage;
-            if (strongPage == nil) {
-                if (!ready) YTKACEShowNotice(error.length != 0 ? error
-                    : YTKACELocalized(@"The audio tools could not be downloaded."));
-                return;
-            }
-            [strongPage showResult:YTKACELocalized(@"Separate Audio")
-                           message:ready ? YTKACELocalized(@"The processing data is ready.")
-                               : (error.length != 0 ? error
-                                  : YTKACELocalized(@"The audio tools could not be downloaded."))];
-            [strongPage refreshDefinition];
-        });
-    };
-    YTKACEAction removeStemModel = ^(UIViewController *controller) {
-        YTKACEOptionsController *page = (YTKACEOptionsController *)controller;
-        // What is on the disk, not whether the model is usable: a fetch that
-        // was killed partway leaves tens of megabytes under a part-built name,
-        // and this row is the only way to get them back.
-        const unsigned long long onDisk = YTKACEStemModelDiskBytes();
-        if (onDisk == 0) {
-            [page showResult:YTKACELocalized(@"Separate Audio")
-                     message:YTKACELocalized(@"Nothing to delete.")];
-            return;
-        }
-        // Read before the delete, and from the disk rather than the download:
-        // what is freed is the compiled model, which is not the same number.
-        NSString *size = YTKACEStemByteText(onDisk);
-        const BOOL removed = YTKACERemoveStemModel();
-        [page showResult:YTKACELocalized(@"Separate Audio")
-                 message:removed
-                     ? [NSString stringWithFormat:YTKACELocalized(@"Freed %@."), size]
-                     : YTKACELocalized(@"The processing data could not be deleted.")];
-        [page refreshDefinition];
+        [(YTKACEOptionsController *)controller showResult:YTKACELocalized(@"Make a Backing Track")
+                                                  message:message];
     };
     YTKACEAction clearCache = ^(UIViewController *controller) {
         NSFileManager *manager = NSFileManager.defaultManager;
@@ -3012,7 +2998,12 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
         }
         [manager removeItemAtURL:cache error:nil];
         YTKACEWaybackForgetAll();
-        freed += YTKACEPurgeDownloadScratch(YES);
+        // A card on screen is still working on its files, or keeps them for Retry.
+        if (YTKACEDownloadProgressView.sharedView.jobSnapshot.count == 0) {
+            freed += YTKACEPurgeDownloadScratch(YES);
+        }
+        // Made again from the one in the app the next time it's needed.
+        freed += (NSUInteger)YTKACEPurgeStemModel();
         freed += YTKACEPurgeSystemCaches();
         NSString *summary = freed == 0
             ? YTKACELocalized(@"Nothing to clear.")
@@ -3022,10 +3013,13 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
         [(YTKACEOptionsController *)controller
             showResult:YTKACELocalized(@"Cache Cleared") message:summary];
     };
+    NSString *syncWords = @"playlist sync automatic update new videos batch";
+    NSString *postWords = @"upload clip range trim cut share channel";
+    NSString *backingWords = @"karaoke instrumental backing track off vocal vocals voice song remove";
     return YTKACEPageDefinition(@"downloads", @"Downloads", @[
         @[
             YTKACEPickerDetail(@"Download Button",
-                         @"Off turns off all downloads, including Shorts and playlists.",
+                         @"Where it goes. Off turns off downloads, playlists too. The button on Shorts has its own switch, on the Shorts page.",
                          @"YTKACE.Preference.Downloads.Placement",
                          @[@"Off", @"Player overlay", @"YouTube's button", @"Both"],
                          @[@0, @1, @2, @3], 0),
@@ -3035,7 +3029,7 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
                          @[@0, @1, @2, @3], 0, @"", @""),
             YTKACEInput(@"Photos Album",
                         @"Videos saved to Photos go into this album. Leave it empty to skip the album.",
-                        @"YTKACE.Preference.Downloads.PhotosAlbum", @"YouTube"),
+                        @"YTKACE.Preference.Downloads.PhotosAlbum", @"None"),
             YTKACEPicker(@"Save Audio To",
                          @"YTKACE.Preference.Downloads.AudioSaveLocation",
                          @[@"YTKACE Library", @"Photos", @"Ask", @"Share Sheet"],
@@ -3050,7 +3044,7 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
                 @"YTKACE.Preference.Downloads.DefaultAudio",
                 @[@"Ask", @"Default Track"], @[@0, @1], 0),
             YTKACEPickerDetail(@"Download Pitch",
-                @"Same as Playback saves at the player's pitch. The download menu's Pitch row changes it for one download.",
+                @"Same as Playback saves at the player's pitch, and at its speed too when both are changed the same way. The download menu's Pitch row changes it for one download. Playlists are always saved with their original sound.",
                 YTKACEDownloadPitchKey,
                 @[@"Off", @"Same as Playback"], @[@0, @1], 0),
             YTKACEToggleDetail(@"Include Subtitles",
@@ -3079,41 +3073,51 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
         // A row's own text is cut after two lines, so how these two work is
         // told under them.
         @[
-            YTKACEToggleDetail(@"Playlist Download Button",
+            YTKACEWithKeywords(YTKACEToggleDetail(@"Playlist Download Button",
                 @"Show a button on a playlist's page that downloads all of it.",
-                @"YTKACE.Preference.Downloads.PlaylistEnabled"),
-            YTKACEToggleDetail(@"Check Playlists for Updates",
-                @"Once a day, look for videos added to the playlists below. It only tells you.",
-                @"YTKACE.Preference.Downloads.PlaylistSyncCheck"),
+                @"YTKACE.Preference.Downloads.PlaylistEnabled"), syncWords),
+            YTKACEWithKeywords(YTKACEToggleDetail(@"Check Playlists for Updates",
+                @"Once a day while YouTube is open, looks for videos added to the playlists below, and tells you once you aren't watching anything.",
+                @"YTKACE.Preference.Downloads.PlaylistSyncCheck"), syncWords),
             YTKACEWithFooter(
-                YTKACEActionDetail(@"Downloaded Playlists", YTKACESyncedPlaylistsSummary(),
-                                   ^(UIViewController *controller) {
+                YTKACEWithKeywords(YTKACEActionDetail(@"Downloaded Playlists",
+                    YTKACESyncedPlaylistsSummary(), ^(UIViewController *controller) {
                     [controller.navigationController
                         pushViewController:[YTKACESyncedPlaylistsController new] animated:YES];
-                }),
+                }), syncWords),
                 @"A playlist you download into the library is remembered. To look for videos added "
-                @"since, tap it in Downloaded Playlists, or hold its folder in the library and pick "
-                @"Check for Updates. Nothing is downloaded until you choose it, and what you choose "
-                @"goes into the same folder at the same quality. Videos you leave out aren't shown "
-                @"as new again.")
+                @"since, or ones that failed to download, tap it in Downloaded Playlists, or tap ⋮ "
+                @"beside its folder in the YTKACE tab and pick Check for Updates. Nothing is "
+                @"downloaded until you choose it, and what you choose goes into the same folder at "
+                @"the same quality. Videos you leave out in Select videos aren't offered again; "
+                @"with Later they are.")
         ],
         @[
-            YTKACEPickerDetail(@"Clip Privacy",
+            YTKACEWithKeywords(YTKACEPickerDetail(@"Clip Privacy",
                          @"What a post starts with. You can change it for each post.",
                          @"YTKACE.Preference.Clips.Privacy",
-                         @[@"Private", @"Unlisted", @"Public"], @[@0, @1, @2], 0),
-            YTKACEInput(@"Clip Title", @"{title} {channel} {start} {end} {date} are filled in.",
-                        @"YTKACE.Preference.Clips.TitleTemplate", @"{title}【{start}〜{end}】"),
-            YTKACEInput(@"Clip Description", @"{url} is the original video's link. <br> starts a new line.",
-                        @"YTKACE.Preference.Clips.DescriptionTemplate", @"元動画: {url}"),
+                         @[@"Private", @"Unlisted", @"Public"], @[@0, @1, @2], 0), postWords),
+            YTKACEWithKeywords(YTKACETemplateInput(
+                YTKACEInput(@"Clip Title", @"The title that is filled in when you post.",
+                            @"YTKACE.Preference.Clips.TitleTemplate", @"{title}【{start}〜{end}】"),
+                @"{title} is the video's title, {channel} its channel, {start} and {end} the range, "
+                @"and {date} today's date. Leave it empty to go back to the default.", YES), postWords),
+            YTKACEWithKeywords(YTKACETemplateInput(
+                YTKACEInput(@"Clip Description", @"Goes with every post. {url} is the original video's link.",
+                            @"YTKACE.Preference.Clips.DescriptionTemplate", @"None"),
+                @"{url} is the original video's link; {title}, {channel}, {start}, {end} and {date} "
+                @"work here too. <br> starts a new line. Leave it empty to post without a "
+                @"description.", NO), postWords),
             YTKACEWithFooter(
-                YTKACEToggleDetail(@"Add #Shorts",
-                    @"Adds #Shorts to the title. YouTube makes a Short only from vertical or square clips up to 3 minutes.",
-                    @"YTKACE.Preference.Clips.ShortsTag"),
+                YTKACEWithKeywords(YTKACEToggleDetail(@"Add #Shorts",
+                    @"Adds #Shorts to the title that is filled in. YouTube makes a Short only from vertical or square clips up to 3 minutes.",
+                    @"YTKACE.Preference.Clips.ShortsTag"), postWords),
                 @"To post part of a video to your channel, open its download menu, pick Download or "
-                @"Post a Range, set the range, and choose Post to YouTube at the bottom. The privacy "
-                @"and the title can be changed there for each post; the title is filled in from here "
-                @"until you edit it.")
+                @"Post a Range, set the range, and choose Post to YouTube at the bottom. Check the "
+                @"privacy and the title there, then tap the button; if it asks for a quality or an "
+                @"audio track, posting starts once you've picked. The title is filled in from here "
+                @"until you edit it. What you post is also saved where videos are saved. The "
+                @"download menu of Shorts doesn't have this.")
         ],
         @[
             YTKACEToggleDetail(@"Download Live Activity",
@@ -3134,27 +3138,20 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
             })
         ],
         @[
-            YTKACEInfo(@"Processing Data", ^NSString *{ return YTKACEStemModelStatusText(); }),
-            // The size Processing Data shows is the model this switch picks,
-            // so the page is built again when it moves.
-            YTKACEToggleBlockDetail(@"Accurate Model (2× Size)",
-                @"Try this if separated songs come out silent. The data for it is fetched the next time a song is separated.",
-                YTKACEStemModelExactKey, YES,
-                ^BOOL { return YTKACEStemModelUsesExact(); },
-                ^(BOOL exact) { YTKACESetStemModelUsesExact(exact); }),
-            YTKACEActionDetail(@"Download Now",
-                @"Gets the processing data, so the first song doesn't wait for it.",
-                fetchStemModel),
             YTKACEWithFooter(
-                YTKACEActionDetail(@"Delete to Free Space",
-                                   @"Removes the processing data. It is fetched again when needed.",
-                                   removeStemModel),
-                @"Hold a file in the library, pick Separate Audio, and choose what to keep: the "
-                @"drums, the bass, the voice, Other — guitars, pianos, strings, whatever is left "
-                @"— or everything but the voice. Those four parts are all the model knows, so a "
-                @"way of playing, like an arpeggio or a solo, can't be asked for. It needs iOS 16 "
-                @"or later, takes tens of seconds a song, and the result is never perfect: a "
-                @"little of the voice stays in the backing track, and the voice keeps its echo.")
+                YTKACEWithKeywords(YTKACEActionDetail(@"Make a Backing Track",
+                    @"In a video's download menu, pick Backing Track Only.", explainBacking),
+                    backingWords),
+                @"The download menu's Backing Track Only saves a video's sound without the voice. "
+                @"For a file you already have, tap ⋮ beside it in the YTKACE tab, pick Separate "
+                @"Vocals and Backing, and choose what to keep: the drums, the bass, the voice, "
+                @"Other — guitars, pianos, strings, whatever is left — or everything but the "
+                @"voice. Those four parts are all there is, so a way of playing, like an arpeggio "
+                @"or a solo, can't be asked for. It needs iOS 17 or later and takes from tens of "
+                @"seconds to a few minutes a song; ask for several and they're done one after "
+                @"another. Keep YouTube open until it's done; the screen stays on by itself. The "
+                @"result is never perfect: a little of the voice stays in the backing track, and "
+                @"the voice keeps its echo.")
         ],
         @[
             YTKACEToggleDetail(@"Exclude Downloads from iCloud Backup",
@@ -3166,7 +3163,7 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
         ]
     ], @[YTKACELocalized(@"DOWNLOADS"), YTKACELocalized(@"PLAYLISTS"),
          YTKACELocalized(@"POST A RANGE TO YOUTUBE"), YTKACELocalized(@"LIVE ACTIVITIES"),
-         YTKACELocalized(@"SEPARATE AUDIO"), YTKACELocalized(@"STORAGE")]);
+         YTKACELocalized(@"SEPARATE VOCALS AND BACKING"), YTKACELocalized(@"STORAGE")]);
 }
 
 static NSDictionary *YTKACEGestureOptionsDefinition(void) {
@@ -3259,7 +3256,7 @@ NSArray<NSDictionary *> *YTKACESettingsMenu(void) {
         ]},
         @{@"header": @"LOOK & LAYOUT", @"rows": look},
         @{@"header": @"APP", @"rows": @[
-            @{@"id": @"downloads", @"title": @"Downloads", @"detail": @"Download button, where to save, and storage", @"symbol": @"arrow.down.circle"},
+            @{@"id": @"downloads", @"title": @"Downloads", @"detail": @"Where to save, playlists, posting, and backing tracks", @"symbol": @"arrow.down.circle"},
             @{@"id": @"backup", @"title": @"Backup", @"detail": @"Back up and restore settings and downloads", @"symbol": @"arrow.clockwise.icloud"},
             @{@"id": @"general", @"title": @"General", @"detail": @"Language, appearance, privacy, and prompts", @"symbol": @"gearshape"}
         ]}

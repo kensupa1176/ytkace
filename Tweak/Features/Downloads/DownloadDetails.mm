@@ -443,8 +443,12 @@ static double YTKACEGraphCeiling(double peak) {
     NSUInteger total = [overview[@"total"] unsignedIntegerValue];
     NSUInteger done = [overview[@"done"] unsignedIntegerValue];
     NSUInteger running = 0;
+    // Nothing to pause when all that's left is taking songs apart.
+    BOOL pausable = YTKACEPlaylistDownloadIsRunning();
     for (NSDictionary *entry in YTKACEDownloadProgressView.sharedView.jobSnapshot) {
-        if (![entry[@"failed"] boolValue] && [entry[@"progress"] doubleValue] < 1.0) running++;
+        if ([entry[@"failed"] boolValue] || [entry[@"progress"] doubleValue] >= 1.0) continue;
+        running++;
+        if (!YTKACEStageIsSeparating(entry[@"stage"])) pausable = YES;
     }
     if (![overview[@"batch"] boolValue]) {
         total = running;
@@ -483,6 +487,12 @@ static double YTKACEGraphCeiling(double peak) {
             [lines addObject:[NSString stringWithFormat:YTKACELocalized(@"and %lu more"),
                               (unsigned long)(queue.count - index - 31)]];
         }
+        // The playlists waiting for this one to end.
+        for (NSDictionary *batch in YTKACEWaitingPlaylists()) {
+            [lines addObject:[NSString stringWithFormat:@"%@  ·  %@", batch[@"folder"],
+                [NSString stringWithFormat:YTKACELocalized(@"%lu videos"),
+                    (unsigned long)[batch[@"items"] count]]]];
+        }
     } else {
         for (NSDictionary *entry in YTKACEDownloadProgressView.sharedView.jobSnapshot) {
             if ([entry[@"identifier"] isEqual:job[@"identifier"]] || [entry[@"progress"] doubleValue] >= 1.0) continue;
@@ -495,9 +505,9 @@ static double YTKACEGraphCeiling(double peak) {
     self.queueLabel.text = [lines componentsJoinedByString:@"\n"];
     [self.pauseButton setTitle:paused ? YTKACELocalized(@"Resume") : YTKACELocalized(@"Pause")
                       forState:UIControlStateNormal];
-    self.pauseButton.enabled = active;
+    self.pauseButton.enabled = pausable;
     self.stopButton.enabled = active;
-    self.pauseButton.alpha = active ? 1.0 : 0.5;
+    self.pauseButton.alpha = pausable ? 1.0 : 0.5;
     self.stopButton.alpha = active ? 1.0 : 0.5;
 }
 

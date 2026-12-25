@@ -57,6 +57,8 @@ typedef void (^YTKACEClipRangeHandler)(NSTimeInterval start, NSTimeInterval end,
 - (void)presentFromViewController:(UIViewController *)presenter;
 @end
 
+// The sheet is on the screen. What floats over YouTube makes way for it.
+FOUNDATION_EXPORT BOOL YTKACEClipRangeSheetVisible(void);
 // 1:23, or 1:23.4 when the time isn't on a whole second.
 FOUNDATION_EXPORT NSString *YTKACEClipPreciseText(NSTimeInterval seconds);
 

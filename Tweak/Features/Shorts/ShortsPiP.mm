@@ -25,11 +25,19 @@ static void YTKACESetWatchViewLayout(id self, SEL _cmd, long long layout) {
     YTKACEDebugLog(@"pip", @"watch layout=%lld", layout);
 }
 
-BOOL YTKACEYouTubeWatchExpanded(void) {
+static BOOL YTKACEWatchLayerSays(NSString *question) {
     id layer = YTKACEWatchLayer;
-    SEL expanded = NSSelectorFromString(@"isWatchExpanded");
-    if (layer == nil || ![layer respondsToSelector:expanded]) return NO;
-    return ((BOOL (*)(id, SEL))objc_msgSend)(layer, expanded);
+    SEL selector = NSSelectorFromString(question);
+    if (layer == nil || ![layer respondsToSelector:selector]) return NO;
+    return ((BOOL (*)(id, SEL))objc_msgSend)(layer, selector);
+}
+
+BOOL YTKACEYouTubeWatchExpanded(void) {
+    return YTKACEWatchLayerSays(@"isWatchExpanded");
+}
+
+BOOL YTKACEYouTubeWatchFullscreen(void) {
+    return YTKACEWatchLayerSays(@"isWatchFullScreen");
 }
 
 // The watch page is collapsed into the miniplayer.

@@ -31,6 +31,10 @@ void YTKACEInstallGlobalDownloadMiniPlayer(void);
 void YTKACECloseYouTubeMiniplayer(void);
 // YouTube's watch page is open full size.
 BOOL YTKACEYouTubeWatchExpanded(void);
+// The video fills the screen.
+BOOL YTKACEYouTubeWatchFullscreen(void);
+// Shorts are on the screen, wherever they were opened from.
+BOOL YTKACEShortsVisible(void);
 void YTKACEInstallOLEDHooks(void);
 void YTKACEInstallBackgroundImageHooks(void);
 void YTKACEInstallCustomFontHooks(void);
@@ -48,14 +52,25 @@ void YTKACEStopPlaylistDownload(void);
 void YTKACEInstallDownloadControls(void);
 void YTKACEInstallClassicMiniplayer(void);
 void YTKACEToggleShortsPiP(id _Nullable player);
-// The signed-in account, for YouTube requests YTKACE makes itself.
-NSString *_Nullable YTKACEAccountAuthorization(void);
-NSString *_Nullable YTKACEAccountPageID(void);
+// The account and channel YouTube is using, for YouTube requests YTKACE makes
+// itself: "authorization" (that header's value), "accountID" (what YouTube's own
+// services take for it) and, for a channel that isn't the account's own,
+// "pageID" and "user" (what the request's context takes as its user). Nil when
+// nobody is signed in. Not on the main thread: it may have to wait for the
+// sign-in to be renewed.
+NSDictionary<NSString *, id> *_Nullable YTKACEAccountCredentials(void);
+void YTKACESignRequest(NSMutableURLRequest *request, NSDictionary<NSString *, id> *_Nullable account);
+// What that channel is called, when it's known.
+NSString *_Nullable YTKACEAccountName(void);
+// YouTube is being used signed out, or in incognito.
+BOOL YTKACEAccountSignedOut(void);
 // The download in progress and the queue: current (job), batch, done, total,
 // progress, overall, paused, left (seconds, -1 when unknown), name.
 NSDictionary *YTKACEDownloadOverview(void);
 // The playlist being downloaded and the index of the video it is on.
 NSArray<NSDictionary *> *_Nullable YTKACECurrentPlaylistQueue(NSUInteger *_Nullable index);
+// The playlists waiting behind it, each with its "folder" and "items".
+NSArray<NSDictionary *> *YTKACEWaitingPlaylists(void);
 void YTKACEInstallDownloadDetails(void);
 void YTKACEPresentDownloadDetails(void);
 // Takes the download Live Activity down after everything was stopped.
@@ -75,6 +90,10 @@ void YTKACEInstallBackgroundPlaybackHooks(void);
 void YTKACEInstallPiPHooks(void);
 void YTKACEInstallSpeedHooks(void);
 double YTKACEStartPlaybackRate(void);
+// A video or Short was made the one that plays.
+void YTKACESpeedVideoActivated(id player);
+// Videos start at the last speed, which has to be followed for that.
+BOOL YTKACESpeedStartsAtLast(void);
 UIImage *YTKACESpeedButtonImage(BOOL plus);
 void YTKACEInstallLoopHooks(void);
 void YTKACEInstallQualityButtonHooks(void);
@@ -125,6 +144,12 @@ BOOL YTKACEShortsPivotShowBlocked(void);
 void YTKACESetShortsNewFullscreen(UIView *_Nullable container, BOOL fullscreen);
 BOOL YTKACEShortsLimitReached(void);
 BOOL YTKACEPlayerIsShorts(id player);
+// What a YTPlayerViewController was made for: "com.google.youtube.youtube.watch"
+// for videos and "com.google.youtube.reel.watch" for Shorts; the feed's previews
+// and voice replies have other names. nil when it can't be read.
+NSString *_Nullable YTKACEPlayerPurpose(id _Nullable player);
+// Made for one of the first two, or for something that can't be read.
+BOOL YTKACEPlayerIsWatched(id _Nullable player);
 NSInteger YTKACERealUserInterfaceIdiom(void);
 void YTKACEInstallProgressBarHooks(void);
 void YTKACEApplyProgressStyleToBar(UIView *bar);

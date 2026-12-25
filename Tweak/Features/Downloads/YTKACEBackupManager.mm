@@ -1,5 +1,7 @@
 #import "YTKACEBackupManager.h"
 #import "DownloadLog.h"
+#import "PlaylistSync.h"
+#import "../Playback/PitchShift.h"
 #import "../../Runtime/Localization.h"
 #import "../../Runtime/Preferences.h"
 
@@ -231,6 +233,9 @@ static void YTKACEApplyBackupSettings(NSDictionary *settings) {
     __block NSUInteger applied = 0;
     [settings enumerateKeysAndObjectsUsingBlock:^(NSString *key, id value, BOOL *stop) {
         (void)stop;
+        // Not a setting: it is put together with what is written down now,
+        // once the files are in place.
+        if ([key isEqual:YTKACESyncedPlaylistsKey]) return;
         if ([key isKindOfClass:NSString.class] && value != nil) {
             [defaults setObject:value forKey:key];
             applied++;
@@ -503,7 +508,10 @@ static NSArray<NSDictionary *> *YTKACEBackupEntries(BOOL includeDownloads, NSErr
     NSFileManager *manager = NSFileManager.defaultManager;
     NSURL *root = YTKACEApplicationSupportDirectory();
     NSURL *settingsURL = [root URLByAppendingPathComponent:@"SettingsBackup.plist"];
-    if (![YTKACEBackupSettings() writeToURL:settingsURL atomically:YES]) {
+    NSMutableDictionary *settings = [YTKACEBackupSettings() mutableCopy];
+    // Which playlists the folders came from goes where the folders go.
+    if (includeDownloads) settings[YTKACESyncedPlaylistsKey] = YTKACESyncedPlaylistsForBackup();
+    if (![settings writeToURL:settingsURL atomically:YES]) {
         if (error != NULL) *error = YTKACEBackupError(6, @"Settings could not be saved");
         return nil;
     }
@@ -923,6 +931,11 @@ static BOOL YTKACEInstallBackup(NSURL *unpacked,
     }
     *changed = placed.count != 0;
     YTKACEApplyBackupSettings(settings);
+    id playlists = settings[YTKACESyncedPlaylistsKey];
+    if (playlists != nil) {
+        // The records belong to the main queue; the caller reports there next.
+        dispatch_async(dispatch_get_main_queue(), ^{ YTKACERestoreSyncedPlaylists(playlists); });
+    }
     YTKACEDownloadLog(@"backup", @"restored %lu files, %lu of them replaced",
                       (unsigned long)placed.count, (unsigned long)replacedCount);
     return YES;
@@ -1015,12 +1028,15 @@ static BOOL YTKACEInstallBackup(NSURL *unpacked,
                         postNotificationName:@"YTKACEDownloadLibraryChanged" object:nil];
                 }
                 if (restored) {
-                    // The restored settings may turn the iCloud backup exclusion
-                    // of the downloads on or off; it follows them now.
-                    [NSNotificationCenter.defaultCenter
-                        postNotificationName:YTKACEPreferencesDidChangeNotification
-                                      object:nil
-                                    userInfo:@{@"key": @"YTKACE.Preference.Downloads.ExcludeFromBackup"}];
+                    // Settings that are kept applied rather than read each time:
+                    // the iCloud backup exclusion of the downloads, and the
+                    // player's pitch. They follow the restored values now.
+                    for (NSString *key in @[@"YTKACE.Preference.Downloads.ExcludeFromBackup",
+                                            YTKACEPitchSemitonesKey, YTKACEPitchFollowsSpeedKey]) {
+                        [NSNotificationCenter.defaultCenter
+                            postNotificationName:YTKACEPreferencesDidChangeNotification
+                                          object:nil userInfo:@{@"key": key}];
+                    }
                 }
                 completion(restored ? nil : YTKACELocalizedBackupError(error));
             });

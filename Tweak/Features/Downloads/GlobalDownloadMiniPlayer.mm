@@ -1,11 +1,13 @@
 #import "GlobalDownloadMiniPlayer.h"
 #import "../../YTKACE.h"
+#import "ClipRangePicker.h"
 #import "MediaArtwork.h"
 #import "YTKACEAudioPlayerController.h"
 #import "YTKACEDownloadPlayerController.h"
 #import "DownloadSponsor.h"
 #import "../../Runtime/Localization.h"
 #import "../../Runtime/Preferences.h"
+#import "../../UI/Notice.h"
 #import "../SponsorBlock/SponsorPreferences.h"
 
 #import <AVFoundation/AVFoundation.h>
@@ -24,6 +26,11 @@ static BOOL YTKACELocalMiniBarStyle(void) {
     return ([value respondsToSelector:@selector(integerValue)] ? [value integerValue] : 2) == 2;
 }
 
+
+BOOL YTKACELibraryFileIsAudio(NSURL *URL) {
+    return [URL.path containsString:@"/Downloads/Audio/"] ||
+        [URL.pathExtension.lowercaseString isEqualToString:@"m4a"];
+}
 
 @interface YTKACEMiniProgressView : UIView
 @property(nonatomic, assign) CGFloat progress;
@@ -65,6 +72,10 @@ static BOOL YTKACELocalMiniBarStyle(void) {
 @end
 
 static UIWindow *YTKACEGlobalWindow(void) {
+    // Not the window of a dialog that is up: the card would go there, and take
+    // the video out of the player behind it.
+    UIWindow *main = YTKACEMainWindow();
+    if (main != nil) return main;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:UIWindowScene.class] ||
             scene.activationState != UISceneActivationStateForegroundActive) {
@@ -495,7 +506,7 @@ static UIButton *YTKACEMiniButton(NSString *symbol, CGFloat size, id target, SEL
 
 - (BOOL)shouldHideCard {
     return (YTKACEGlobalFullPlayerVisible() && !self.fullPlayerHiding) ||
-        [YTKACELibraryPiP sharedPiP].active;
+        [YTKACELibraryPiP sharedPiP].active || YTKACEClipRangeSheetVisible();
 }
 
 - (void)layoutCard {
@@ -545,7 +556,7 @@ static UIButton *YTKACEMiniButton(NSString *symbol, CGFloat size, id target, SEL
     UIWindow *window = YTKACEGlobalWindow();
     NSURL *URL = YTKACEDownloadPlaybackSession.sharedSession.currentURL;
     if (window == nil || URL == nil) return CGRectNull;
-    self.audio = [URL.path containsString:@"/Downloads/Audio/"];
+    self.audio = YTKACELibraryFileIsAudio(URL);
     if (YTKACELocalMiniBarStyle()) {
         CGRect bar = [self barFrameInWindow:window];
         CGRect thumb = [self thumbFrameInBar:bar];
@@ -732,7 +743,7 @@ static UIButton *YTKACEMiniButton(NSString *symbol, CGFloat size, id target, SEL
         [window addSubview:self.card];
     }
     [window bringSubviewToFront:self.card];
-    self.audio = [URL.path containsString:@"/Downloads/Audio/"];
+    self.audio = YTKACELibraryFileIsAudio(URL);
     UIImage *artwork = self.audio ? YTKACEMediaArtworkImage(URL) : nil;
     self.artworkView.hidden = !self.audio;
     self.artworkView.image = artwork;
@@ -795,7 +806,7 @@ static UIButton *YTKACEMiniButton(NSString *symbol, CGFloat size, id target, SEL
     if (presenter == nil || YTKACEGlobalFullPlayerVisible()) {
         return;
     }
-    BOOL audio = [session.currentURL.path containsString:@"/Downloads/Audio/"];
+    BOOL audio = YTKACELibraryFileIsAudio(session.currentURL);
     UIViewController *player = audio
         ? [[YTKACEAudioPlayerController alloc] initWithSession:session]
         : [[YTKACEDownloadPlayerController alloc] initWithSession:session];

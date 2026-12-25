@@ -1,5 +1,6 @@
 #import "Notice.h"
 #import "../YTKACE.h"
+#import "../Runtime/Localization.h"
 #import "../Runtime/Preferences.h"
 
 #import <UIKit/UIKit.h>
@@ -7,6 +8,61 @@
 #import <objc/runtime.h>
 
 static const void *YTKACENoticeGlassAssociation = &YTKACENoticeGlassAssociation;
+
+UIWindow *YTKACEMainWindow(void) {
+    id<UIApplicationDelegate> delegate = UIApplication.sharedApplication.delegate;
+    UIWindow *window = [delegate respondsToSelector:@selector(window)] ? delegate.window : nil;
+    return window.hidden ? nil : window;
+}
+
+static CGFloat YTKACEKeyboardHeight(void) {
+    // YouTube's own, watching since launch.
+    Class watcherClass = NSClassFromString(@"MDCKeyboardWatcher");
+    SEL sharedSelector = NSSelectorFromString(@"sharedKeyboardWatcher");
+    SEL heightSelector = NSSelectorFromString(@"visibleKeyboardHeight");
+    if (![watcherClass respondsToSelector:sharedSelector]) return 0.0;
+    id watcher = ((id (*)(id, SEL))objc_msgSend)(watcherClass, sharedSelector);
+    if (![watcher respondsToSelector:heightSelector]) return 0.0;
+    return ((CGFloat (*)(id, SEL))objc_msgSend)(watcher, heightSelector);
+}
+
+// A dialog covers the middle of the screen until it's answered. It also stops a
+// Short that is playing, and sends the keyboard away.
+static BOOL YTKACEDialogWouldInterrupt(void) {
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return YES;
+    UIWindow *window = YTKACEMainWindow();
+    // Another dialog has the keys.
+    if (window == nil || !window.isKeyWindow) return YES;
+    if (window.rootViewController.presentedViewController.viewIfLoaded.window != nil) return YES;
+    return YTKACEYouTubeWatchExpanded() || YTKACEYouTubeWatchFullscreen() ||
+        YTKACEShortsVisible() || YTKACEKeyboardHeight() > 0.0;
+}
+
+// Waiting for a moment, in the order they came; one dialog at a time.
+static NSMutableArray<dispatch_block_t> *YTKACEHeldDialogs;
+
+// `quiet` is how many looks in a row found nothing in the way: a moment between
+// two screens, or two videos, isn't one.
+static void YTKACELookForAMoment(NSUInteger quiet) {
+    const NSUInteger now = YTKACEDialogWouldInterrupt() ? 0 : quiet + 1;
+    if (now == 2) {
+        dispatch_block_t block = YTKACEHeldDialogs.firstObject;
+        [YTKACEHeldDialogs removeObjectAtIndex:0];
+        block();
+        if (YTKACEHeldDialogs.count == 0) return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((now == 1 ? 1.5 : 3.0) * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ YTKACELookForAMoment(now == 1 ? 1 : 0); });
+}
+
+void YTKACEWhenOutOfTheWay(dispatch_block_t block) {
+    if (block == nil) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (YTKACEHeldDialogs == nil) YTKACEHeldDialogs = [NSMutableArray array];
+        [YTKACEHeldDialogs addObject:[block copy]];
+        if (YTKACEHeldDialogs.count == 1) YTKACELookForAMoment(0);
+    });
+}
 
 BOOL YTKACEApplyGlassBackground(UIView *view, BOOL dark) {
     UIVisualEffectView *glass = objc_getAssociatedObject(view, YTKACENoticeGlassAssociation);
@@ -76,19 +132,28 @@ BOOL YTKACEShowYouTubeConfirmation(NSString *title,
                                     NSString *message,
                                     NSString *actionTitle,
                                     dispatch_block_t action) {
+    return YTKACEShowYouTubeQuestion(title, message, actionTitle, action, nil);
+}
+
+BOOL YTKACEShowYouTubeQuestion(NSString *title,
+                               NSString *message,
+                               NSString *actionTitle,
+                               dispatch_block_t action,
+                               dispatch_block_t cancelled) {
     Class alertClass = NSClassFromString(@"YTAlertView");
-    SEL dialogSelector =
-        NSSelectorFromString(@"confirmationDialogWithAction:actionTitle:");
+    SEL dialogSelector = NSSelectorFromString(cancelled != nil
+        ? @"confirmationDialogWithAction:actionTitle:cancelAction:cancelTitle:"
+        : @"confirmationDialogWithAction:actionTitle:");
     if (alertClass == Nil || ![alertClass respondsToSelector:dialogSelector]) {
         return NO;
     }
     @try {
-        id alert = ((id (*)(id, SEL, id, id))objc_msgSend)(
-            alertClass,
-            dialogSelector,
-            [action copy],
-            actionTitle ?: @"Continue"
-        );
+        id alert = cancelled != nil
+            ? ((id (*)(id, SEL, id, id, id, id))objc_msgSend)(
+                alertClass, dialogSelector, [action copy], actionTitle ?: @"Continue",
+                [cancelled copy], YTKACELocalized(@"Cancel"))
+            : ((id (*)(id, SEL, id, id))objc_msgSend)(
+                alertClass, dialogSelector, [action copy], actionTitle ?: @"Continue");
         SEL titleSelector = NSSelectorFromString(@"setTitle:");
         SEL subtitleSelector = NSSelectorFromString(@"setSubtitle:");
         SEL showSelector = NSSelectorFromString(@"show");

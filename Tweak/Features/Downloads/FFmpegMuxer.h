@@ -40,6 +40,9 @@ FOUNDATION_EXPORT void YTKACEFFmpegCancelConversion(NSString *identifier);
           audioPrecut:(BOOL)audioPrecut
            videoSpeed:(double)videoSpeed
            completion:(YTKACEFFmpegCompletion)completion;
+// How much of the video isn't shown at its start, in seconds: a cut keeps the
+// pictures from the keyframe before it on, hidden by an edit list.
++ (NSTimeInterval)hiddenStartOfVideoURL:(NSURL *)videoURL;
 + (void)normalizeMediaURL:(NSURL *)mediaURL
                 outputURL:(NSURL *)outputURL
                completion:(YTKACEFFmpegCompletion)completion;

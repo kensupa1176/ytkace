@@ -18,8 +18,9 @@ static NSSet<NSString *> *YTKACEVideoExtensions(void) {
 }
 
 static NSSet<NSString *> *YTKACEAudioExtensions(void) {
+    // Not Ogg: neither FFmpeg here nor the players can read it.
     return [NSSet setWithArray:@[
-        @"m4a", @"mp3", @"aac", @"wav", @"flac", @"ogg", @"opus", @"webm"
+        @"m4a", @"mp3", @"aac", @"wav", @"flac", @"webm"
     ]];
 }
 

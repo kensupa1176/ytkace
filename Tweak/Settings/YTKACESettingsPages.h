@@ -21,6 +21,9 @@ FOUNDATION_EXPORT UIViewController *YTKACEMakeStartupPickerController(void);
 FOUNDATION_EXPORT UIViewController *YTKACEMakeWiFiQualityController(void);
 FOUNDATION_EXPORT UIViewController *YTKACEMakeCellularQualityController(void);
 FOUNDATION_EXPORT UIViewController *YTKACEMakeCreditsController(void);
+// Settings > Downloads > Downloaded Playlists on its own, to be presented as
+// the only screen of a navigation controller: it has a button to close it.
+FOUNDATION_EXPORT UIViewController *YTKACEMakeSyncedPlaylistsController(void);
 FOUNDATION_EXPORT NSString *YTKACEPickerSummary(NSString *key,
                                                 NSArray<NSString *> *titles,
                                                 NSArray *values,

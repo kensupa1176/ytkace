@@ -3,6 +3,7 @@
 #import "../../Runtime/Localization.h"
 #import "../../Runtime/Preferences.h"
 #import "../../UI/Notice.h"
+#import "../../Settings/YTKACESettingsPages.h"
 #import "DownloadCoordinator.h"
 #import "DownloadLog.h"
 #import "DownloadControl.h"
@@ -27,12 +28,10 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *YTKACEPlayli
 static NSString *YTKACECurrentPlaylistID;
 static __weak UIViewController *YTKACEPlaylistBrowseController;
 static NSString *YTKACECurrentPlaylistTitle;
-// The menu's playlist name: downloads from it go in a folder of that name.
-static NSString *YTKACEBatchFolder;
-// The playlist the menu was opened over, and its name, carried the same way
-// the folder is: a download started from the menu is written down under them,
-// so what it gained can be fetched later. Empty for a list that isn't a
-// playlist (a queue, a channel), which isn't written down.
+// The playlist the menu was opened over, and its name: downloads from it go
+// in a folder of that name, and are written down under them, so what it gained
+// can be fetched later. The ID is empty for a list that isn't a playlist (a
+// queue, a channel), which isn't written down.
 static NSString *YTKACEBatchPlaylistID;
 static NSString *YTKACEBatchTitle;
 
@@ -152,6 +151,10 @@ static UIImage *YTKACEPlaylistPlaceholderImage(void) {
 @interface YTKACEPlaylistPickerController : UITableViewController
 @property(nonatomic, copy) NSArray<NSDictionary *> *items;
 @property(nonatomic, strong) NSMutableSet<NSString *> *selection;
+// What becomes of the videos left out, above the list.
+@property(nonatomic, copy) NSString *note;
+@property(nonatomic, assign) CGFloat noteWidth;
+// Called once the picker is gone.
 @property(nonatomic, copy) void (^onDone)(NSSet<NSString *> *selection);
 @end
 
@@ -173,9 +176,31 @@ static UIImage *YTKACEPlaylistPlaceholderImage(void) {
                action:@selector(toggleAll)];
 }
 
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    const CGFloat width = CGRectGetWidth(self.tableView.bounds);
+    if (self.note.length == 0 || width <= 0.0 || width == self.noteWidth) return;
+    self.noteWidth = width;
+    const UIEdgeInsets margins = self.tableView.layoutMargins;
+    const CGFloat textWidth = width - margins.left - margins.right;
+    UILabel *label = [UILabel new];
+    label.text = self.note;
+    label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    label.textColor = UIColor.secondaryLabelColor;
+    label.numberOfLines = 0;
+    const CGFloat height = ceil([label sizeThatFits:CGSizeMake(textWidth, CGFLOAT_MAX)].height);
+    label.frame = CGRectMake(margins.left, 12.0, textWidth, height);
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, width, height + 24.0)];
+    [header addSubview:label];
+    self.tableView.tableHeaderView = header;
+}
+
 - (void)finish {
-    if (self.onDone != nil) self.onDone(self.selection);
-    [self dismissViewControllerAnimated:YES completion:nil];
+    void (^done)(NSSet<NSString *> *) = self.onDone;
+    NSSet<NSString *> *selection = [self.selection copy];
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (done != nil) done(selection);
+    }];
 }
 
 - (void)toggleAll {
@@ -331,9 +356,17 @@ static void YTKACEWaitForIdleDownloads(NSUInteger attempt,
         });
 }
 
-static void YTKACESavePendingBatch(NSArray<NSDictionary *> *queue, NSUInteger index,
-                                   NSInteger quality, BOOL audioOnly, BOOL savesToPhotos,
-                                   NSString *folder, NSDate *orderBase);
+// Downloads that were running when YouTube was closed: a playlist with the
+// place it reached, the playlists waiting behind it, and single downloads
+// still in progress. Offered once on the next launch; the video that was cut
+// off starts again.
+static NSString *const YTKACEPendingBatchKey = @"YTKACE.Pending.PlaylistBatch";
+static NSString *const YTKACEPendingWaitingKey = @"YTKACE.Pending.PlaylistsWaiting";
+static NSString *const YTKACEPendingSinglesKey = @"YTKACE.Pending.Downloads";
+// What an earlier launch left behind, "batches" and "singles", until the person
+// has said whether to go on with it. Apart from the above, which what is
+// downloaded meanwhile writes over.
+static NSString *const YTKACEInterruptedKey = @"YTKACE.Pending.Interrupted";
 
 // How a playlist's videos came out. Each download reports back when it ends,
 // before the queue moves on; unavailable ones never started.
@@ -376,18 +409,74 @@ static NSString *YTKACEPlaylistSummary(YTKACEPlaylistTally *tally) {
 static NSUInteger YTKACEPlaylistGeneration;
 static NSArray<NSDictionary *> *YTKACEActiveQueue;
 static NSUInteger YTKACEActiveQueueIndex;
+// The folder the running queue fills, and with what.
+static NSString *YTKACEActiveFolder;
+static BOOL YTKACEActiveAudioOnly;
+// Playlists asked for while another was downloading, in that order. There is
+// one queue, one place it has got to and one record of it, so each starts
+// when the one before it has ended.
+static NSMutableArray<NSDictionary *> *YTKACEWaitingBatches;
 
 NSArray<NSDictionary *> *YTKACECurrentPlaylistQueue(NSUInteger *index) {
     if (index != NULL) *index = YTKACEActiveQueueIndex;
     return YTKACEPlaylistDownloadIsRunning() ? YTKACEActiveQueue : nil;
 }
 
+NSArray<NSDictionary *> *YTKACEWaitingPlaylists(void) {
+    return [YTKACEWaitingBatches copy] ?: @[];
+}
+
+// A playlist's download as it waits, and as it's written down.
+static NSDictionary *YTKACEPlaylistBatch(NSArray<NSDictionary *> *queue, NSUInteger index,
+                                         NSInteger quality, BOOL audioOnly, BOOL savesToPhotos,
+                                         BOOL sharesFile, NSString *folder, NSDate *orderBase) {
+    NSMutableArray<NSDictionary *> *items = [NSMutableArray arrayWithCapacity:queue.count];
+    for (NSDictionary *item in queue) {
+        [items addObject:@{
+            @"videoId": item[@"videoId"] ?: @"",
+            @"title": item[@"title"] ?: @"",
+            @"position": item[@"position"] ?: @0
+        }];
+    }
+    return @{
+        @"items": items, @"index": @(index), @"quality": @(quality), @"audioOnly": @(audioOnly),
+        @"photos": @(savesToPhotos), @"shares": @(sharesFile), @"folder": folder ?: @"",
+        @"base": orderBase ?: NSDate.date
+    };
+}
+
+static NSUInteger YTKACEPlaylistBatchLeft(NSDictionary *batch) {
+    id items = batch[@"items"];
+    const NSUInteger count = [items isKindOfClass:NSArray.class] ? [items count] : 0;
+    return count - MIN([batch[@"index"] unsignedIntegerValue], count);
+}
+
+static void YTKACESaveWaitingBatches(void) {
+    NSMutableArray<NSDictionary *> *kept = [NSMutableArray array];
+    // What was meant for the share sheet isn't taken up again after a launch.
+    for (NSDictionary *batch in YTKACEWaitingBatches) {
+        if (![batch[@"shares"] boolValue]) [kept addObject:batch];
+    }
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (kept.count != 0) [defaults setObject:kept forKey:YTKACEPendingWaitingKey];
+    else [defaults removeObjectForKey:YTKACEPendingWaitingKey];
+}
+
+static void YTKACEDropWaitingBatches(void) {
+    if (YTKACEWaitingBatches.count == 0) return;
+    [YTKACEWaitingBatches removeAllObjects];
+    YTKACESaveWaitingBatches();
+}
+
 void YTKACEStopPlaylistDownload(void) {
     YTKACEPlaylistGeneration += 1;
     YTKACESetPlaylistDownloadRunning(NO);
-    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"YTKACE.Pending.PlaylistBatch"];
+    YTKACEDropWaitingBatches();
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:YTKACEPendingBatchKey];
     YTKACELiveActivityBatch(nil, 0, 0, NO);
 }
+
+static void YTKACEBeginPlaylistBatch(NSDictionary *batch);
 
 static void YTKACERunPlaylistQueue(NSArray<NSDictionary *> *queue,
                                    NSUInteger index,
@@ -409,9 +498,7 @@ static void YTKACERunPlaylistQueue(NSArray<NSDictionary *> *queue,
     // A video turned down for storage ends the queue: the ones after it
     // would be turned down too.
     if (index >= queue.count || tally.outOfStorage) {
-        YTKACESetPlaylistDownloadRunning(NO);
-        [NSUserDefaults.standardUserDefaults removeObjectForKey:@"YTKACE.Pending.PlaylistBatch"];
-        YTKACELiveActivityBatch(folder, MIN(index, queue.count), queue.count, NO);
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:YTKACEPendingBatchKey];
         YTKACEDownloadLog(@"playlist",
             @"queue finished at %lu/%lu queued=%lu saved=%lu failed=%lu unavailable=%lu storage=%d",
             (unsigned long)index, (unsigned long)queue.count, (unsigned long)tally.queued,
@@ -423,15 +510,36 @@ static void YTKACERunPlaylistQueue(NSArray<NSDictionary *> *queue,
             message = YTKACELocalized(
                 @"Play any video once to refresh downloads, then try again.");
         }
+        // The ones waiting would come to the same end. What of them was going
+        // to the library is offered again by a check.
+        if (tally.outOfStorage || !YTKACEPlaybackTemplateReady()) YTKACEDropWaitingBatches();
+        const BOOL more = YTKACEWaitingBatches.count != 0;
+        // Still running between two playlists: in the background, YouTube is
+        // only kept awake while something is.
+        if (!more) YTKACESetPlaylistDownloadRunning(NO);
+        YTKACELiveActivityBatch(folder, MIN(index, queue.count), queue.count, more);
         dispatch_async(dispatch_get_main_queue(), ^{
             YTKACEShowNotice(message);
             [YTKACEDownloadCoordinator.sharedCoordinator
                 flushBatchSharingFromView:nil];
+            // Stopped in between.
+            if (!more || generation != YTKACEPlaylistGeneration) return;
+            NSDictionary *next = YTKACEWaitingBatches.firstObject;
+            if (next == nil) {
+                YTKACESetPlaylistDownloadRunning(NO);
+                return;
+            }
+            [YTKACEWaitingBatches removeObjectAtIndex:0];
+            YTKACESaveWaitingBatches();
+            YTKACEBeginPlaylistBatch(next);
         });
         return;
     }
     if (!sharesFile) {
-        YTKACESavePendingBatch(queue, index, quality, audioOnly, savesToPhotos, folder, orderBase);
+        [NSUserDefaults.standardUserDefaults
+            setObject:YTKACEPlaylistBatch(queue, index, quality, audioOnly, savesToPhotos, NO,
+                                          folder, orderBase)
+               forKey:YTKACEPendingBatchKey];
     }
     YTKACELiveActivityBatch(folder, index, queue.count, YES);
     NSDictionary *item = queue[index];
@@ -488,13 +596,105 @@ static NSString *YTKACEPlaylistFolderOnDisk(NSString *folder) {
     return [coordinator safeFilename:folder] ?: folder;
 }
 
+static void YTKACEBeginPlaylistBatch(NSDictionary *batch) {
+    NSArray<NSDictionary *> *queue = [batch[@"items"] isKindOfClass:NSArray.class] ? batch[@"items"] : @[];
+    const NSUInteger index = queue.count - YTKACEPlaylistBatchLeft(batch);
+    const NSInteger quality = [batch[@"quality"] integerValue];
+    const BOOL audioOnly = [batch[@"audioOnly"] boolValue];
+    const BOOL savesToPhotos = [batch[@"photos"] boolValue];
+    const BOOL sharesFile = [batch[@"shares"] boolValue];
+    NSString *folder = [batch[@"folder"] length] != 0 ? batch[@"folder"] : nil;
+    NSDate *orderBase = [batch[@"base"] isKindOfClass:NSDate.class] ? batch[@"base"] : NSDate.date;
+    if (sharesFile) {
+        [YTKACEDownloadCoordinator.sharedCoordinator beginBatchSharing];
+    } else {
+        // Before its turn has quite come: a download that is still running is
+        // waited for first.
+        [NSUserDefaults.standardUserDefaults setObject:batch forKey:YTKACEPendingBatchKey];
+    }
+    YTKACEActiveQueue = queue;
+    YTKACEActiveQueueIndex = index;
+    YTKACEActiveFolder = [folder copy];
+    YTKACEActiveAudioOnly = audioOnly;
+    YTKACESetPlaylistDownloadRunning(YES);
+    const NSUInteger generation = YTKACEPlaylistGeneration;
+    YTKACEWaitForIdleDownloads(0, ^{
+        YTKACERunPlaylistQueue(queue, index, quality, audioOnly, savesToPhotos, sharesFile,
+                               folder, orderBase, [YTKACEPlaylistTally new], generation);
+    });
+}
+
+// Starts a playlist, or has it wait for the one that is downloading. NO when
+// it waits.
+static BOOL YTKACEAddPlaylistBatch(NSDictionary *batch) {
+    if (!YTKACEPlaylistDownloadIsRunning()) {
+        YTKACEBeginPlaylistBatch(batch);
+        return YES;
+    }
+    if (YTKACEWaitingBatches == nil) YTKACEWaitingBatches = [NSMutableArray array];
+    [YTKACEWaitingBatches addObject:batch];
+    YTKACESaveWaitingBatches();
+    YTKACEDownloadLog(@"playlist", @"waiting behind another folder=%@ count=%lu", batch[@"folder"],
+        (unsigned long)YTKACEPlaylistBatchLeft(batch));
+    return NO;
+}
+
+// The same, saying which of the two it is.
+static void YTKACEAskForPlaylistBatch(NSDictionary *batch) {
+    const BOOL started = YTKACEAddPlaylistBatch(batch);
+    YTKACEShowNotice([NSString stringWithFormat:started
+        ? YTKACELocalized(@"Preparing %lu videos")
+        : YTKACELocalized(@"%lu videos will be downloaded once the current playlist is done."),
+        (unsigned long)YTKACEPlaylistBatchLeft(batch)]);
+}
+
+BOOL YTKACEPlaylistIsDownloading(NSString *folder, NSString *category) {
+    if (!YTKACEPlaylistDownloadIsRunning()) return NO;
+    NSString *name = YTKACEPlaylistFolderOnDisk(folder).precomposedStringWithCanonicalMapping;
+    const BOOL audioOnly = [category isEqualToString:@"Audio"];
+    if (YTKACEActiveAudioOnly == audioOnly &&
+        [YTKACEPlaylistFolderOnDisk(YTKACEActiveFolder).precomposedStringWithCanonicalMapping
+            isEqualToString:name]) return YES;
+    for (NSDictionary *batch in YTKACEWaitingBatches) {
+        if ([batch[@"audioOnly"] boolValue] == audioOnly &&
+            [YTKACEPlaylistFolderOnDisk(batch[@"folder"]).precomposedStringWithCanonicalMapping
+                isEqualToString:name]) return YES;
+    }
+    return NO;
+}
+
+// Some of the videos are in the playlist's folder already: whether to fetch
+// only the others (`rest`) or all of them.
+static void YTKACEAskAboutHeldVideos(NSString *title, NSArray<NSDictionary *> *all,
+                                     NSArray<NSDictionary *> *rest,
+                                     void (^start)(NSArray<NSDictionary *> *chosen)) {
+    const NSUInteger held = all.count - rest.count;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+        message:[NSString stringWithFormat:
+            YTKACELocalized(@"%lu of these videos are already in the library."), (unsigned long)held]
+        preferredStyle:UIAlertControllerStyleAlert];
+    if (rest.count != 0) {
+        UIAlertAction *others = [UIAlertAction
+            actionWithTitle:[NSString stringWithFormat:YTKACELocalized(@"Download the Other %lu"),
+                             (unsigned long)rest.count]
+                      style:UIAlertActionStyleDefault
+                    handler:^(__unused UIAlertAction *action) { start(rest); }];
+        [alert addAction:others];
+        alert.preferredAction = others;
+    }
+    [alert addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Download All Anyway")
+        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) { start(all); }]];
+    [alert addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Cancel")
+        style:UIAlertActionStyleCancel handler:nil]];
+    [YTKACEPlaylistTopController() presentViewController:alert animated:YES completion:nil];
+}
+
 static void YTKACEStartPlaylistDownload(NSArray<NSDictionary *> *items,
                                         NSSet<NSString *> *selection,
                                         NSInteger quality,
                                         BOOL audioOnly,
                                         UIView *source) {
     NSMutableArray<NSDictionary *> *queue = [NSMutableArray array];
-    NSMutableArray<NSString *> *videoIDs = [NSMutableArray array];
     // Left out in Select videos. Written down too, or every check after this
     // would call them new.
     NSMutableArray<NSString *> *skippedIDs = [NSMutableArray array];
@@ -505,14 +705,13 @@ static void YTKACEStartPlaylistDownload(NSArray<NSDictionary *> *items,
             NSMutableDictionary *entry = [item mutableCopy];
             entry[@"position"] = @(position + 1);
             [queue addObject:entry];
-            if (videoID.length != 0) [videoIDs addObject:videoID];
         } else if (videoID.length != 0) {
             [skippedIDs addObject:videoID];
         }
     }
-    NSString *folder = YTKACEBatchFolder;
     NSString *playlistID = [YTKACEBatchPlaylistID copy];
-    NSString *playlistTitle = YTKACEBatchTitle.length != 0 ? [YTKACEBatchTitle copy] : folder;
+    NSString *playlistTitle = [YTKACEBatchTitle copy] ?: @"";
+    NSString *category = audioOnly ? @"Audio" : @"Video";
     // The tallest height that was allowed, in plain digits; nothing means the
     // best there is. An addition is fetched with the same.
     NSString *qualityText = quality > 0
@@ -534,32 +733,45 @@ static void YTKACEStartPlaylistDownload(NSArray<NSDictionary *> *items,
                                  audioOnly:audioOnly
                                       then:^(BOOL savesToPhotos,
                                              BOOL sharesFile) {
-            // Written down only once the destination is known: a playlist
-            // that goes to Photos or to the share sheet leaves no folder in
-            // the library, so there is nothing to keep up to date.
-            if (playlistID.length != 0 && !savesToPhotos && !sharesFile) {
-                YTKACERememberSyncedPlaylist(playlistID, playlistTitle,
-                                             audioOnly ? @"Audio" : @"Video",
-                                             YTKACEPlaylistFolderOnDisk(folder),
-                                             videoIDs, skippedIDs, qualityText,
-                                             audioOnly, orderBase);
-                YTKACEDownloadLog(@"sync",
-                                  @"remembered playlist=%@ folder=%@ audioOnly=%d count=%lu",
-                                  playlistID, folder, audioOnly,
-                                  (unsigned long)videoIDs.count);
+            // Nothing stays in the library, so there is nothing to compare
+            // with now, nor to keep up to date.
+            if (savesToPhotos || sharesFile) {
+                YTKACEAskForPlaylistBatch(YTKACEPlaylistBatch(queue, 0, quality, audioOnly,
+                    savesToPhotos, sharesFile, playlistTitle, orderBase));
+                return;
             }
-            YTKACEShowNotice([NSString stringWithFormat:
-                YTKACELocalized(@"Preparing %lu videos"),
-                (unsigned long)queue.count]);
-            if (sharesFile) {
-                [YTKACEDownloadCoordinator.sharedCoordinator beginBatchSharing];
+            NSString *folder = YTKACEPlaylistFolder(playlistID ?: @"", category,
+                                                    YTKACEPlaylistFolderOnDisk(playlistTitle));
+            // Asked for twice: what it hasn't reached yet would come twice.
+            if (YTKACEPlaylistIsDownloading(folder, category)) {
+                YTKACEShowNotice(YTKACELocalized(@"A playlist is already downloading."));
+                return;
             }
-            YTKACESetPlaylistDownloadRunning(YES);
-            NSUInteger generation = YTKACEPlaylistGeneration;
-            YTKACEWaitForIdleDownloads(0, ^{
-                YTKACERunPlaylistQueue(queue, 0, quality, audioOnly,
-                                       savesToPhotos, sharesFile, folder, orderBase,
-                                       [YTKACEPlaylistTally new], generation);
+            void (^start)(NSArray<NSDictionary *> *) = ^(NSArray<NSDictionary *> *chosen) {
+                if (playlistID.length != 0) {
+                    NSMutableArray<NSString *> *videoIDs = [NSMutableArray array];
+                    for (NSDictionary *item in chosen) [videoIDs addObject:item[@"videoId"] ?: @""];
+                    YTKACERememberSyncedPlaylist(playlistID, playlistTitle, category, folder,
+                                                 videoIDs, skippedIDs, qualityText, audioOnly,
+                                                 orderBase);
+                }
+                YTKACEAskForPlaylistBatch(YTKACEPlaylistBatch(chosen, 0, quality, audioOnly,
+                                                              NO, NO, folder, orderBase));
+            };
+            // Reading which video every file came from is disk work.
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                NSSet<NSString *> *held = YTKACEPlaylistFolderVideoIDs(folder, category);
+                NSMutableArray<NSDictionary *> *rest = [NSMutableArray array];
+                for (NSDictionary *item in queue) {
+                    if (![held containsObject:item[@"videoId"] ?: @""]) [rest addObject:item];
+                }
+                NSArray<NSDictionary *> *numbered = YTKACENumberPlaylistItems(rest, folder, category);
+                // Behind the sheet the quality was picked on, which is leaving.
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    if (rest.count == queue.count) start(numbered);
+                    else YTKACEAskAboutHeldVideos(playlistTitle, queue, numbered, start);
+                });
             });
         }];
 }
@@ -581,15 +793,6 @@ void YTKACERunPlaylistAdditions(NSArray<NSDictionary *> *items, NSString *folder
         });
         return;
     }
-    // There is one queue, one place it has got to and one record of it to
-    // offer again: a second run takes all three over, and the videos the
-    // first run hasn't reached yet are fetched twice, side by side. Asked
-    // here as well as where a check offers its additions, so no later caller
-    // can start one over a playlist that is already being downloaded.
-    if (YTKACEPlaylistDownloadIsRunning()) {
-        YTKACEShowNotice(YTKACELocalized(@"A playlist is already downloading."));
-        return;
-    }
     if (!YTKACEPlaybackTemplateReady()) {
         YTKACEShowNotice(YTKACELocalized(
             @"Play any video once so YTKACE can prepare downloads, then try again."));
@@ -604,21 +807,10 @@ void YTKACERunPlaylistAdditions(NSArray<NSDictionary *> *items, NSString *folder
         [queue addObject:entry];
     }
     if (queue.count == 0) return;
-    // The folder isn't put into YTKACEBatchFolder: that one is only what the
-    // menu was opened over, and a run cut off by YouTube closing takes its
-    // folder from the batch the queue writes down (YTKACESavePendingBatch).
     YTKACEDownloadLog(@"sync", @"additions folder=%@ count=%lu quality=%ld audioOnly=%d",
                       folder, (unsigned long)queue.count, (long)quality, audioOnly);
-    YTKACEShowNotice([NSString stringWithFormat:YTKACELocalized(@"Preparing %lu videos"),
-                      (unsigned long)queue.count]);
-    if (sharesFile) [YTKACEDownloadCoordinator.sharedCoordinator beginBatchSharing];
-    YTKACESetPlaylistDownloadRunning(YES);
-    NSUInteger generation = YTKACEPlaylistGeneration;
-    YTKACEWaitForIdleDownloads(0, ^{
-        YTKACERunPlaylistQueue([queue copy], 0, quality, audioOnly, savesToPhotos,
-                               sharesFile, folder, orderBase ?: NSDate.date,
-                               [YTKACEPlaylistTally new], generation);
-    });
+    YTKACEAskForPlaylistBatch(YTKACEPlaylistBatch(queue, 0, quality, audioOnly, savesToPhotos,
+                                                  sharesFile, folder, orderBase));
 }
 
 // Where a sheet of ours comes up: the screen that asked for it, or whatever
@@ -634,15 +826,25 @@ static UIViewController *YTKACESyncPresenter(UIViewController *presenter) {
     return host;
 }
 
-// The playlist as it was written down, whichever of video and audio it is
-// held as. The playlist's own screen offers to look for additions only when
-// one of them is there.
-static YTKACESyncedPlaylist *YTKACESyncedPlaylistForID(NSString *playlistID) {
-    if (playlistID.length == 0) return nil;
-    for (YTKACESyncedPlaylist *playlist in YTKACESyncedPlaylists()) {
-        if ([playlist.playlistID isEqualToString:playlistID]) return playlist;
+// The playlist's folders in the library, as video and as audio. Its own screen
+// offers to look for additions only when there is one.
+static NSArray<YTKACESyncedPlaylist *> *YTKACEHeldPlaylists(NSString *playlistID, NSString *title,
+                                                             NSArray<NSDictionary *> *items) {
+    if (playlistID.length == 0) return @[];
+    // The name was once taken from a dump of the screen's model, where a quote
+    // comes with a backslash, and that became part of the folder's.
+    NSMutableOrderedSet<NSString *> *folders = [NSMutableOrderedSet orderedSet];
+    for (NSString *name in @[title, [title stringByReplacingOccurrencesOfString:@"'" withString:@"\\'"],
+                             YTKACECurrentPlaylistTitle ?: @""]) {
+        if (name.length != 0) [folders addObject:YTKACEPlaylistFolderOnDisk(name)];
     }
-    return nil;
+    NSMutableArray<NSString *> *videoIDs = [NSMutableArray arrayWithCapacity:items.count];
+    for (NSDictionary *item in items) [videoIDs addObject:item[@"videoId"] ?: @""];
+    return YTKACESyncedPlaylistsWithID(playlistID, title, folders.array, videoIDs);
+}
+
+static NSString *YTKACELeftOutNote(void) {
+    return YTKACELocalized(@"Videos you leave out won't be offered by Check for Updates. You can still download them with Select videos on the playlist's page.");
 }
 
 static void YTKACEPickPlaylistAdditions(YTKACESyncedPlaylist *playlist,
@@ -651,6 +853,7 @@ static void YTKACEPickPlaylistAdditions(YTKACESyncedPlaylist *playlist,
     YTKACEPlaylistPickerController *picker = [[YTKACEPlaylistPickerController alloc]
         initWithStyle:UITableViewStylePlain];
     picker.items = additions;
+    picker.note = YTKACELeftOutNote();
     picker.selection = [NSMutableSet set];
     for (NSDictionary *item in additions) {
         [picker.selection addObject:item[@"videoId"]];
@@ -662,16 +865,13 @@ static void YTKACEPickPlaylistAdditions(YTKACESyncedPlaylist *playlist,
             if ([selection containsObject:item[@"videoId"]]) [chosen addObject:item];
             else [skipped addObject:item[@"videoId"]];
         }
-        if (chosen.count == 0) {
-            YTKACEShowNotice(YTKACELocalized(@"No videos selected"));
-            return;
-        }
         YTKACESkipPlaylistAdditions(playlist, skipped);
-        // The picker is still going away; what the download puts up waits.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
+        if (chosen.count != 0) {
             YTKACEDownloadPlaylistAdditions(playlist, chosen, presenter);
-        });
+        } else {
+            YTKACEShowNotice(YTKACELocalized(
+                @"They won't be offered again. You can still download them with Select videos on the playlist's page."));
+        }
     };
     UINavigationController *navigation = [[UINavigationController alloc]
         initWithRootViewController:picker];
@@ -681,17 +881,22 @@ static void YTKACEPickPlaylistAdditions(YTKACESyncedPlaylist *playlist,
 void YTKACEPresentPlaylistUpdate(YTKACESyncedPlaylist *playlist, UIViewController *presenter) {
     // No playlist to look up, so nothing to look for.
     if (playlist.playlistID.length == 0) return;
-    // A playlist is already downloading, and there is only one queue to run
-    // one in: whatever this found couldn't be fetched until that ends. Said
-    // here rather than after the read, so the playlist isn't fetched over the
-    // network only to offer something that would be turned down.
-    if (YTKACEPlaylistDownloadIsRunning()) {
+    // It is being fetched right now: what it hasn't reached yet would be
+    // offered as missing.
+    if (YTKACEPlaylistIsDownloading(playlist.folder, playlist.category)) {
         YTKACEShowNotice(YTKACELocalized(@"A playlist is already downloading."));
         return;
     }
     YTKACEShowNotice(YTKACELocalized(@"Checking for new videos…"));
+    // Tapped again while it's being read: one answer is enough.
+    static NSMutableSet<NSString *> *checking;
+    if (checking == nil) checking = [NSMutableSet set];
+    NSString *key = [NSString stringWithFormat:@"%@|%@", playlist.playlistID, playlist.category];
+    if ([checking containsObject:key]) return;
+    [checking addObject:key];
     YTKACECheckPlaylistForAdditions(playlist, ^(NSArray<NSDictionary *> *additions,
                                                 NSString *error) {
+        [checking removeObject:key];
         // nil is "the playlist couldn't be read"; empty is "nothing new".
         if (additions == nil) {
             YTKACEShowNotice(error.length != 0 ? error
@@ -706,7 +911,7 @@ void YTKACEPresentPlaylistUpdate(YTKACESyncedPlaylist *playlist, UIViewControlle
         UIAlertController *sheet = [UIAlertController
             alertControllerWithTitle:name
                              message:[NSString stringWithFormat:
-                                 YTKACELocalized(@"%lu new videos have been added."),
+                                 YTKACELocalized(@"%lu videos haven't been downloaded yet."),
                                  (unsigned long)additions.count]
                       preferredStyle:UIAlertControllerStyleAlert];
         [sheet addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Download All")
@@ -717,62 +922,55 @@ void YTKACEPresentPlaylistUpdate(YTKACESyncedPlaylist *playlist, UIViewControlle
             style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
                 YTKACEPickPlaylistAdditions(playlist, additions, presenter);
             }]];
+        // For the ones that aren't wanted, or that fail every time.
+        [sheet addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Don't Offer These Again")
+            style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+                NSMutableArray<NSString *> *ids = [NSMutableArray array];
+                for (NSDictionary *item in additions) [ids addObject:item[@"videoId"]];
+                YTKACESkipPlaylistAdditions(playlist, ids);
+                YTKACEShowNotice(YTKACELocalized(
+                    @"They won't be offered again. You can still download them with Select videos on the playlist's page."));
+            }]];
         [sheet addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Later")
             style:UIAlertActionStyleCancel handler:nil]];
         [YTKACESyncPresenter(presenter) presentViewController:sheet animated:YES completion:nil];
     });
 }
 
-void YTKACEAnnouncePlaylistAdditions(NSArray<YTKACESyncedPlaylist *> *playlists) {
-    NSMutableArray<YTKACESyncedPlaylist *> *found = [NSMutableArray array];
-    NSUInteger total = 0;
-    for (YTKACESyncedPlaylist *playlist in playlists) {
-        if (playlist.pendingIDs.count == 0) continue;
-        [found addObject:playlist];
-        total += playlist.pendingIDs.count;
-    }
-    if (found.count == 0) return;
+void YTKACEAnnouncePlaylistAdditions(NSArray<YTKACESyncedPlaylist *> *playlists, NSUInteger videos) {
+    if (playlists.count == 0) return;
     YTKACEDownloadLog(@"sync", @"announce playlists=%lu videos=%lu",
-                      (unsigned long)found.count, (unsigned long)total);
-    // Several at once would be a stack of dialogs: the count is enough, and
-    // the library's own folders say which playlists they are.
-    if (found.count > 1) {
-        YTKACEShowNotice([NSString stringWithFormat:
-            YTKACELocalized(@"%lu playlists have new videos"), (unsigned long)found.count]);
+                      (unsigned long)playlists.count, (unsigned long)videos);
+    // Several at once would be a stack of dialogs: one says how many, and
+    // opens the list, where each says what it is waiting for.
+    if (playlists.count > 1) {
+        NSString *count = [NSString stringWithFormat:
+            YTKACELocalized(@"%lu playlists have new videos"), (unsigned long)playlists.count];
+        const BOOL asked = YTKACEShowYouTubeConfirmation(YTKACELocalized(@"Downloaded Playlists"), count,
+            YTKACELocalized(@"Show"), ^{
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    UINavigationController *navigation = [[UINavigationController alloc]
+                        initWithRootViewController:YTKACEMakeSyncedPlaylistsController()];
+                    [YTKACEPlaylistTopController() presentViewController:navigation
+                                                                animated:YES completion:nil];
+                });
+            });
+        if (!asked) YTKACEShowNotice(count);
         return;
     }
-    YTKACESyncedPlaylist *playlist = found.firstObject;
+    YTKACESyncedPlaylist *playlist = playlists.firstObject;
     NSString *name = playlist.title.length != 0 ? playlist.title : playlist.folder;
     NSString *message = [NSString stringWithFormat:
-        YTKACELocalized(@"%lu new videos have been added."), (unsigned long)total];
+        YTKACELocalized(@"%lu new videos have been added."), (unsigned long)videos];
     BOOL asked = YTKACEShowYouTubeConfirmation(name, message, YTKACELocalized(@"Show"), ^{
-        YTKACEPresentPlaylistUpdate(playlist, YTKACEPlaylistTopController());
+        // It may have been answered long after the check.
+        YTKACESyncedPlaylist *current =
+            YTKACESyncedPlaylistForFolder(playlist.folder, playlist.category);
+        if (current != nil) YTKACEPresentPlaylistUpdate(current, YTKACEPlaylistTopController());
     });
     // Nothing is fetched on its own: without the dialog it is only said.
     if (!asked) YTKACEShowNotice([NSString stringWithFormat:@"%@\n%@", name, message]);
-}
-
-// Downloads that were running when YouTube was closed: a playlist batch with
-// the place it reached, and single downloads still in progress. Offered once
-// on the next launch; the video that was cut off starts again.
-static NSString *const YTKACEPendingBatchKey = @"YTKACE.Pending.PlaylistBatch";
-static NSString *const YTKACEPendingSinglesKey = @"YTKACE.Pending.Downloads";
-
-static void YTKACESavePendingBatch(NSArray<NSDictionary *> *queue, NSUInteger index,
-                                   NSInteger quality, BOOL audioOnly, BOOL savesToPhotos,
-                                   NSString *folder, NSDate *orderBase) {
-    NSMutableArray<NSDictionary *> *items = [NSMutableArray arrayWithCapacity:queue.count];
-    for (NSDictionary *item in queue) {
-        [items addObject:@{
-            @"videoId": item[@"videoId"] ?: @"",
-            @"title": item[@"title"] ?: @"",
-            @"position": item[@"position"] ?: @0
-        }];
-    }
-    [NSUserDefaults.standardUserDefaults setObject:@{
-        @"items": items, @"index": @(index), @"quality": @(quality), @"audioOnly": @(audioOnly),
-        @"photos": @(savesToPhotos), @"folder": folder ?: @"", @"base": orderBase ?: NSDate.date
-    } forKey:YTKACEPendingBatchKey];
 }
 
 void YTKACERememberPendingDownload(NSString *identifier, NSDictionary *entry) {
@@ -798,13 +996,44 @@ void YTKACEPrunePendingDownloads(NSSet<NSString *> *active) {
     }
 }
 
-static void YTKACEResumeSingles(NSArray<NSDictionary *> *singles, NSUInteger index) {
-    if (index >= singles.count) return;
-    NSDictionary *entry = singles[index];
+static void YTKACEKeepInterrupted(NSArray<NSDictionary *> *batches,
+                                  NSDictionary<NSString *, NSDictionary *> *singles) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (batches.count + singles.count != 0) {
+        [defaults setObject:@{@"batches": batches, @"singles": singles} forKey:YTKACEInterruptedKey];
+    } else {
+        [defaults removeObjectForKey:YTKACEInterruptedKey];
+    }
+}
+
+// One after the other, each off the record as it starts: the ones YouTube is
+// closed before are asked about again. `generation` is the playlist queue's,
+// for Stop All.
+static void YTKACEResumeSingles(NSDictionary<NSString *, NSDictionary *> *singles,
+                                NSUInteger generation) {
+    if (generation != YTKACEPlaylistGeneration) singles = @{};
+    NSString *identifier = singles.allKeys.firstObject;
+    if (identifier == nil) {
+        YTKACEKeepInterrupted(@[], @{});
+        return;
+    }
+    NSDictionary *entry = singles[identifier];
+    NSMutableDictionary<NSString *, NSDictionary *> *rest = [singles mutableCopy];
+    [rest removeObjectForKey:identifier];
     YTKACEResolvePlayerResponse(entry[@"videoID"], ^(id playerResponse, __unused NSError *error) {
-        if (playerResponse != nil) {
-            // Pitch it was started with, if any.
+        if (generation != YTKACEPlaylistGeneration) {
+            YTKACEResumeSingles(@{}, generation);
+            return;
+        }
+        YTKACEKeepInterrupted(@[], rest);
+        if (playerResponse == nil) {
+            YTKACEShowNotice([NSString stringWithFormat:@"%@\n%@",
+                YTKACELocalized(@"Download unavailable"), entry[@"title"] ?: entry[@"videoID"]]);
+        } else {
+            // Pitch it was started with, if any, and the post it was for.
             id effect = entry[@"audioEffect"];
+            id stem = entry[@"stem"];
+            id post = entry[@"post"];
             [YTKACEDownloadCoordinator.sharedCoordinator
                 enqueueDownloadForResponse:playerResponse
                                    quality:[entry[@"height"] integerValue]
@@ -817,64 +1046,84 @@ static void YTKACEResumeSingles(NSArray<NSDictionary *> *singles, NSUInteger ind
                                  clipStart:[entry[@"clipStart"] doubleValue]
                                    clipEnd:[entry[@"clipEnd"] doubleValue]
                                     result:nil
-                               audioEffect:[effect isKindOfClass:NSDictionary.class] ? effect : nil];
+                               audioEffect:[effect isKindOfClass:NSDictionary.class] ? effect : nil
+                                  stemKind:[stem isKindOfClass:NSNumber.class] ? stem : nil
+                                  clipPost:[post isKindOfClass:NSDictionary.class] ? post : nil];
         }
-        YTKACEWaitForIdleDownloads(0, ^{
-            YTKACEResumeSingles(singles, index + 1);
-        });
+        YTKACEWaitForIdleDownloads(0, ^{ YTKACEResumeSingles(rest, generation); });
     });
 }
 
-static void YTKACEResumePendingDownloads(NSDictionary *batch, NSArray<NSDictionary *> *singles) {
-    if (batch != nil) {
-        NSMutableArray<NSDictionary *> *queue = [NSMutableArray array];
-        for (NSDictionary *item in batch[@"items"]) [queue addObject:[item mutableCopy]];
-        NSUInteger index = MIN([batch[@"index"] unsignedIntegerValue], queue.count);
-        NSString *folder = [batch[@"folder"] length] != 0 ? batch[@"folder"] : nil;
-        NSDate *orderBase = [batch[@"base"] isKindOfClass:NSDate.class] ? batch[@"base"] : NSDate.date;
-        YTKACEBatchFolder = folder;
-        YTKACESetPlaylistDownloadRunning(YES);
-        NSUInteger generation = YTKACEPlaylistGeneration;
-        YTKACEWaitForIdleDownloads(0, ^{
-            YTKACERunPlaylistQueue(queue, index, [batch[@"quality"] integerValue],
-                                   [batch[@"audioOnly"] boolValue], [batch[@"photos"] boolValue],
-                                   NO, folder, orderBase, [YTKACEPlaylistTally new], generation);
-            YTKACEResumeSingles(singles, 0);
-        });
+static void YTKACEResumePendingDownloads(NSArray<NSDictionary *> *batches,
+                                         NSDictionary<NSString *, NSDictionary *> *singles) {
+    const NSUInteger generation = YTKACEPlaylistGeneration;
+    for (NSDictionary *batch in batches) YTKACEAddPlaylistBatch(batch);
+    // The playlists are on the queue's own record from here on.
+    YTKACEKeepInterrupted(@[], singles);
+    if (batches.count == 0) {
+        YTKACEResumeSingles(singles, generation);
         return;
     }
-    YTKACEResumeSingles(singles, 0);
+    YTKACEWaitForIdleDownloads(0, ^{ YTKACEResumeSingles(singles, generation); });
 }
 
-static void YTKACEOfferResume(NSUInteger attempt) {
-    NSDictionary *batch = [NSUserDefaults.standardUserDefaults dictionaryForKey:YTKACEPendingBatchKey];
-    NSArray<NSDictionary *> *singles =
-        [[NSUserDefaults.standardUserDefaults dictionaryForKey:YTKACEPendingSinglesKey] allValues] ?: @[];
-    NSUInteger left = singles.count;
-    if (batch != nil) {
-        left += [batch[@"items"] count] - MIN([batch[@"index"] unsignedIntegerValue], [batch[@"items"] count]);
-    }
-    if (left == 0) return;
-    // Resolving a video needs the request YouTube's player makes.
-    if (!YTKACEPlaybackTemplateReady() && attempt < 40) {
+// `interrupted` is what is under YTKACEInterruptedKey, and stays there until
+// it's answered: a question YouTube was closed on is asked again.
+static void YTKACEOfferResume(NSDictionary *interrupted) {
+    // Resolving a video needs the request YouTube's player makes. The one kept
+    // from the last launch is usually there at once; otherwise it takes a video,
+    // and the question would only be in its way.
+    if (!YTKACEPlaybackTemplateReady()) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            YTKACEOfferResume(attempt + 1);
-        });
+                       dispatch_get_main_queue(), ^{ YTKACEOfferResume(interrupted); });
         return;
     }
-    [NSUserDefaults.standardUserDefaults removeObjectForKey:YTKACEPendingBatchKey];
-    [NSUserDefaults.standardUserDefaults removeObjectForKey:YTKACEPendingSinglesKey];
+    NSArray<NSDictionary *> *batches = interrupted[@"batches"];
+    NSDictionary<NSString *, NSDictionary *> *singles = interrupted[@"singles"];
+    NSUInteger left = singles.count;
+    for (NSDictionary *batch in batches) left += YTKACEPlaylistBatchLeft(batch);
+    dispatch_block_t forget = ^{ YTKACEKeepInterrupted(@[], @{}); };
     dispatch_block_t resume = ^{
         YTKACEShowNotice(YTKACELocalized(@"Resuming downloads"));
-        YTKACEResumePendingDownloads(batch, singles);
+        YTKACEResumePendingDownloads(batches, singles);
     };
-    BOOL asked = YTKACEShowYouTubeConfirmation(
-        YTKACELocalized(@"Resume downloads?"),
-        [NSString stringWithFormat:YTKACELocalized(@"Some downloads stopped when YouTube closed (%lu left)."),
-            (unsigned long)left],
-        YTKACELocalized(@"Resume"), resume);
-    if (!asked) resume();
+    YTKACEWhenOutOfTheWay(^{
+        YTKACEDownloadLog(@"control", @"asking about %lu left from before", (unsigned long)left);
+        const BOOL asked = YTKACEShowYouTubeQuestion(
+            YTKACELocalized(@"Resume downloads?"),
+            [NSString stringWithFormat:YTKACELocalized(@"Some downloads stopped when YouTube closed (%lu left)."),
+                (unsigned long)left],
+            YTKACELocalized(@"Resume"), resume, forget);
+        if (!asked) resume();
+    });
+}
+
+// Puts what the last launch left aside, with what was asked about and never
+// answered. Nil when there is nothing.
+static NSDictionary *YTKACETakeInterruptedDownloads(void) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSDictionary *before = [defaults dictionaryForKey:YTKACEInterruptedKey];
+    NSMutableArray<NSDictionary *> *found = [NSMutableArray array];
+    NSDictionary *running = [defaults dictionaryForKey:YTKACEPendingBatchKey];
+    if (running != nil) [found addObject:running];
+    [found addObjectsFromArray:[defaults arrayForKey:YTKACEPendingWaitingKey] ?: @[]];
+    if ([before[@"batches"] isKindOfClass:NSArray.class]) [found addObjectsFromArray:before[@"batches"]];
+    NSMutableArray<NSDictionary *> *batches = [NSMutableArray array];
+    for (id batch in found) {
+        if ([batch isKindOfClass:NSDictionary.class] && YTKACEPlaylistBatchLeft(batch) != 0) {
+            [batches addObject:batch];
+        }
+    }
+    NSMutableDictionary<NSString *, NSDictionary *> *singles = [NSMutableDictionary dictionary];
+    for (id kept in @[before[@"singles"] ?: @{}, [defaults dictionaryForKey:YTKACEPendingSinglesKey] ?: @{}]) {
+        if ([kept isKindOfClass:NSDictionary.class]) [singles addEntriesFromDictionary:kept];
+    }
+    // Written down in its new place before it goes from the old one.
+    YTKACEKeepInterrupted(batches, singles);
+    [defaults removeObjectForKey:YTKACEPendingBatchKey];
+    [defaults removeObjectForKey:YTKACEPendingWaitingKey];
+    [defaults removeObjectForKey:YTKACEPendingSinglesKey];
+    return [defaults dictionaryForKey:YTKACEInterruptedKey];
 }
 
 void YTKACEInstallDownloadResume(void) {
@@ -883,9 +1132,12 @@ void YTKACEInstallDownloadResume(void) {
                      queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) {
         [NSNotificationCenter.defaultCenter removeObserver:observer];
         observer = nil;
+        // Now, before anything new is downloaded and written down there.
+        NSDictionary *interrupted = YTKACETakeInterruptedDownloads();
+        if (interrupted == nil) return;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            YTKACEOfferResume(0);
+            YTKACEOfferResume(interrupted);
         });
     }];
 }
@@ -1051,15 +1303,64 @@ static void YTKACEAddPlaylistItem(NSMutableArray<NSDictionary *> *items, NSStrin
     [items addObject:[item copy]];
 }
 
-// `annotate` adds what each entry's renderer says about it (see
-// YTKACEPlaylistEntryState).
-static void YTKACECollectPlaylistJSON(id node, NSMutableArray<NSDictionary *> *items, NSMutableSet<NSString *> *seen,
-                                      NSMutableArray<NSString *> *tokens, BOOL inList, BOOL annotate, NSUInteger depth) {
+// What reading a playlist's pages brings together.
+@interface YTKACEPlaylistReading : NSObject
+// What its own videos are told by; nil when that isn't known.
+@property(nonatomic, copy) NSString *playlistID;
+// Adds what each entry's renderer says about it (see YTKACEPlaylistEntryState).
+@property(nonatomic, assign) BOOL annotate;
+@property(nonatomic, strong) NSMutableArray<NSDictionary *> *items;
+@property(nonatomic, strong) NSMutableSet<NSString *> *seen;
+// Those of `seen` that are certainly the playlist's. YouTube suggests videos
+// under a short playlist of one's own, and those aren't.
+@property(nonatomic, strong) NSMutableSet<NSString *> *listed;
+@property(nonatomic, strong) NSMutableArray<NSString *> *tokens;
+@end
+
+@implementation YTKACEPlaylistReading
+// How many of the playlist's were read so far. When none of them could be told
+// by the playlist's ID, everything counts.
+- (NSUInteger)count {
+    return self.listed.count ?: self.items.count;
+}
+@end
+
+// Whether what a tap does plays the video in that playlist.
+static BOOL YTKACEOpensInPlaylist(id tap, NSString *playlistID, NSUInteger depth) {
+    if (playlistID == nil || depth > 10) return NO;
+    if ([tap isKindOfClass:NSArray.class]) {
+        for (id child in (NSArray *)tap) {
+            if (YTKACEOpensInPlaylist(child, playlistID, depth + 1)) return YES;
+        }
+        return NO;
+    }
+    if (![tap isKindOfClass:NSDictionary.class]) return NO;
+    if ([((NSDictionary *)tap)[@"playlistId"] isEqual:playlistID]) return YES;
+    for (id key in (NSDictionary *)tap) {
+        if (YTKACEOpensInPlaylist(((NSDictionary *)tap)[key], playlistID, depth + 1)) return YES;
+    }
+    return NO;
+}
+
+// NO for one that was read already.
+static BOOL YTKACENotePlaylistVideo(YTKACEPlaylistReading *reading, NSString *videoID, BOOL listed, id tap) {
+    if (listed || YTKACEOpensInPlaylist(tap, reading.playlistID, 0)) [reading.listed addObject:videoID];
+    if ([reading.seen containsObject:videoID]) return NO;
+    [reading.seen addObject:videoID];
+    return YES;
+}
+
+// `inList`: inside a section of a list. `listed`: of the playlist's own.
+static void YTKACECollectPlaylistJSON(id node, YTKACEPlaylistReading *reading, BOOL inList, BOOL listed,
+                                      NSUInteger depth) {
     if (depth > 40) return;
     if ([node isKindOfClass:NSArray.class]) {
-        for (id child in node) YTKACECollectPlaylistJSON(child, items, seen, tokens, inList, annotate, depth + 1);
+        for (id child in node) YTKACECollectPlaylistJSON(child, reading, inList, listed, depth + 1);
         return;
     }
+    const BOOL annotate = reading.annotate;
+    NSMutableArray<NSDictionary *> *items = reading.items;
+    NSMutableArray<NSString *> *tokens = reading.tokens;
     if (![node isKindOfClass:NSDictionary.class]) return;
     if (node[@"compactVideoModel"] != nil) return;
     NSDictionary *context = node[@"videoWithContextModel"];
@@ -1074,8 +1375,8 @@ static void YTKACECollectPlaylistJSON(id node, NSMutableArray<NSDictionary *> *i
         for (NSURLQueryItem *item in [url isKindOfClass:NSString.class] ? [NSURLComponents componentsWithString:url].queryItems : @[]) {
             if ([item.name isEqualToString:@"v"]) videoID = item.value;
         }
-        if (videoID.length == 11 && ![seen containsObject:videoID]) {
-            [seen addObject:videoID];
+        if (videoID.length == 11 && YTKACENotePlaylistVideo(reading, videoID, listed,
+                YTKACEPlaylistJSONPath(context, @[@"videoWithContextData", @"onTap"]))) {
             NSDictionary *state = nil;
             if (annotate) {
                 // The lockup's own "can't be played" styling.
@@ -1097,12 +1398,12 @@ static void YTKACECollectPlaylistJSON(id node, NSMutableArray<NSDictionary *> *i
     if ([lockup isKindOfClass:NSDictionary.class]) {
         NSString *videoID = lockup[@"contentId"];
         if ([lockup[@"contentType"] isEqual:@"LOCKUP_CONTENT_TYPE_VIDEO"] && [videoID isKindOfClass:NSString.class] &&
-            ![seen containsObject:videoID]) {
+            YTKACENotePlaylistVideo(reading, videoID, listed,
+                YTKACEPlaylistJSONPath(lockup, @[@"rendererContext", @"commandContext", @"onTap"]))) {
             NSDictionary *meta = YTKACEPlaylistJSONPath(lockup, @[@"metadata", @"lockupMetadataViewModel"]);
             id title = YTKACEPlaylistJSONPath(meta, @[@"title", @"content"]);
             id author = YTKACEPlaylistJSONPath(meta, @[@"metadata", @"contentMetadataViewModel", @"metadataRows", @0,
                                                       @"metadataParts", @0, @"text", @"content"]);
-            [seen addObject:videoID];
             NSDictionary *state = nil;
             if (annotate) {
                 state = YTKACEPlaylistEntryState(title, NO,
@@ -1127,8 +1428,8 @@ static void YTKACECollectPlaylistJSON(id node, NSMutableArray<NSDictionary *> *i
     NSDictionary *video = node[@"playlistVideoRenderer"] ?: node[@"playlistPanelVideoRenderer"];
     if ([video isKindOfClass:NSDictionary.class]) {
         NSString *videoID = video[@"videoId"];
-        if ([videoID isKindOfClass:NSString.class] && ![seen containsObject:videoID]) {
-            [seen addObject:videoID];
+        if ([videoID isKindOfClass:NSString.class] &&
+            YTKACENotePlaylistVideo(reading, videoID, listed, video[@"navigationEndpoint"])) {
             NSString *title = YTKACEPlaylistRunsText(video[@"title"]);
             NSDictionary *state = nil;
             if (annotate) {
@@ -1151,8 +1452,12 @@ static void YTKACECollectPlaylistJSON(id node, NSMutableArray<NSDictionary *> *i
     if (listKeys == nil) listKeys = [NSSet setWithArray:@[@"itemSectionRenderer", @"itemSectionContinuation",
         @"playlistVideoListRenderer", @"playlistVideoListContinuation"]];
     for (NSString *key in (NSDictionary *)node) {
-        BOOL childInList = inList || ([key isKindOfClass:NSString.class] && [listKeys containsObject:key]);
-        YTKACECollectPlaylistJSON(((NSDictionary *)node)[key], items, seen, tokens, childInList, annotate, depth + 1);
+        id child = ((NSDictionary *)node)[key];
+        const BOOL section = [listKeys containsObject:key];
+        // It says which playlist it is of.
+        const BOOL own = section && reading.playlistID != nil && [child isKindOfClass:NSDictionary.class] &&
+            ([child[@"targetId"] isEqual:reading.playlistID] || [child[@"playlistId"] isEqual:reading.playlistID]);
+        YTKACECollectPlaylistJSON(child, reading, inList || section, listed || own, depth + 1);
     }
 }
 
@@ -1178,8 +1483,7 @@ static void YTKACEAuthorizeCallback(id receiver, SEL selector, id request, id ca
     ((void (*)(id, SEL, id, id))OriginalAuthorizeCallback)(receiver, selector, request, callback);
 }
 
-static NSString *YTKACEPlaylistAuthHeader(void) {
-    id auth = YTKACELatestPlayerAuthorization ?: YTKACERequestAuthorization;
+static NSString *YTKACEAuthorizationHeader(id auth) {
     if (auth == nil) return nil;
     for (NSString *selectorName in @[@"accessToken", @"token", @"authToken", @"oauthToken"]) {
         SEL selector = NSSelectorFromString(selectorName);
@@ -1202,51 +1506,153 @@ static NSString *YTKACEPlaylistAuthHeader(void) {
     return nil;
 }
 
-NSString *YTKACEAccountAuthorization(void) {
-    return YTKACEPlaylistAuthHeader();
+// Where YouTube itself keeps the channel in use. It has the right one from the
+// start, and as soon as it's switched, whatever was played last.
+static __weak id YTKACEIdentityController;
+static IMP OriginalActiveIdentity;
+
+static id YTKACENoteActiveIdentity(id receiver, SEL selector) {
+    YTKACEIdentityController = receiver;
+    return ((id (*)(id, SEL))OriginalActiveIdentity)(receiver, selector);
 }
 
-NSString *YTKACEAccountPageID(void) {
-    return YTKACEPlayerOnBehalfOfUser();
+static id YTKACEIdentityValue(id object, NSString *name) {
+    SEL selector = NSSelectorFromString(name);
+    if (![object respondsToSelector:selector]) return nil;
+    return ((id (*)(id, SEL))objc_msgSend)(object, selector);
+}
+
+static NSString *YTKACEIdentityText(id object, NSString *name) {
+    id value = YTKACEIdentityValue(object, name);
+    return [value isKindOfClass:NSString.class] && [value length] != 0 ? value : nil;
+}
+
+static id YTKACEActiveIdentity(void) {
+    return YTKACEIdentityValue(YTKACEIdentityController, @"activeIdentity");
+}
+
+static BOOL YTKACEIdentityIsSignedIn(id identity) {
+    // As YouTube's own isSignedIn tells; the others are a guest and incognito.
+    SEL selector = NSSelectorFromString(@"identityType");
+    return [identity respondsToSelector:selector] &&
+        ((NSUInteger (*)(id, SEL))objc_msgSend)(identity, selector) == 2;
+}
+
+NSDictionary<NSString *, id> *YTKACEAccountCredentials(void) {
+    id identity = YTKACEActiveIdentity();
+    if (identity != nil && !YTKACEIdentityIsSignedIn(identity)) return nil;
+    id accountID = identity != nil ? YTKACEIdentityValue(YTKACEIdentityController, @"activeGIPAccountID") : nil;
+    NSString *delegation = nil;
+    NSString *pageID = nil;
+    NSString *header = YTKACEAuthorizationHeader(YTKACEIdentityValue(identity, @"authorization"));
+    if (header != nil) {
+        pageID = YTKACEIdentityText(identity, @"pageID");
+        delegation = YTKACEIdentityText(identity, @"delegationContext");
+    } else {
+        // The next best: what the last video was played with.
+        header = YTKACEAuthorizationHeader(YTKACELatestPlayerAuthorization ?: YTKACERequestAuthorization);
+        pageID = YTKACEPlayerOnBehalfOfUser();
+    }
+    if (header == nil) return nil;
+    NSMutableDictionary<NSString *, NSString *> *user = [NSMutableDictionary dictionary];
+    user[@"onBehalfOfUser"] = pageID;
+    user[@"serializedDelegationContext"] = delegation;
+    NSMutableDictionary<NSString *, id> *account = [NSMutableDictionary dictionary];
+    account[@"authorization"] = header;
+    account[@"accountID"] = accountID;
+    account[@"pageID"] = pageID;
+    if (user.count != 0) account[@"user"] = user;
+    return account;
+}
+
+void YTKACESignRequest(NSMutableURLRequest *request, NSDictionary<NSString *, id> *account) {
+    NSString *header = account[@"authorization"];
+    NSString *pageID = account[@"pageID"];
+    if (header.length == 0) return;
+    [request setValue:header forHTTPHeaderField:@"Authorization"];
+    if (pageID.length != 0) [request setValue:pageID forHTTPHeaderField:@"X-Goog-PageId"];
+}
+
+NSString *YTKACEAccountName(void) {
+    id identity = YTKACEActiveIdentity();
+    if (!YTKACEIdentityIsSignedIn(identity)) return nil;
+    return YTKACEIdentityText(YTKACEIdentityValue(identity, @"userProfile"), @"displayName");
+}
+
+BOOL YTKACEAccountSignedOut(void) {
+    id identity = YTKACEActiveIdentity();
+    return identity != nil && !YTKACEIdentityIsSignedIn(identity);
 }
 
 // The most pages a read goes through (the download's own cap).
 static NSUInteger const YTKACEPlaylistPageCap = 200;
 
+// The playlist's name, which comes with its first page.
+static NSString *YTKACEPlaylistNameInPage(NSDictionary *page) {
+    id name = YTKACEPlaylistJSONPath(page, @[@"header", @"pageHeaderRenderer", @"pageTitle"]);
+    if (![name isKindOfClass:NSString.class]) {
+        name = YTKACEPlaylistRunsText(
+            YTKACEPlaylistJSONPath(page, @[@"header", @"playlistHeaderRenderer", @"title"]));
+    }
+    if (![name isKindOfClass:NSString.class]) {
+        name = YTKACEPlaylistJSONPath(page, @[@"metadata", @"playlistMetadataRenderer", @"title"]);
+    }
+    if (![name isKindOfClass:NSString.class]) return nil;
+    NSString *trimmed = [name stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return trimmed.length != 0 ? trimmed : nil;
+}
+
 // `hidden` asks for the entries YouTube hides too (yt-dlp's "show unavailable
 // videos"): only the first request carries it, the continuations keep it.
 // `maxPages` (at most the cap) is how many pages are read.
 // `completeOut`: the list ran to its end (not cut by a failure or the cap).
-static NSArray<NSDictionary *> *YTKACEFetchPlaylistPages(NSString *playlistID, NSString *authHeader, BOOL hidden,
+// `nameOut`: what the playlist is called.
+static NSArray<NSDictionary *> *YTKACEFetchPlaylistPages(NSString *playlistID,
+                                                         NSDictionary<NSString *, id> *account, BOOL hidden,
                                                          NSUInteger maxPages, BOOL (^cancelled)(void),
-                                                         NSUInteger *pagesOut, BOOL *completeOut) {
-    NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
-    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+                                                         NSUInteger *pagesOut, BOOL *completeOut,
+                                                         NSString *__autoreleasing *nameOut) {
+    YTKACEPlaylistReading *reading = [YTKACEPlaylistReading new];
+    reading.annotate = hidden;
+    reading.items = [NSMutableArray array];
+    reading.seen = [NSMutableSet set];
+    reading.listed = [NSMutableSet set];
+    NSString *listID = [playlistID hasPrefix:@"VL"] ? [playlistID substringFromIndex:2] : playlistID;
+    // How the lists YouTube keeps by itself (Watch later, liked videos) name
+    // themselves in there isn't known.
+    if (listID.length > 2) reading.playlistID = listID;
     NSString *continuation = nil;
     NSMutableArray<NSString *> *fallbacks = [NSMutableArray array];
     NSMutableSet<NSString *> *tried = [NSMutableSet set];
     NSUInteger empty = 0;
     NSString *visitor = nil;
-    NSString *pageID = authHeader.length != 0 ? YTKACEPlayerOnBehalfOfUser() : nil;
     NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"21.40.5";
+    // Titles come in the language that is asked for: Japanese ones on a
+    // Japanese phone. The names of private and deleted videos are known in it
+    // too (YTKACEPlaylistEntryState), which they aren't in any other.
+    const BOOL japanese = [NSLocale.preferredLanguages.firstObject hasPrefix:@"ja"];
     NSString *agent = [NSString stringWithFormat:
-        @"com.google.ios.youtube/%@ (iPhone16,2; U; CPU iOS 18_6 like Mac OS X; en_US)", version];
+        @"com.google.ios.youtube/%@ (iPhone16,2; U; CPU iOS 18_6 like Mac OS X; %@)", version,
+        japanese ? @"ja_JP" : @"en_US"];
     NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
     config.HTTPCookieStorage = nil;
     config.HTTPShouldSetCookies = NO;
     NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
     NSUInteger page = 0;
     BOOL complete = NO;
-    for (; page < maxPages; page++) {
+    NSString *name = nil;
+    for (; page < maxPages; page++) @autoreleasepool {
         if (cancelled != nil && cancelled()) {
             YTKACEDownloadLog(@"playlist", @"page %lu cancelled", (unsigned long)page);
             break;
         }
         NSMutableDictionary *client = [@{@"clientName": @"IOS", @"clientVersion": version, @"deviceMake": @"Apple",
-            @"deviceModel": @"iPhone16,2", @"osName": @"iPhone", @"osVersion": @"18.6", @"hl": @"en", @"gl": @"US"} mutableCopy];
+            @"deviceModel": @"iPhone16,2", @"osName": @"iPhone", @"osVersion": @"18.6",
+            @"hl": japanese ? @"ja" : @"en", @"gl": japanese ? @"JP" : @"US"} mutableCopy];
         if (visitor.length != 0) client[@"visitorData"] = visitor;
         NSMutableDictionary *context = [@{@"client": client} mutableCopy];
-        if (authHeader.length != 0 && pageID.length != 0) context[@"user"] = @{@"onBehalfOfUser": pageID};
+        if (account[@"user"] != nil) context[@"user"] = account[@"user"];
         NSMutableDictionary *body = [@{@"context": context} mutableCopy];
         if (page == 0) body[@"browseId"] = [playlistID hasPrefix:@"VL"] ? playlistID : [@"VL" stringByAppendingString:playlistID];
         else body[@"continuation"] = continuation;
@@ -1260,31 +1666,44 @@ static NSArray<NSDictionary *> *YTKACEFetchPlaylistPages(NSString *playlistID, N
         [request setValue:@"5" forHTTPHeaderField:@"X-Youtube-Client-Name"];
         [request setValue:version forHTTPHeaderField:@"X-Youtube-Client-Version"];
         if (visitor.length != 0) [request setValue:visitor forHTTPHeaderField:@"X-Goog-Visitor-Id"];
-        if (authHeader.length != 0) [request setValue:authHeader forHTTPHeaderField:@"Authorization"];
-        if (authHeader.length != 0 && pageID.length != 0) [request setValue:pageID forHTTPHeaderField:@"X-Goog-PageId"];
+        YTKACESignRequest(request, account);
         request.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
-        dispatch_semaphore_t done = dispatch_semaphore_create(0);
         __block NSData *data = nil;
         __block NSInteger status = 0;
-        [[session dataTaskWithRequest:request
-            completionHandler:^(NSData *result, NSURLResponse *response, __unused NSError *error) {
-            data = result;
-            if ([response isKindOfClass:NSHTTPURLResponse.class]) status = ((NSHTTPURLResponse *)response).statusCode;
-            dispatch_semaphore_signal(done);
-        }] resume];
-        dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)));
-        id json = data != nil ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        id json = nil;
+        // Once more when it's lost on the way: a long playlist is many
+        // requests, and one of them would cut it short.
+        for (NSUInteger attempt = 0; attempt < 2; attempt++) {
+            if (attempt != 0) [NSThread sleepForTimeInterval:1.5];
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            data = nil;
+            status = 0;
+            [[session dataTaskWithRequest:request
+                completionHandler:^(NSData *result, NSURLResponse *response, __unused NSError *error) {
+                data = result;
+                if ([response isKindOfClass:NSHTTPURLResponse.class]) status = ((NSHTTPURLResponse *)response).statusCode;
+                dispatch_semaphore_signal(done);
+            }] resume];
+            dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)));
+            json = data != nil ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+            const BOOL read = [json isKindOfClass:NSDictionary.class] && status < 400;
+            // Turned down for what was asked: asking again changes nothing.
+            const BOOL refused = status >= 400 && status < 500 && status != 429;
+            if (read || refused) break;
+        }
         if (![json isKindOfClass:NSDictionary.class] || status >= 400) {
             YTKACEDownloadLog(@"playlist", @"page %lu failed status=%ld bytes=%lu auth=%d", (unsigned long)page,
-                              (long)status, (unsigned long)data.length, authHeader.length != 0);
+                              (long)status, (unsigned long)data.length, account != nil);
             break;
         }
         id newVisitor = json[@"responseContext"][@"visitorData"];
         if ([newVisitor isKindOfClass:NSString.class] && [newVisitor length] != 0) visitor = newVisitor;
-        NSUInteger before = items.count;
+        if (page == 0) name = YTKACEPlaylistNameInPage(json);
+        const NSUInteger before = reading.count;
         NSMutableArray<NSString *> *tokens = [NSMutableArray array];
-        YTKACECollectPlaylistJSON(json, items, seen, tokens, NO, hidden, 0);
-        BOOL added = items.count != before;
+        reading.tokens = tokens;
+        YTKACECollectPlaylistJSON(json, reading, NO, NO, 0);
+        const BOOL added = reading.count != before;
         if (added) [fallbacks removeAllObjects];
         for (NSString *token in tokens.reverseObjectEnumerator) {
             if (![tried containsObject:token]) [fallbacks insertObject:token atIndex:0];
@@ -1300,11 +1719,12 @@ static NSArray<NSDictionary *> *YTKACEFetchPlaylistPages(NSString *playlistID, N
                 alert = YTKACEPlaylistRunsText(renderer[@"text"]) ?: YTKACEPlaylistRunsText(renderer[@"title"]);
         }
         YTKACEDebugLog(@"playlist", @"page %lu auth=%d status=%ld bytes=%lu added=%lu tokens=%lu alert=%@",
-                          (unsigned long)page, authHeader.length != 0, (long)status, (unsigned long)data.length,
-                          (unsigned long)(items.count - before), (unsigned long)tokens.count, alert ?: @"-");
+                          (unsigned long)page, account != nil, (long)status, (unsigned long)data.length,
+                          (unsigned long)(reading.count - before), (unsigned long)tokens.count, alert ?: @"-");
         empty = added ? 0 : empty + 1;
         if (continuation.length == 0 || empty >= 2) {
-            YTKACEDownloadLog(@"playlist", @"page %lu end items=%lu", (unsigned long)page, (unsigned long)items.count);
+            YTKACEDownloadLog(@"playlist", @"page %lu end items=%lu of %lu", (unsigned long)page,
+                              (unsigned long)reading.count, (unsigned long)reading.items.count);
             page++;
             complete = YES;
             break;
@@ -1314,17 +1734,25 @@ static NSArray<NSDictionary *> *YTKACEFetchPlaylistPages(NSString *playlistID, N
     [session finishTasksAndInvalidate];
     if (pagesOut != NULL) *pagesOut = page;
     if (completeOut != NULL) *completeOut = complete;
+    if (nameOut != NULL) *nameOut = name;
+    if (reading.listed.count == 0) return reading.items;
+    NSMutableArray<NSDictionary *> *items = [NSMutableArray arrayWithCapacity:reading.listed.count];
+    for (NSDictionary *item in reading.items) {
+        if ([reading.listed containsObject:item[@"videoId"]]) [items addObject:item];
+    }
     return items;
 }
 
 // `maxPages` 0 reads up to the cap.
 // `partialIsFailure`: a read cut short by a failed page (not by maxPages)
 // comes back as nil, so a caller that keeps the result doesn't keep half of it.
+// `name` is the playlist's, or nil when it wasn't given.
 static void YTKACEFetchFullPlaylist(NSString *playlistID, BOOL hidden, NSUInteger maxPages, BOOL partialIsFailure,
                                     BOOL (^cancelled)(void),
-                                    void (^completion)(NSArray<NSDictionary *> *items, BOOL complete)) {
+                                    void (^completion)(NSArray<NSDictionary *> *items, BOOL complete,
+                                                       NSString *name)) {
     if (playlistID.length == 0) {
-        completion(nil, NO);
+        completion(nil, NO, nil);
         return;
     }
     NSUInteger limit = maxPages == 0 ? YTKACEPlaylistPageCap : MIN(maxPages, YTKACEPlaylistPageCap);
@@ -1332,16 +1760,19 @@ static void YTKACEFetchFullPlaylist(NSString *playlistID, BOOL hidden, NSUIntege
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSUInteger pages = 0;
         BOOL complete = NO;
+        NSString *name = nil;
         NSArray<NSDictionary *> *items = personal ? @[] :
-            YTKACEFetchPlaylistPages(playlistID, nil, hidden, limit, cancelled, &pages, &complete);
+            YTKACEFetchPlaylistPages(playlistID, nil, hidden, limit, cancelled, &pages, &complete, &name);
         if (items.count == 0 && !(cancelled != nil && cancelled())) {
-            NSString *header = YTKACEPlaylistAuthHeader();
-            YTKACEDebugLog(@"playlist", @"auth personal=%d header=%d player=%d request=%d page=%d", personal,
-                              header.length != 0, YTKACELatestPlayerAuthorization != nil,
-                              YTKACERequestAuthorization != nil, YTKACEPlayerOnBehalfOfUser().length != 0);
-            if (header.length != 0) items = YTKACEFetchPlaylistPages(playlistID, header, hidden, limit, cancelled,
-                                                                     &pages, &complete);
-            else YTKACEDownloadLog(@"playlist", @"no auth header player=%d request=%d",
+            NSDictionary<NSString *, id> *account = YTKACEAccountCredentials();
+            YTKACEDebugLog(@"playlist", @"auth personal=%d header=%d identity=%d player=%d request=%d page=%d",
+                              personal, account != nil, YTKACEIdentityController != nil,
+                              YTKACELatestPlayerAuthorization != nil, YTKACERequestAuthorization != nil,
+                              account[@"pageID"] != nil);
+            if (account != nil) items = YTKACEFetchPlaylistPages(playlistID, account, hidden, limit, cancelled,
+                                                                 &pages, &complete, &name);
+            else YTKACEDownloadLog(@"playlist", @"no auth header identity=%d player=%d request=%d",
+                                   YTKACEIdentityController != nil,
                                    YTKACELatestPlayerAuthorization != nil, YTKACERequestAuthorization != nil);
         }
         YTKACEDownloadLog(@"playlist", @"fetched %lu items in %lu pages for %@ hidden=%d complete=%d",
@@ -1349,34 +1780,47 @@ static void YTKACEFetchFullPlaylist(NSString *playlistID, BOOL hidden, NSUIntege
         BOOL cut = !complete && pages < limit;
         NSArray<NSDictionary *> *result = items.count == 0 || (partialIsFailure && cut) ? nil : items;
         dispatch_async(dispatch_get_main_queue(), ^{
-            completion(result, result != nil && complete);
+            completion(result, result != nil && complete, name);
         });
     });
 }
 
 void YTKACEFetchPlaylistEntries(NSString *playlistID, BOOL includeHidden, BOOL (^cancelled)(void),
                                 void (^completion)(NSArray<NSDictionary *> *items, BOOL complete)) {
-    YTKACEFetchFullPlaylist(playlistID, includeHidden, 0, NO, cancelled, completion);
+    YTKACEFetchFullPlaylist(playlistID, includeHidden, 0, NO, cancelled,
+        ^(NSArray<NSDictionary *> *items, BOOL complete, __unused NSString *name) {
+            completion(items, complete);
+        });
 }
 
 void YTKACEFetchPlaylistEntriesLimited(NSString *playlistID, BOOL includeHidden, NSUInteger maxPages,
                                        BOOL (^cancelled)(void),
                                        void (^completion)(NSArray<NSDictionary *> *items, BOOL complete)) {
-    YTKACEFetchFullPlaylist(playlistID, includeHidden, maxPages, YES, cancelled, completion);
+    YTKACEFetchFullPlaylist(playlistID, includeHidden, maxPages, YES, cancelled,
+        ^(NSArray<NSDictionary *> *items, BOOL complete, __unused NSString *name) {
+            completion(items, complete);
+        });
 }
 
 static void YTKACEShowPlaylistMenu(UIView *source, NSArray<NSDictionary *> *items,
-                                   NSString *playlistID, NSArray<NSDictionary *> *full);
+                                   NSString *playlistID, NSArray<NSDictionary *> *full,
+                                   NSString *name);
 
 static void YTKACEPresentPlaylistMenu(UIView *source) {
     NSArray<NSDictionary *> *loaded = YTKACECurrentPlaylistItems();
     NSString *playlistID = [YTKACECurrentPlaylistID copy];
     YTKACEShowNotice(YTKACELocalized(@"Loading playlist…"));
     __weak UIView *weakSource = source;
-    YTKACEFetchFullPlaylist(playlistID, NO, 0, NO, nil, ^(NSArray<NSDictionary *> *full, BOOL complete) {
-        YTKACEShowPlaylistMenu(weakSource, full.count >= loaded.count ? full : loaded, playlistID,
-                               complete ? full : nil);
-    });
+    YTKACEFetchFullPlaylist(playlistID, NO, 0, NO, nil,
+        ^(NSArray<NSDictionary *> *full, BOOL complete, NSString *name) {
+            // What the screen showed only stands in for the name that was
+            // read: it can be left from the playlist opened before.
+            // The same goes for its videos, once all of them were read: one
+            // taken out of the playlist since is still among those.
+            const BOOL whole = complete && full.count != 0;
+            YTKACEShowPlaylistMenu(weakSource, whole || full.count >= loaded.count ? full : loaded, playlistID,
+                                   complete ? full : nil, name ?: YTKACECurrentPlaylistTitle);
+        });
 }
 
 // `playlistID` (playlists only) adds the hidden videos; `full` is the whole
@@ -1384,9 +1828,7 @@ static void YTKACEPresentPlaylistMenu(UIView *source) {
 static void YTKACEShowVideoListMenu(UIView *source, NSArray<NSDictionary *> *items,
                                     NSString *title, NSString *name,
                                     NSString *playlistID, NSArray<NSDictionary *> *full) {
-    YTKACEBatchFolder = [title copy];
-    // Carried alongside the folder so the download can be written down, and
-    // cleared for a list that isn't a playlist (playlistID is then nil).
+    // Cleared for a list that isn't a playlist (playlistID is then nil).
     YTKACEBatchPlaylistID = [playlistID copy];
     YTKACEBatchTitle = [title copy];
     YTKACEDownloadCoordinator *coordinator =
@@ -1407,6 +1849,7 @@ static void YTKACEShowVideoListMenu(UIView *source, NSArray<NSDictionary *> *ite
                 [[YTKACEPlaylistPickerController alloc]
                     initWithStyle:UITableViewStylePlain];
             picker.items = items;
+            if (playlistID.length != 0) picker.note = YTKACELeftOutNote();
             picker.selection = [NSMutableSet set];
             for (NSDictionary *item in items) {
                 [picker.selection addObject:item[@"videoId"]];
@@ -1416,10 +1859,7 @@ static void YTKACEShowVideoListMenu(UIView *source, NSArray<NSDictionary *> *ite
                     YTKACEShowNotice(YTKACELocalized(@"No videos selected"));
                     return;
                 }
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                    (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                        YTKACEPresentQualityMenu(source, items, selection);
-                    });
+                YTKACEPresentQualityMenu(source, items, selection);
             };
             UINavigationController *navigation = [[UINavigationController alloc]
                 initWithRootViewController:picker];
@@ -1435,15 +1875,21 @@ static void YTKACEShowVideoListMenu(UIView *source, NSArray<NSDictionary *> *ite
     }
     // Only for a playlist that is already downloaded: there is nothing to
     // compare the newest list against otherwise.
-    YTKACESyncedPlaylist *synced = YTKACESyncedPlaylistForID(playlistID);
-    if (synced != nil) {
-        // The screen the sheet came from, while it is still there: the sheet
-        // outlives it when YouTube moves on.
-        __weak UIViewController *weakOwner = YTKACEOwningController(source);
-        [actions addObject:[coordinator nativeSheetAction:
-            YTKACELocalized(@"Check for Updates") icon:@"arrow.triangle.2.circlepath" handler:^{
+    NSArray<YTKACESyncedPlaylist *> *held = YTKACEHeldPlaylists(playlistID, title, items);
+    // The screen the sheet came from, while it is still there: the sheet
+    // outlives it when YouTube moves on.
+    __weak UIViewController *weakOwner = YTKACEOwningController(source);
+    for (YTKACESyncedPlaylist *playlist in held) {
+        NSString *check = YTKACELocalized(@"Check for Updates");
+        // Which of the two, when it's held as both.
+        if (held.count > 1) {
+            check = [NSString stringWithFormat:@"%@ · %@", check, YTKACELocalized(playlist.category)];
+        }
+        [actions addObject:[coordinator nativeSheetAction:check
+            icon:@"arrow.triangle.2.circlepath" handler:^{
                 UIViewController *owner = weakOwner;
-                YTKACEPresentPlaylistUpdate(synced, owner ?: YTKACEPlaylistTopController());
+                YTKACEKeepSyncedPlaylist(playlist);
+                YTKACEPresentPlaylistUpdate(playlist, owner ?: YTKACEPlaylistTopController());
             }]];
     }
     [coordinator presentPlaylistSheetWithTitle:title
@@ -1454,16 +1900,17 @@ static void YTKACEShowVideoListMenu(UIView *source, NSArray<NSDictionary *> *ite
 }
 
 static void YTKACEShowPlaylistMenu(UIView *source, NSArray<NSDictionary *> *items,
-                                   NSString *playlistID, NSArray<NSDictionary *> *full) {
+                                   NSString *playlistID, NSArray<NSDictionary *> *full,
+                                   NSString *name) {
     if (items.count == 0) {
         YTKACEShowNotice(YTKACELocalized(
             @"Scroll the playlist once so YTKACE can read it, then try again."));
         return;
     }
-    const BOOL named = YTKACECurrentPlaylistTitle.length != 0;
+    const BOOL named = name.length != 0;
     YTKACEShowVideoListMenu(source, items,
-        named ? YTKACECurrentPlaylistTitle : YTKACELocalized(@"Playlist"),
-        named ? YTKACECurrentPlaylistTitle : YTKACELocalized(@"playlist"),
+        named ? name : YTKACELocalized(@"Playlist"),
+        named ? name : YTKACELocalized(@"playlist"),
         playlistID, full);
 }
 
@@ -1650,15 +2097,18 @@ static NSArray<NSDictionary *> *YTKACEExtractPlaylistItems(id model) {
     static dispatch_once_t titleToken;
     dispatch_once(&titleToken, ^{
         titleExpression = [NSRegularExpression
-            regularExpressionWithPattern:@"page_title:\\s*\"([^\"]{1,120})\""
+            regularExpressionWithPattern:@"page_title:\\s*\"((?:[^\"\\\\]|\\\\.){1,400})\""
                                  options:0
                                    error:NULL];
     });
     NSTextCheckingResult *titleMatch = [titleExpression
         firstMatchInString:dump options:0 range:NSMakeRange(0, dump.length)];
     if (titleMatch != nil) {
-        YTKACECurrentPlaylistTitle =
-            [dump substringWithRange:[titleMatch rangeAtIndex:1]];
+        // Quotes and backslashes come with a backslash in front.
+        NSMutableString *title = [[dump substringWithRange:[titleMatch rangeAtIndex:1]] mutableCopy];
+        [title replaceOccurrencesOfString:@"\\\\(.)" withString:@"$1"
+                                  options:NSRegularExpressionSearch range:NSMakeRange(0, title.length)];
+        YTKACECurrentPlaylistTitle = [title copy];
     }
     return items;
 }
@@ -1723,7 +2173,10 @@ static void YTKACEBrowseAppear(UIViewController *receiver, SEL selector,
         [browseID hasPrefix:@"VL"] ? [browseID substringFromIndex:2] : nil);
     if (browseID.length == 0) return;
     if ([browseID hasPrefix:@"VL"]) {
-        YTKACECurrentPlaylistID = [browseID substringFromIndex:2];
+        NSString *playlistID = [browseID substringFromIndex:2];
+        // The name belongs to the playlist that was open before.
+        if (![playlistID isEqualToString:YTKACECurrentPlaylistID]) YTKACECurrentPlaylistTitle = nil;
+        YTKACECurrentPlaylistID = playlistID;
         YTKACEPlaylistBrowseController = receiver;
     } else {
         YTKACECurrentPlaylistID = nil;
@@ -1808,6 +2261,8 @@ void YTKACEInstallPlaylistDownloaderHooks(void) {
                                             &OriginalSetRightBarButtonItems);
     YTKACEDownloadLog(@"playlist",
         @"hooks contents=%d header=%d layout=%d", contents, header, layout);
+    YTKACEInstallInstanceHook(@"YTIdentityControllerImpl", @"activeIdentity",
+                              (IMP)YTKACENoteActiveIdentity, &OriginalActiveIdentity);
     YTKACEInstallInstanceHook(@"SSOAuthorizationImpl", @"authorizeRequest:completionHandler:",
                               (IMP)YTKACEAuthorizeCompletion, &OriginalAuthorizeCompletion);
     YTKACEInstallInstanceHook(@"SSOAuthorizationImpl", @"authorizeRequest:callback:",

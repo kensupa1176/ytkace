@@ -73,8 +73,22 @@ static double YTKACEShortsRate(void) {
     return YTKACERateIsUsable(rate) ? rate : 0.0;
 }
 
-static BOOL YTKACESourceUsesShortsRate(id source) {
-    return YTKACEShortsRate() > 0.0 && source != nil && YTKACEPlayerIsShorts(source);
+static BOOL YTKACESourceIsShorts(id source) {
+    // A Short loaded ahead of time isn't on a screen to tell it by yet.
+    return source != nil && ([YTKACEPlayerPurpose(source) containsString:@".reel."] ||
+                             YTKACEPlayerIsShorts(source));
+}
+
+static id YTKACESpeedValue(id object, NSString *name) {
+    SEL selector = NSSelectorFromString(name);
+    return [object respondsToSelector:selector] ? ((id (*)(id, SEL))objc_msgSend)(object, selector) : nil;
+}
+
+// An ad plays at its own speed and takes no other.
+static BOOL YTKACESourceHasFixedRate(id source) {
+    id video = YTKACESpeedValue(source, @"activeVideo");
+    SEL changes = NSSelectorFromString(@"supportsChangingPlaybackRate");
+    return [video respondsToSelector:changes] && !((BOOL (*)(id, SEL))objc_msgSend)(video, changes);
 }
 
 double YTKACEStartPlaybackRate(void) {
@@ -197,7 +211,10 @@ static void YTKACESetSpeedTitle(UIButton *button, NSString *title) {
 @property(nonatomic, weak) UIView *overlay;
 @property(nonatomic, weak) UIButton *valueButton;
 @property(nonatomic, weak) id rateSource;
+// The last video and the last Short given their start speed. Kept apart, so
+// that a video isn't taken for a new one when coming back to it from Shorts.
 @property(nonatomic, copy) NSString *primedVideo;
+@property(nonatomic, copy) NSString *primedShort;
 @property(nonatomic, assign) double observedRate;
 @property(nonatomic, readonly) double currentRate;
 - (void)decrease;
@@ -206,6 +223,7 @@ static void YTKACESetSpeedTitle(UIButton *button, NSString *title) {
 - (void)valueTapped:(UIButton *)sender;
 - (void)valueHeld:(UILongPressGestureRecognizer *)recognizer;
 - (BOOL)openSpeedMenuFrom:(UIButton *)sender;
+- (void)videoActivated:(id)player;
 @end
 
 @implementation YTKACESpeedCoordinator
@@ -241,7 +259,7 @@ static void YTKACESetSpeedTitle(UIButton *button, NSString *title) {
     if (object == nil || depth > 2) {
         return 0.0;
     }
-    for (NSString *name in @[@"playbackRate", @"currentPlaybackRate", @"rate"]) {
+    for (NSString *name in @[@"playbackRate", @"currentPlaybackRate", @"rate", @"activeRate"]) {
         SEL selector = NSSelectorFromString(name);
         NSMethodSignature *signature = [object methodSignatureForSelector:selector];
         if (![object respondsToSelector:selector] || signature == nil) {
@@ -265,8 +283,9 @@ static void YTKACESetSpeedTitle(UIButton *button, NSString *title) {
             return rate;
         }
     }
-    for (NSString *name in @[@"eventsDelegate", @"playbackController",
-                              @"playerController", @"player"]) {
+    // The first is how YouTube's own player tells it, a Short's included.
+    for (NSString *name in @[@"activePlaybackRateModel", @"eventsDelegate",
+                              @"playbackController", @"playerController", @"player"]) {
         SEL selector = NSSelectorFromString(name);
         if (![object respondsToSelector:selector]) {
             continue;
@@ -300,16 +319,27 @@ static void YTKACESetSpeedTitle(UIButton *button, NSString *title) {
 - (BOOL)primeStartRateForSource:(id)source {
     NSString *identifier = [self identifierForSource:source];
     if (identifier.length == 0) return NO;
-    if ([self.primedVideo isEqualToString:identifier]) return NO;
-    self.primedVideo = identifier;
+    const BOOL shorts = YTKACESourceIsShorts(source);
+    if ([(shorts ? self.primedShort : self.primedVideo) isEqualToString:identifier]) return NO;
+    if (shorts) {
+        self.primedShort = identifier;
+    } else {
+        self.primedVideo = identifier;
+    }
 
-    const double target = YTKACESourceUsesShortsRate(source)
-        ? YTKACEShortsRate() : YTKACEStartPlaybackRate();
+    double target = shorts ? YTKACEShortsRate() : 0.0;
+    if (target <= 0.0) {
+        // YouTube carries the speed over to the next video by itself.
+        if (YTKACEConfiguredStartRate() == YTKACERateFollowApp) return NO;
+        target = YTKACEStartPlaybackRate();
+    }
     if (!YTKACERateIsUsable(target)) return NO;
     const double playing = [self rateFromObject:source depth:0];
     if (fabs(playing - target) < 0.01) return NO;
 
-    [self setRate:target];
+    // To this very player: the overlay for a new video isn't laid out yet.
+    if (![self applyRate:target toObject:source depth:0]) return NO;
+    [self rateDidChangeTo:target onShorts:shorts];
     return YES;
 }
 
@@ -322,6 +352,7 @@ static void YTKACESetSpeedTitle(UIButton *button, NSString *title) {
         return;
     }
     self.primedVideo = nil;
+    self.primedShort = nil;
     id source = self.rateSource;
     if ([self rateFromObject:source depth:0] >= 0.25) {
         [self primeStartRateForSource:source];
@@ -329,6 +360,11 @@ static void YTKACESetSpeedTitle(UIButton *button, NSString *title) {
 }
 
 - (void)playbackTimeChanged:(NSNotification *)notification {
+    // The feed's previews and voice replies aren't what the speed is for.
+    if (!YTKACEPlayerIsWatched(notification.object) ||
+        YTKACESourceHasFixedRate(notification.object)) {
+        return;
+    }
     self.rateSource = notification.object;
     if ([self primeStartRateForSource:notification.object]) {
         return;
@@ -343,8 +379,24 @@ static void YTKACESetSpeedTitle(UIButton *button, NSString *title) {
     if (rate < 0.25 || rate > 5.0) {
         return;
     }
+    [self rateDidChangeTo:rate onShorts:YTKACESourceIsShorts(notification.object)];
+}
+
+// Ahead of the first sound, so that none has to be made again for the start speed.
+- (void)videoActivated:(id)player {
+    if (YTKACESourceHasFixedRate(player)) return;
+    self.rateSource = player;
+    if ([self primeStartRateForSource:player]) return;
+    // The buttons count from it, before the first time update or while paused.
+    const double rate = [self rateFromObject:player depth:0];
+    if (!YTKACERateIsUsable(rate)) return;
     self.observedRate = rate;
-    if (!YTKACESourceUsesShortsRate(notification.object)) {
+    YTKACESetSpeedTitle(self.valueButton, YTKACESpeedText(rate));
+}
+
+- (void)rateDidChangeTo:(double)rate onShorts:(BOOL)shorts {
+    self.observedRate = rate;
+    if (!shorts) {
         [NSUserDefaults.standardUserDefaults setFloat:(float)rate
                                                forKey:YTKACELastRateKey];
     }
@@ -421,15 +473,12 @@ static void YTKACESetSpeedTitle(UIButton *button, NSString *title) {
 
 - (void)setRate:(double)rate {
     rate = MIN(5.0, MAX(0.25, rate));
-    if (![self applyRate:rate toObject:self.eventsDelegate depth:0]) {
+    // Behind a Short, the overlay is that of the video left there.
+    const BOOL shorts = YTKACESourceIsShorts(self.rateSource);
+    if (shorts || ![self applyRate:rate toObject:self.eventsDelegate depth:0]) {
         [self applyRate:rate toObject:self.rateSource depth:0];
     }
-    if (!YTKACESourceUsesShortsRate(self.rateSource)) {
-        [NSUserDefaults.standardUserDefaults setFloat:(float)rate
-                                               forKey:YTKACELastRateKey];
-    }
-    self.observedRate = rate;
-    YTKACESetSpeedTitle(self.valueButton, YTKACESpeedText(rate));
+    [self rateDidChangeTo:rate onShorts:shorts];
 }
 
 - (void)decrease {
@@ -479,7 +528,30 @@ double YTKACECurrentPlaybackRate(void) {
     return [YTKACESpeedCoordinator sharedCoordinator].currentRate;
 }
 
+BOOL YTKACESpeedStartsAtLast(void) {
+    return YTKACEMasterEnabled() && YTKACEConfiguredStartRate() == YTKACERateReuseLast;
+}
+
+void YTKACESpeedVideoActivated(id player) {
+    if (YTKACEMasterEnabled()) [[YTKACESpeedCoordinator sharedCoordinator] videoActivated:player];
+}
+
 id YTKACESponsorActiveController(void);
+BOOL YTKACEPitchSkipsPlayer(id player);
+
+// Straight from the player: a speed picked in YouTube's own menu only gets to
+// the coordinator while one of the features that watch the time is on.
+static double YTKACEPlayerRate(void) {
+    return [[YTKACESpeedCoordinator sharedCoordinator]
+        rateFromObject:YTKACESponsorActiveController() depth:0];
+}
+
+// What the video is playing at; 1 for a Short, or with nothing open.
+double YTKACEActivePlaybackRate(void) {
+    if (YTKACEPitchSkipsPlayer(YTKACESponsorActiveController())) return 1.0;
+    const double rate = YTKACEPlayerRate();
+    return YTKACERateIsUsable(rate) ? rate : 1.0;
+}
 
 // For controls outside the player, like the Live Activity.
 void YTKACESetYouTubePlaybackRate(double rate) {
@@ -603,6 +675,8 @@ static IMP OriginalSpeedmasterActivated;
 static IMP OriginalSpeedmasterLongPress;
 
 static double YTKACEHoldPreviousRate;
+// What the player was at as the hold began, before YouTube doubled it.
+static double YTKACEHoldLeftRate;
 static BOOL YTKACEHoldOverrideActive;
 static BOOL YTKACEHoldPillActive;
 
@@ -629,7 +703,8 @@ static void YTKACEApplyHoldRate(NSString *source) {
     (void)source;
     if (!on || stored < 0.25 || stored > 5.0) return;
     if (!YTKACEHoldOverrideActive) {
-        const double base = [YTKACESpeedCoordinator sharedCoordinator].currentRate;
+        const double base = YTKACERateIsUsable(YTKACEHoldLeftRate) ? YTKACEHoldLeftRate
+            : [YTKACESpeedCoordinator sharedCoordinator].currentRate;
         YTKACEHoldPreviousRate =
             (base >= 0.25 && base <= 5.0) ? base : 1.0;
         YTKACEHoldOverrideActive = YES;
@@ -700,7 +775,10 @@ static void YTKACESpeedmasterActivated(id receiver, SEL selector, BOOL active) {
 
 static void YTKACESpeedmasterLongPress(id receiver, SEL selector,
                                        UILongPressGestureRecognizer *recognizer) {
-    if (recognizer.state == UIGestureRecognizerStateBegan) YTKACEHoldPillActive = YES;
+    if (recognizer.state == UIGestureRecognizerStateBegan) {
+        YTKACEHoldPillActive = YES;
+        YTKACEHoldLeftRate = YTKACEPlayerRate();
+    }
     if (OriginalSpeedmasterLongPress != NULL) {
         ((void (*)(id, SEL, id))OriginalSpeedmasterLongPress)(receiver, selector,
                                                               recognizer);
@@ -718,6 +796,7 @@ static void YTKACESpeedmasterLongPress(id receiver, SEL selector,
         recognizer.state == UIGestureRecognizerStateCancelled ||
         recognizer.state == UIGestureRecognizerStateFailed) {
         YTKACEHoldPillActive = NO;
+        YTKACEHoldLeftRate = 0.0;
         YTKACERestoreHoldRate();
     }
 }
@@ -846,11 +925,6 @@ static id YTKACEVarispeedInit(id receiver, SEL selector) {
     }
     if (options.count != 0) [controller setValue:[options copy] forKey:@"_options"];
     return controller;
-}
-
-static id YTKACESpeedValue(id object, NSString *name) {
-    SEL selector = NSSelectorFromString(name);
-    return [object respondsToSelector:selector] ? ((id (*)(id, SEL))objc_msgSend)(object, selector) : nil;
 }
 
 void YTKACERouteSpeedMenuItem(id renderers, id actions, UIView *view, id responder) {

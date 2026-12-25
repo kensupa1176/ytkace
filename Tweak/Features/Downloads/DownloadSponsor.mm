@@ -54,6 +54,14 @@ static void YTKACEWriteSponsorRecord(NSURL *fileURL, NSString *videoID,
     });
 }
 
+void YTKACECopyDownloadInfo(NSURL *source, NSURL *destination) {
+    NSDictionary *record = YTKACEReadSponsorRecord(source);
+    const char *path = destination.fileSystemRepresentation;
+    if (record == nil || path == NULL) return;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:record options:0 error:nil];
+    if (data.length != 0) setxattr(path, YTKACESponsorAttribute, data.bytes, data.length, 0, 0);
+}
+
 static NSArray *YTKACEValidSegments(id value) {
     if (![value isKindOfClass:NSArray.class]) return @[];
     NSMutableArray *segments = [NSMutableArray array];

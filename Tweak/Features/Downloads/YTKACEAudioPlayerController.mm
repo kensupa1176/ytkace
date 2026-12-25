@@ -823,7 +823,7 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
         ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
     self.repeatCaption.text = self.session.repeatEnabled
         ? YTKACELocalized(@"Repeat On") : YTKACELocalized(@"Repeat");
-    self.speedDetail.text = [NSString stringWithFormat:@"· %.2gx",
+    self.speedDetail.text = [NSString stringWithFormat:@"· %gx",
         self.session.playbackRate];
     self.pitchDetail.text = [NSString stringWithFormat:@"· %@",
         YTKACEPitchLabel(self.session.pitch)];
@@ -1096,7 +1096,7 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
     NSUInteger selected = 0;
     for (NSUInteger index = 0; index < speeds.count; index++) {
         NSNumber *speed = speeds[index];
-        [titles addObject:[NSString stringWithFormat:@"%.2gx", speed.floatValue]];
+        [titles addObject:[NSString stringWithFormat:@"%gx", speed.floatValue]];
         if (fabs(speed.floatValue - self.session.playbackRate) < 0.01) {
             selected = index;
         }

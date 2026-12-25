@@ -19,6 +19,7 @@ NS_ASSUME_NONNULL_BEGIN
 // was downloaded, so the additions land in that folder and keep the order
 // the library sorts by. `savesToPhotos` and `sharesFile` say where a
 // finished file goes; an addition to a folder in the library is neither.
+// While another playlist is downloading, they wait for it to end.
 // Safe to call from any queue (it moves to the main one by itself).
 FOUNDATION_EXPORT void YTKACERunPlaylistAdditions(NSArray<NSDictionary *> *items,
                                                   NSString *folder,
@@ -28,11 +29,17 @@ FOUNDATION_EXPORT void YTKACERunPlaylistAdditions(NSArray<NSDictionary *> *items
                                                   BOOL savesToPhotos,
                                                   BOOL sharesFile);
 
-// Tells the person what the once-a-day check found, quietly and only once:
-// a single playlist comes up as a dialog that opens what was found, several
-// as a notice with the count. Nothing is fetched until the person asks for
-// it. Each playlist's `pendingIDs` is what it found.
+// Whether the playlist held in that folder (its name on disk) is being
+// downloaded, or waiting for its turn.
+FOUNDATION_EXPORT BOOL YTKACEPlaylistIsDownloading(NSString *folder, NSString *category);
+
+// Tells the person what the once-a-day check found, as a dialog: for a single
+// playlist it opens what was found, for several the list of downloaded
+// playlists. Nothing is fetched until the person asks for it. `playlists` are
+// the ones with videos nobody was told of, and `videos` is how many of those
+// there are: what was left for later, failed or was stopped shows on the
+// folder, and isn't told of every day.
 FOUNDATION_EXPORT void YTKACEAnnouncePlaylistAdditions(
-    NSArray<YTKACESyncedPlaylist *> *playlists);
+    NSArray<YTKACESyncedPlaylist *> *playlists, NSUInteger videos);
 
 NS_ASSUME_NONNULL_END

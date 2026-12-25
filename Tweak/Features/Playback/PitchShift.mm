@@ -55,6 +55,7 @@ id YTKACESponsorActiveController(void);
 double YTKACECurrentPlaybackRate(void);
 BOOL YTKACEHoldSpeedActive(void);
 BOOL YTKACEPlayerIsShorts(id player);
+void YTKACEDownloadedFileEffects(NSURL *file, BOOL *equalizer, BOOL *reverb);
 
 namespace {
 
@@ -523,6 +524,11 @@ struct RendererStream {
     bool speedSettled = false;
     // Moves with every change of speed, so only the last in a row is acted on.
     std::atomic<uint32_t> speedChanges{0};
+    // Set by a change of speed, and cleared once there has been none for a moment.
+    bool speedMoving = false;
+    // The speed keeps changing: audio is made to allow for none, which is right
+    // at any of them, until it stops.
+    bool unsharedUntilStill = false;
 
     bool loggedDecodeError = false;
     bool loggedUnderrun = false;
@@ -967,18 +973,6 @@ bool YTKACEPitchUnitFailed(RendererStream &stream) {
     return true;
 }
 
-// How far playing at `speed` moves the sound on its own, in semitones.
-double YTKACEPitchOfSpeed(double speed) {
-    return speed > 0.0 ? 12.0 * std::log2(speed) : 0.0;
-}
-
-// What the pitch unit still has to do once the speed has done its part. Nobody
-// hears a twentieth of a semitone, so that little isn't worth a pass.
-double YTKACEPitchLeftAtSpeed(double semitones, double sharedSpeed) {
-    const double left = semitones - YTKACEPitchOfSpeed(sharedSpeed);
-    return std::fabs(left) < 0.05 ? 0.0 : left;
-}
-
 // YES: YTKACE took the buffer, and `*output` (+1, may be NULL while the unit
 // fills) goes to the renderer in its place. NO: enqueue the original.
 bool YTKACEPitchProcessBuffer(RendererStream &stream, CMSampleBufferRef buffer, double semitones,
@@ -1179,6 +1173,12 @@ void YTKACEPitchResetStream(RendererStream &stream) {
 
 struct TapShared {
     std::atomic<double> semitones{0.0};
+    // Moves when the speed takes on another share of the pitch: what the unit
+    // still holds was made for the old one.
+    std::atomic<uint32_t> restarts{0};
+    // A download saved with these has them in its sound already.
+    std::atomic<bool> hasEqualizer{false};
+    std::atomic<bool> hasReverb{false};
 };
 
 struct TapStorage {
@@ -1197,6 +1197,7 @@ struct TapStorage {
     // Whether this run goes through the pitch unit; switching adds or drops
     // the cushion, so the run starts over.
     bool usingPitch = false;
+    uint32_t restartsSeen = 0;
 };
 
 void YTKACEPitchTapInit(MTAudioProcessingTapRef tap, void *clientInfo, void **tapStorageOut) {
@@ -1295,6 +1296,12 @@ void YTKACEPitchTapProcess(MTAudioProcessingTapRef tap,
     } else {
         storage->lastEnd = kCMTimeInvalid;
     }
+    // Read ahead of the amount it announces.
+    const uint32_t restarts = storage->shared->restarts.load(std::memory_order_acquire);
+    if (restarts != storage->restartsSeen) {
+        storage->restartsSeen = restarts;
+        restart = true;
+    }
 
     // One copy a buffer, as on YouTube's side.
     YTKACEEffectSettings settings = YTKACECurrentEffectSettings();
@@ -1303,6 +1310,8 @@ void YTKACEPitchTapProcess(MTAudioProcessingTapRef tap,
     // nothing the guard is for. Clearing it keeps the guard on its own from
     // running the chain over every item.
     settings.safeBoost = NO;
+    if (storage->shared->hasEqualizer.load(std::memory_order_relaxed)) settings.equalizerPreset = 0;
+    if (storage->shared->hasReverb.load(std::memory_order_relaxed)) settings.reverbPreset = 0;
     const double semitones = storage->shared->semitones.load(std::memory_order_relaxed);
     // Everything here hands back as many frames as it got, so the effects need
     // no pitch unit to lean on and run with the pitch at 0 just as well.
@@ -1382,10 +1391,15 @@ void YTKACEPitchTapProcess(MTAudioProcessingTapRef tap,
 // An item's tap amount, shared with the tap's own storage so either can
 // outlive the other.
 @interface YTKACEPitchItemContext : NSObject
-// The item's speed does part of the pitch's work, so it plays at varispeed.
-@property (nonatomic, assign) BOOL sharesSpeed;
+// The speed that does part of the pitch's work, 1 when none does.
+@property (nonatomic, readonly) double sharedSpeed;
+// It does, so the item plays at varispeed.
+@property (nonatomic, readonly) BOOL sharesSpeed;
 - (void *)tapClientInfo;
-- (void)setSemitones:(double)semitones;
+// The file it plays, for the effects that are in its sound already.
+- (void)readFile:(NSURL *)file;
+// What's left for the unit at a speed that takes its share.
+- (void)setSemitones:(double)semitones sharedSpeed:(double)sharedSpeed;
 @end
 
 @implementation YTKACEPitchItemContext {
@@ -1396,16 +1410,32 @@ void YTKACEPitchTapProcess(MTAudioProcessingTapRef tap,
     self = [super init];
     if (self != nil) {
         _shared = std::make_shared<TapShared>();
+        _sharedSpeed = 1.0;
     }
     return self;
+}
+
+- (BOOL)sharesSpeed {
+    return _sharedSpeed != 1.0;
 }
 
 - (void *)tapClientInfo {
     return &_shared;
 }
 
-- (void)setSemitones:(double)semitones {
+- (void)readFile:(NSURL *)file {
+    BOOL equalizer = NO;
+    BOOL reverb = NO;
+    YTKACEDownloadedFileEffects(file, &equalizer, &reverb);
+    _shared->hasEqualizer.store(equalizer, std::memory_order_relaxed);
+    _shared->hasReverb.store(reverb, std::memory_order_relaxed);
+}
+
+- (void)setSemitones:(double)semitones sharedSpeed:(double)sharedSpeed {
     _shared->semitones.store(semitones, std::memory_order_relaxed);
+    if (std::fabs(sharedSpeed - _sharedSpeed) < 0.001) return;
+    _sharedSpeed = sharedSpeed;
+    _shared->restarts.fetch_add(1, std::memory_order_release);
 }
 
 @end
@@ -1511,6 +1541,16 @@ NSArray<NSNumber *> *YTKACEPitchPresets(void) {
     return @[@-12, @-7, @-5, @-4, @-3, @-2, @-1, @0, @1, @2, @3, @4, @5, @7, @12];
 }
 
+double YTKACEPitchOfSpeed(double speed) {
+    return speed > 0.0 ? 12.0 * std::log2(speed) : 0.0;
+}
+
+double YTKACEPitchLeftAtSpeed(double semitones, double sharedSpeed) {
+    const double left = semitones - YTKACEPitchOfSpeed(sharedSpeed);
+    // Nobody hears a twentieth of a semitone, so that little isn't worth a pass.
+    return std::fabs(left) < 0.05 ? 0.0 : left;
+}
+
 double YTKACEPitchSharedSpeed(double semitones, double speed) {
     const double shift = YTKACEPitchOfSpeed(speed);
     if (!std::isfinite(shift) || std::fabs(shift) < 0.2 || std::fabs(semitones) < 0.05) return 1.0;
@@ -1571,6 +1611,13 @@ BOOL YTKACEPitchSkipsPlayer(id player) {
             ([name containsString:@".reel."] || [name containsString:@".creation."])) {
             return YES;
         }
+    }
+    // A Short playing inside a feed: YouTube tells it by the controls it gets.
+    id factory = YTKACEPitchIvar(YTKACEPitchIvar(player, "_overlayManager"), "_playerOverlayFactory");
+    SEL shortsSelector = NSSelectorFromString(@"isShortsPlayback");
+    if ([factory respondsToSelector:shortsSelector] &&
+        ((BOOL (*)(id, SEL))objc_msgSend)(factory, shortsSelector)) {
+        return YES;
     }
     return NSThread.isMainThread && YTKACEPlayerIsShorts(player);
 }
@@ -1662,7 +1709,10 @@ static YTKACEPitchStreamState *YTKACEPitchStateOf(id renderer) {
 // The speed to make a renderer's audio for, with its stream's lock held. 1 when
 // the track's speed can't be watched, since it could then change unnoticed.
 static double YTKACEPitchWantedSpeed(const RendererStream &stream, double semitones) {
-    if (OriginalTrackSetRate == NULL || YTKACEFollowsSpeedApplied.load()) return 1.0;
+    if (OriginalTrackSetRate == NULL || YTKACEFollowsSpeedApplied.load() ||
+        stream.unsharedUntilStill) {
+        return 1.0;
+    }
     return YTKACEPitchSharedSpeed(semitones, stream.speed);
 }
 
@@ -1714,9 +1764,25 @@ static BOOL YTKACEPitchDropOldSpeed(RendererStream &stream) {
     return YES;
 }
 
-// Queues the audio again once the speed has been still for a moment. Holding for
-// speed is waited out: letting go brings back the speed the audio was made for,
-// and then nothing has to be made again.
+// With the stream's lock held, right after its speed changed. Queued audio that
+// allows for the old speed is off by the difference at the new one, so it's made
+// again at once: for the new speed the first time, and for none when more changes
+// follow, so a run of them doesn't seek for each. Audio that allows for no speed
+// is right at any, and waits for the speed to settle. YES to queue it again.
+static BOOL YTKACEPitchLeaveOldSpeed(RendererStream &stream) {
+    const bool moving = stream.speedMoving;
+    stream.speedMoving = true;
+    if (!stream.speedSettled || stream.sharedSpeed == 1.0) return NO;
+    const double semitones = YTKACEYouTubePitchAmount.load();
+    if (std::fabs(stream.sharedSpeed - YTKACEPitchWantedSpeed(stream, semitones)) < 0.001) return NO;
+    if (moving) stream.unsharedUntilStill = true;
+    stream.speedSettled = false;
+    return YES;
+}
+
+// Once the speed has been still for a moment, queues the audio again if the
+// speed could take on more of the pitch than it does. Holding for speed is
+// waited out: letting go brings back the speed there was before.
 static void YTKACEPitchCheckSpeedSoon(AVSampleBufferAudioRenderer *renderer, uint32_t change) {
     __weak AVSampleBufferAudioRenderer *weakRenderer = renderer;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
@@ -1724,6 +1790,11 @@ static void YTKACEPitchCheckSpeedSoon(AVSampleBufferAudioRenderer *renderer, uin
         AVSampleBufferAudioRenderer *current = weakRenderer;
         YTKACEPitchStreamState *state = YTKACEPitchStateOf(current);
         if (state == nil || state.stream->speedChanges.load() != change) return;
+        {
+            UnfairLockGuard guard(&state.stream->lock);
+            state.stream->speedMoving = false;
+            state.stream->unsharedUntilStill = false;
+        }
         if (YTKACEHoldSpeedActive()) {
             YTKACEPitchCheckSpeedSoon(current, change);
             return;
@@ -1865,7 +1936,8 @@ void YTKACEApplyPitchToPlayerItemAtSpeed(AVPlayerItem *item, double semitones, d
     // an item needs one even with the pitch at 0; with everything off no item
     // is tapped and the sound takes the path it always did.
     const BOOL wantsEffects = YTKACEEffectsActive();
-    // Tracked even when left alone, so switching follows speed on reaches it.
+    // Tracked even when left alone, so switching follows speed or an effect on
+    // reaches it.
     YTKACEPitchTrack(YTKACEPitchItems(), item);
     YTKACEPitchItemContext *context = nil;
     BOOL attach = NO;
@@ -1875,6 +1947,8 @@ void YTKACEApplyPitchToPlayerItemAtSpeed(AVPlayerItem *item, double semitones, d
         // its amount changes.
         if (context == nil && (std::fabs(amount) >= 0.001 || wantsEffects)) {
             context = [YTKACEPitchItemContext new];
+            AVAsset *asset = item.asset;
+            if ([asset isKindOfClass:AVURLAsset.class]) [context readFile:((AVURLAsset *)asset).URL];
             objc_setAssociatedObject(item, YTKACEPitchItemKey, context, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             attach = YES;
         }
@@ -1882,10 +1956,9 @@ void YTKACEApplyPitchToPlayerItemAtSpeed(AVPlayerItem *item, double semitones, d
     // Never given a pitch and not following speed: the item plays as it
     // always did, its algorithm untouched.
     if (context == nil && !follows) return;
-    context.sharesSpeed = shared != 1.0;
-    YTKACEPitchSetItemAlgorithm(item, follows || context.sharesSpeed);
+    YTKACEPitchSetItemAlgorithm(item, follows || (context != nil && shared != 1.0));
     if (context == nil) return;
-    [context setSemitones:YTKACEPitchLeftAtSpeed(amount, shared)];
+    [context setSemitones:YTKACEPitchLeftAtSpeed(amount, shared) sharedSpeed:shared];
     if (attach) YTKACEPitchAttachTap(item, context);
 }
 
@@ -1951,6 +2024,7 @@ static void YTKACEPitchTrackSetRate(id self, SEL _cmd, float rate) {
     AVSampleBufferAudioRenderer *renderer = YTKACEPitchRendererOfTrack(self);
     YTKACEPitchStreamState *state = YTKACEPitchStateOf(renderer);
     BOOL changed = NO;
+    BOOL again = NO;
     if (state != nil && !YTKACEPitchIsForShorts(renderer)) {
         RendererStream &stream = *state.stream;
         {
@@ -1958,10 +2032,16 @@ static void YTKACEPitchTrackSetRate(id self, SEL _cmd, float rate) {
             const double speed = rate > 0.0f ? (double)rate : 1.0;
             changed = std::fabs(stream.speed - speed) > 0.0005;
             stream.speed = speed;
+            if (changed) again = YTKACEPitchLeaveOldSpeed(stream);
         }
         if (changed) YTKACEPitchChooseAlgorithm(renderer, stream);
     }
     if (OriginalTrackSetRate != NULL) ((void (*)(id, SEL, float))OriginalTrackSetRate)(self, _cmd, rate);
+    if (again) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!YTKACEPitchSkipsPlayer(YTKACESponsorActiveController())) YTKACEPitchRequeueYouTubeAudio();
+        });
+    }
     if (changed) YTKACEPitchCheckSpeedSoon(renderer, state.stream->speedChanges.fetch_add(1) + 1);
 }
 
@@ -2076,6 +2156,11 @@ void YTKACEInstallPitchHooks(void) {
                 const YTKACEEffectSettings settings = YTKACECurrentEffectSettings();
                 if (!YTKACEEffectSettingsDiffer(settings, YTKACEPitchQueuedEffects)) return;
                 YTKACEPitchQueuedEffects = settings;
+                // Items at the original pitch have done without a tap so far.
+                for (AVPlayerItem *item in YTKACEPitchTracked(YTKACEPitchItems())) {
+                    if (objc_getAssociatedObject(item, YTKACEPitchItemKey) != nil) continue;
+                    YTKACEApplyPitchToPlayerItem(item, 0.0);
+                }
                 YTKACEPitchScheduleRequeue();
             });
         }];

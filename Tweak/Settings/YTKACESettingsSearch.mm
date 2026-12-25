@@ -36,6 +36,8 @@ static NSArray<NSDictionary *> *YTKACESearchIndex(void) {
                     @"header": header,
                     @"title": title,
                     @"subtitle": subtitle,
+                    @"keywords": [item[@"keywords"] isKindOfClass:NSString.class]
+                        ? item[@"keywords"] : @"",
                     @"section": @(section),
                     @"row": @(row)
                 }];
@@ -54,6 +56,7 @@ static NSInteger YTKACEMatchScore(NSDictionary *record, NSString *query) {
     if (inEnglish.location == 0) return 1;
     if (inEnglish.location != NSNotFound) return 2;
     if ([record[@"subtitle"] rangeOfString:query options:options].location != NSNotFound) return 2;
+    if ([record[@"keywords"] rangeOfString:query options:options].location != NSNotFound) return 2;
     if ([record[@"header"] rangeOfString:query options:options].location != NSNotFound ||
         [record[@"pageTitle"] rangeOfString:query options:options].location != NSNotFound) return 3;
     return NSNotFound;

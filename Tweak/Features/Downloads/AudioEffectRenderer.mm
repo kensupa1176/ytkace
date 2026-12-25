@@ -2,6 +2,7 @@
 #import "DownloadLog.h"
 
 #import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <stddef.h>
 #import <string.h>
 #import <unistd.h>
@@ -186,6 +187,9 @@ static NSError *YTKACEFeedEffectPlayer(AVAudioFile *reader, AVAudioPlayerNode *p
     NSError *readError = nil;
     if (![reader readIntoBuffer:buffer frameCount:YTKACEEffectReadChunk error:&readError]) {
         *finished = YES;
+        // The end can come back as a failure instead of as nothing read.
+        if (readError == nil || readError.code == kAudioFileEndOfFileError ||
+            reader.framePosition >= reader.length) return nil;
         return YTKACEAudioEffectError(12, @"Read audio", readError);
     }
     const AVAudioFrameCount read = buffer.frameLength;

@@ -696,6 +696,24 @@ static NSString *YTKACEMP4LanguageCode(NSString *language) {
     });
 }
 
++ (NSTimeInterval)hiddenStartOfVideoURL:(NSURL *)videoURL {
+    AVFormatContext *context = NULL;
+    AVPacket *packet = av_packet_alloc();
+    int index = -1;
+    int64_t first = AV_NOPTS_VALUE;
+    // What the edit list hides is read all the same, at times before zero.
+    if (packet != NULL &&
+        YTKACEOpenInput(videoURL, AVMEDIA_TYPE_VIDEO, &context, &index) >= 0 &&
+        YTKACEReadPacket(context, index, packet) >= 0) {
+        first = YTKACEPacketMicroseconds(packet->pts, context->streams[index]);
+        av_packet_unref(packet);
+    }
+    av_packet_free(&packet);
+    avformat_close_input(&context);
+    return first != AV_NOPTS_VALUE && first < 0
+        ? (NSTimeInterval)-first / (NSTimeInterval)AV_TIME_BASE : 0.0;
+}
+
 + (void)normalizeMediaURL:(NSURL *)mediaURL
                 outputURL:(NSURL *)outputURL
                completion:(YTKACEFFmpegCompletion)completion {
@@ -1034,6 +1052,12 @@ static BOOL YTKACEPatchTextSampleDescription(NSURL *URL,
             NSFileManager *manager = NSFileManager.defaultManager;
             copyfile(mediaURL.fileSystemRepresentation, temporary.fileSystemRepresentation,
                      NULL, COPYFILE_XATTR);
+            // The library sorts by it, and a playlist's own order rests on it.
+            NSDate *modified = [manager attributesOfItemAtPath:mediaURL.path error:nil].fileModificationDate;
+            if (modified != nil) {
+                [manager setAttributes:@{NSFileModificationDate: modified}
+                          ofItemAtPath:temporary.path error:nil];
+            }
             NSURL *backup = [mediaURL.URLByDeletingLastPathComponent
                 URLByAppendingPathComponent:[@"." stringByAppendingString:
                     NSUUID.UUID.UUIDString]];

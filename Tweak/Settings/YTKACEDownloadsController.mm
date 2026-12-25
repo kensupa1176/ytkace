@@ -11,6 +11,7 @@
 #import "../UI/OverlayButtonHost.h"
 #import "../Features/Downloads/YTKACEDownloadPlayerController.h"
 #import "../Features/Downloads/YTKACEAudioPlayerController.h"
+#import "../Features/Downloads/GlobalDownloadMiniPlayer.h"
 #import "../Features/Downloads/MediaArtwork.h"
 #import "../Features/Downloads/DownloadSponsor.h"
 #import "../Features/Downloads/DownloadProgressView.h"
@@ -129,6 +130,8 @@ static void YTKACESaveVideoToPhotos(NSURL *url) {
 @property(nonatomic, strong) UILabel *durationLabel;
 @property(nonatomic, strong) UILabel *nameLabel;
 @property(nonatomic, strong) UILabel *metadataLabel;
+// Opens the menu that holding the card opens.
+@property(nonatomic, strong) UIButton *moreButton;
 @property(nonatomic, copy) NSString *representedPath;
 @property(nonatomic, assign) NSInteger layoutMode;
 @property(nonatomic, strong) UIView *progressTrack;
@@ -144,6 +147,7 @@ static void YTKACESaveVideoToPhotos(NSURL *url) {
         YTKACEInterfaceSurfaceColor(self.traitCollection);
     self.placeholderView.tintColor = UIColor.tertiaryLabelColor;
     self.nameLabel.textColor = UIColor.labelColor;
+    self.moreButton.tintColor = UIColor.secondaryLabelColor;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -169,6 +173,10 @@ static void YTKACESaveVideoToPhotos(NSURL *url) {
     self.metadataLabel = [UILabel new];
     self.metadataLabel.font = [UIFont systemFontOfSize:12.0];
     self.metadataLabel.textColor = UIColor.secondaryLabelColor;
+    self.moreButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.moreButton setImage:[YTKACEYouTubeImage(@[@"ic_more_vert", @"more_vert"], @"ellipsis")
+        imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate] forState:UIControlStateNormal];
+    self.moreButton.accessibilityLabel = YTKACELocalized(@"More Actions");
     [self.contentView addSubview:self.cardView];
     [self.cardView addSubview:self.thumbnailView];
     [self.thumbnailView addSubview:self.placeholderView];
@@ -186,6 +194,7 @@ static void YTKACESaveVideoToPhotos(NSURL *url) {
     [self.cardView addSubview:self.durationLabel];
     [self.cardView addSubview:self.nameLabel];
     [self.cardView addSubview:self.metadataLabel];
+    [self.cardView addSubview:self.moreButton];
     [self applyTheme];
     return self;
 }
@@ -223,7 +232,8 @@ static void YTKACESaveVideoToPhotos(NSURL *url) {
         self.placeholderView.frame = CGRectMake((cardWidth - 92.0) * 0.5, (thumb - 92.0) * 0.5, 92.0, 92.0);
         self.resolutionLabel.frame = CGRectMake(8.0, thumb - 27.0, 42.0, 19.0);
         self.durationLabel.frame = CGRectMake(cardWidth - 52.0, thumb - 27.0, 44.0, 19.0);
-        self.nameLabel.frame = CGRectMake(2.0, thumb + 10.0, cardWidth - 4.0, 38.0);
+        self.nameLabel.frame = CGRectMake(2.0, thumb + 10.0, cardWidth - 40.0, 38.0);
+        self.moreButton.frame = CGRectMake(cardWidth - 36.0, thumb + 7.0, 36.0, 44.0);
         self.metadataLabel.frame = CGRectMake(2.0, thumb + 50.0, cardWidth - 4.0, 18.0);
         self.metadataLabel.textAlignment = NSTextAlignmentLeft;
     } else if (self.layoutMode == 1) {
@@ -236,8 +246,11 @@ static void YTKACESaveVideoToPhotos(NSURL *url) {
         self.resolutionLabel.frame = CGRectMake(6.0, cardHeight - 24.0, 42.0, 18.0);
         self.durationLabel.frame = CGRectMake(thumbWidth - 50.0, cardHeight - 24.0, 44.0, 18.0);
         CGFloat textX = thumbWidth + 12.0;
-        self.nameLabel.frame = CGRectMake(textX, 2.0, MAX(0.0, cardWidth - textX), 38.0);
-        self.metadataLabel.frame = CGRectMake(textX, 42.0, MAX(0.0, cardWidth - textX), 18.0);
+        const CGFloat textWidth = MAX(0.0, cardWidth - textX - 34.0);
+        self.nameLabel.frame = CGRectMake(textX, 2.0, textWidth, 38.0);
+        self.metadataLabel.frame = CGRectMake(textX, 42.0, textWidth, 18.0);
+        self.moreButton.frame = CGRectMake(cardWidth - 32.0, round((cardHeight - 44.0) * 0.5),
+                                           36.0, 44.0);
         self.metadataLabel.textAlignment = NSTextAlignmentLeft;
     } else {
         self.cardView.frame = CGRectInset(self.contentView.bounds, 3.0, 4.0);
@@ -247,7 +260,8 @@ static void YTKACESaveVideoToPhotos(NSURL *url) {
         self.placeholderView.frame = CGRectMake((cardWidth - 56.0) * 0.5, (thumb - 56.0) * 0.5, 56.0, 56.0);
         self.resolutionLabel.frame = CGRectMake(6.0, thumb - 24.0, 42.0, 18.0);
         self.durationLabel.frame = CGRectMake(cardWidth - 50.0, thumb - 24.0, 44.0, 18.0);
-        self.nameLabel.frame = CGRectMake(1.0, thumb + 7.0, cardWidth - 2.0, 36.0);
+        self.nameLabel.frame = CGRectMake(1.0, thumb + 7.0, cardWidth - 27.0, 36.0);
+        self.moreButton.frame = CGRectMake(cardWidth - 27.0, thumb + 3.0, 30.0, 40.0);
         self.metadataLabel.frame = CGRectMake(1.0, thumb + 44.0, cardWidth - 2.0, 17.0);
         self.metadataLabel.textAlignment = NSTextAlignmentLeft;
     }
@@ -420,10 +434,10 @@ static void YTKACESaveVideoToPhotos(NSURL *url) {
     self.dimView.backgroundColor = [UIColor colorWithWhite:0.0 alpha:failed ? 0.6 : 0.45];
     self.fillView.backgroundColor = failed ? UIColor.systemRedColor : YTKACEAccentColor();
     NSString *status = job[@"stage"];
-    if (failed) {
-        NSString *detail = job[@"detail"];
-        if (detail.length != 0) status = [NSString stringWithFormat:@"%@ · %@", status, detail];
-    } else {
+    NSString *detail = job[@"detail"];
+    if (detail.length != 0) {
+        status = [NSString stringWithFormat:@"%@ · %@", status, detail];
+    } else if (!failed) {
         int64_t done = [job[@"downloadedBytes"] longLongValue];
         int64_t total = [job[@"totalBytes"] longLongValue];
         if (done > 0 && total > 0) {
@@ -530,7 +544,7 @@ static BOOL YTKACEURLIsFolder(NSURL *url) {
 // The videos and audio directly in a playlist folder, in playlist order.
 static NSArray<NSURL *> *YTKACEFolderMedia(NSURL *folder) {
     NSSet<NSString *> *extensions = [NSSet setWithArray:@[
-        @"mp4", @"m4v", @"mov", @"m4a", @"mp3", @"aac", @"webm"
+        @"mp4", @"m4v", @"mov", @"m4a", @"mp3", @"aac", @"wav", @"flac", @"webm"
     ]];
     NSArray<NSURL *> *items = [NSFileManager.defaultManager contentsOfDirectoryAtURL:folder
         includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
@@ -542,6 +556,18 @@ static NSArray<NSURL *> *YTKACEFolderMedia(NSURL *folder) {
         return [left.lastPathComponent localizedStandardCompare:right.lastPathComponent];
     }];
     return media;
+}
+
+// Whether every file begins with a number, as a playlist's do ("007 Title.mp4").
+static BOOL YTKACEFilesAreNumbered(NSArray<NSURL *> *files) {
+    NSCharacterSet *others =
+        [NSCharacterSet characterSetWithCharactersInString:@"0123456789"].invertedSet;
+    for (NSURL *file in files) {
+        const NSRange first = [file.lastPathComponent rangeOfCharacterFromSet:others];
+        if (first.location == NSNotFound || first.location < 3 ||
+            [file.lastPathComponent characterAtIndex:first.location] != ' ') return NO;
+    }
+    return files.count != 0;
 }
 
 // A playlist folder sits in Downloads/<Video|Audio|Shorts>/, and that is
@@ -955,8 +981,7 @@ referenceSizeForHeaderInSection:(NSInteger)section {
         self.presentedViewController != nil) {
         return;
     }
-    BOOL audio = [YTKACEDownloadPlaybackSession.sharedSession.currentURL.path
-        containsString:@"/Downloads/Audio/"];
+    BOOL audio = YTKACELibraryFileIsAudio(YTKACEDownloadPlaybackSession.sharedSession.currentURL);
     UIViewController *player = audio
         ? [[YTKACEAudioPlayerController alloc]
             initWithSession:YTKACEDownloadPlaybackSession.sharedSession]
@@ -1087,7 +1112,7 @@ referenceSizeForHeaderInSection:(NSInteger)section {
             static dispatch_once_t onceToken;
             dispatch_once(&onceToken, ^{
                 extensions = [NSSet setWithArray:@[
-                    @"mp4", @"m4v", @"mov", @"m4a", @"mp3", @"aac", @"webm"
+                    @"mp4", @"m4v", @"mov", @"m4a", @"mp3", @"aac", @"wav", @"flac", @"webm"
                 ]];
             });
             return value.boolValue &&
@@ -1105,8 +1130,16 @@ referenceSizeForHeaderInSection:(NSInteger)section {
             return [left.lastPathComponent localizedStandardCompare:right.lastPathComponent];
         }];
     }
+    // "Newest first" shows a playlist in its own order, by dates made up for
+    // that. The numbers say the same, and outlast a backup.
+    const BOOL numbered = self.openFolder != nil && YTKACEFilesAreNumbered(filtered);
     NSArray<NSURL *> *sorted = [filtered sortedArrayUsingComparator:
         ^NSComparisonResult(NSURL *left, NSURL *right) {
+            if (numbered && self.sortMode < 2) {
+                const NSComparisonResult order =
+                    [left.lastPathComponent localizedStandardCompare:right.lastPathComponent];
+                return self.sortMode == 0 ? order : (NSComparisonResult)(-order);
+            }
             if (self.sortMode >= 2) {
                 NSComparisonResult result = [left.lastPathComponent
                     localizedCaseInsensitiveCompare:right.lastPathComponent];
@@ -1387,6 +1420,8 @@ minimumInteritemSpacingForSectionAtIndex:(NSInteger)section {
                                                          action:@selector(cellHeld:)];
         press.minimumPressDuration = 0.25;
         [cell addGestureRecognizer:press];
+        [cell.moreButton addTarget:self action:@selector(moreTapped:)
+                  forControlEvents:UIControlEventTouchUpInside];
     }
     if (folder) {
         NSArray<NSURL *> *media = YTKACEFolderMedia(url);
@@ -1403,11 +1438,14 @@ minimumInteritemSpacingForSectionAtIndex:(NSInteger)section {
         NSUInteger waiting = YTKACESyncedPlaylistForFolderURL(url).pendingIDs.count;
         if (waiting != 0) {
             about = [NSString stringWithFormat:@"%@ · %@", about,
-                [NSString stringWithFormat:YTKACELocalized(@"%lu new"), (unsigned long)waiting]];
+                [NSString stringWithFormat:YTKACELocalized(@"%lu to download"), (unsigned long)waiting]];
         }
         cell.metadataLabel.text = about;
         cell.thumbnailView.image = image;
         cell.placeholderView.hidden = image != nil;
+        if (image == nil && media.count != 0) {
+            [self loadCoverForFolder:url file:media.firstObject cell:cell];
+        }
         cell.resolutionLabel.text = YTKACELocalized(@"Playlist");
         cell.durationLabel.text = count;
         [cell setNeedsLayout];
@@ -1431,6 +1469,46 @@ static UIImage *YTKACEDecodedThumbnail(CGImageSourceRef source) {
     UIImage *result = [UIImage imageWithCGImage:image];
     CGImageRelease(image);
     return result;
+}
+
+// A folder shows its first file's picture. That usually sits inside the file,
+// so it's read away from the main queue, and kept.
+- (void)loadCoverForFolder:(NSURL *)folder
+                      file:(NSURL *)file
+                      cell:(YTKACEDownloadCell *)cell {
+    NSString *path = folder.path;
+    NSString *key = [@"cover:" stringByAppendingString:file.path];
+    UIImage *cached = [self.metadataCache objectForKey:key][@"image"];
+    if (cached != nil) {
+        cell.thumbnailView.image = cached;
+        cell.placeholderView.hidden = YES;
+        return;
+    }
+    if ([self.metadataLoading containsObject:key]) return;
+    [self.metadataLoading addObject:key];
+    __weak YTKACEDownloadsController *weakSelf = self;
+    [self.metadataQueue addOperationWithBlock:^{
+        UIImage *image = nil;
+        NSData *artwork = YTKACEMediaArtworkData(file);
+        if (artwork.length != 0) {
+            CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)artwork, NULL);
+            image = YTKACEDecodedThumbnail(source);
+            if (source != NULL) CFRelease(source);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            YTKACEDownloadsController *strongSelf = weakSelf;
+            if (strongSelf == nil) return;
+            [strongSelf.metadataLoading removeObject:key];
+            if (image == nil) return;
+            [strongSelf.metadataCache setObject:@{@"image": image} forKey:key];
+            for (YTKACEDownloadCell *visible in strongSelf.collectionView.visibleCells) {
+                if (![visible isKindOfClass:YTKACEDownloadCell.class] ||
+                    ![visible.representedPath isEqualToString:path]) continue;
+                visible.thumbnailView.image = image;
+                visible.placeholderView.hidden = YES;
+            }
+        });
+    }];
 }
 
 - (void)loadMetadataForURL:(NSURL *)url
@@ -1557,12 +1635,8 @@ didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
 - (void)playURLWithSystemPlayer:(NSURL *)url {
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
     AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];
-    // The system player plays the file at the library's pitch too. At the
-    // original pitch without varispeed the item is left as it always was.
-    double pitch = YTKACEStoredLibraryPitch();
-    if (fabs(pitch) >= 0.001 || YTKACEPitchFollowsSpeed()) {
-        YTKACEApplyPitchToPlayerItem(item, pitch);
-    }
+    // The system player plays the file at the library's pitch too.
+    YTKACEApplyPitchToPlayerItem(item, YTKACEStoredLibraryPitch());
     if (![NSUserDefaults.standardUserDefaults
             boolForKey:@"YTKACE.Preference.Downloads.SubtitlesHidden"]) {
         NSString *key = @"availableMediaCharacteristicsWithMediaSelectionOptions";
@@ -1599,6 +1673,23 @@ didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
     }];
 }
 
+- (void)showMenuForURL:(NSURL *)url sourceView:(UIView *)sourceView {
+    if (YTKACEURLIsFolder(url)) {
+        [self showFolderMenu:url sourceView:sourceView];
+    } else {
+        [self showItemMenuForURL:url sourceView:sourceView];
+    }
+}
+
+- (void)moreTapped:(UIButton *)button {
+    UIView *view = button;
+    while (view != nil && ![view isKindOfClass:YTKACEDownloadCell.class]) view = view.superview;
+    NSIndexPath *indexPath = view == nil ? nil
+        : [self.collectionView indexPathForCell:(YTKACEDownloadCell *)view];
+    if (indexPath == nil) return;
+    [self showMenuForURL:self.files[(NSUInteger)indexPath.item] sourceView:button];
+}
+
 - (void)cellHeld:(UILongPressGestureRecognizer *)gesture {
     if (gesture.state != UIGestureRecognizerStateBegan) {
         return;
@@ -1627,11 +1718,7 @@ didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
             cell.cardView.transform = CGAffineTransformIdentity;
             cell.cardView.alpha = 1.0;
         } completion:nil];
-        if (YTKACEURLIsFolder(url)) {
-            [self showFolderMenu:url sourceView:cell];
-        } else {
-            [self showItemMenuForURL:url sourceView:cell];
-        }
+        [self showMenuForURL:url sourceView:cell];
     }];
 }
 
@@ -1675,11 +1762,11 @@ didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
                              symbol:@"info.circle" handler:^(__unused UIAlertAction *action) {
             [self showInfoForURL:url];
         }] ?: NSNull.null,
-        // Only where the model can run at all; on iOS 15 the row isn't there.
+        // Only where the model can run at all; before iOS 17 the row isn't there.
         // One row for all five parts: listed one under the other they would
         // push everything else in this menu off the screen.
         YTKACEStemSeparationAvailable()
-            ? ([self nativeActionWithTitle:YTKACELocalized(@"Separate Audio")
+            ? ([self nativeActionWithTitle:YTKACELocalized(@"Separate Vocals and Backing")
                                      asset:@"yt_outline_music_24pt" symbol:@"waveform"
                                    handler:^(__unused UIAlertAction *action) {
                 [self showStemKindMenuForURL:url sourceView:sourceView];
@@ -1737,7 +1824,7 @@ didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
             [self showInfoForURL:url];
         })];
     if (YTKACEStemSeparationAvailable()) {
-        [menu addAction:YTKACEMenuAction(YTKACELocalized(@"Separate Audio"), @"waveform",
+        [menu addAction:YTKACEMenuAction(YTKACELocalized(@"Separate Vocals and Backing"), @"waveform",
             UIAlertActionStyleDefault, ^(__unused UIAlertAction *action) {
                 [self showStemKindMenuForURL:url sourceView:sourceView];
             })];
@@ -1775,9 +1862,10 @@ didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
     [self presentViewController:menu animated:YES completion:nil];
 }
 
-// The parts the model can write, behind the one Separate Audio row. The names
-// are the separator's, so a part is spelled the same here, in the file it
-// writes and in the download card.
+// The parts the model can write, behind the one row. The names are the
+// separator's, so a part is spelled the same here, in the file it writes and in
+// the download card. The first says what it leaves out, as the download menu
+// does: Backing alone, next to Drums and Bass, doesn't.
 - (void)showStemKindMenuForURL:(NSURL *)url sourceView:(UIView *)sourceView {
     // The two a karaoke track is made of first, then the three the backing
     // track itself is made of.
@@ -1790,14 +1878,18 @@ didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
     NSArray<NSString *> *symbols = @[
         @"music.note", @"mic", @"metronome", @"waveform", @"guitars"
     ];
-    NSString *title = YTKACELocalized(@"Separate Audio");
+    NSString *title = YTKACELocalized(@"Separate Vocals and Backing");
+    NSString *(^nameOf)(YTKACEStemKind) = ^NSString *(YTKACEStemKind kind) {
+        return kind == YTKACEStemBacking ? YTKACELocalized(@"Backing Track Only")
+            : YTKACEStemKindName(kind);
+    };
     NSMutableArray *actions = [NSMutableArray arrayWithCapacity:kinds.count];
     for (NSUInteger index = 0; index < kinds.count; index++) {
         const YTKACEStemKind kind = (YTKACEStemKind)kinds[index].integerValue;
-        id action = [self nativeActionWithTitle:YTKACEStemKindName(kind)
+        id action = [self nativeActionWithTitle:nameOf(kind)
                                           asset:@"" symbol:symbols[index]
                                         handler:^(__unused UIAlertAction *alertAction) {
-            [self beginStemSeparationForURL:url kind:kind];
+            [YTKACEDownloadCoordinator.sharedCoordinator separateStemForURL:url kind:kind];
         }];
         [actions addObject:action ?: NSNull.null];
     }
@@ -1810,9 +1902,9 @@ didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
         preferredStyle:UIAlertControllerStyleActionSheet];
     for (NSUInteger index = 0; index < kinds.count; index++) {
         const YTKACEStemKind kind = (YTKACEStemKind)kinds[index].integerValue;
-        [menu addAction:YTKACEMenuAction(YTKACEStemKindName(kind), symbols[index],
+        [menu addAction:YTKACEMenuAction(nameOf(kind), symbols[index],
             UIAlertActionStyleDefault, ^(__unused UIAlertAction *action) {
-                [self beginStemSeparationForURL:url kind:kind];
+                [YTKACEDownloadCoordinator.sharedCoordinator separateStemForURL:url kind:kind];
             })];
     }
     [menu addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Cancel")
@@ -1858,44 +1950,6 @@ didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
     if (!YTKACEShowYouTubeDialog(YTKACELocalized(@"Video Info"), details)) {
         YTKACEShowNotice(YTKACELocalized(@"Video information unavailable"));
     }
-}
-
-// Takes a song apart. The model isn't shipped with the tweak, so the first use
-// asks first: it is a download, and someone on mobile data should get to say
-// no. Everything after that (the card, its cancel, where the file lands) is
-// the coordinator's, so this looks like any other download.
-- (void)beginStemSeparationForURL:(NSURL *)url kind:(YTKACEStemKind)kind {
-    if (!YTKACEStemSeparationAvailable()) {
-        YTKACEShowNotice(YTKACELocalized(@"Separating audio needs iOS 16 or later."));
-        return;
-    }
-    dispatch_block_t start = ^{
-        [YTKACEDownloadCoordinator.sharedCoordinator separateStemForURL:url kind:kind];
-    };
-    // Nothing is asked when the data is already here, or while a separation is
-    // running: the answer wouldn't change what happens next.
-    if (YTKACEStemModelReady() ||
-        [YTKACEDownloadCoordinator.sharedCoordinator isSeparatingStem]) {
-        start();
-        return;
-    }
-    NSString *size = [NSByteCountFormatter
-        stringFromByteCount:(long long)YTKACEStemModelBytes()
-                 countStyle:NSByteCountFormatterCountStyleFile];
-    NSString *title = YTKACELocalized(@"Separate Audio");
-    NSString *message = [NSString stringWithFormat:YTKACELocalized(
-        @"Separating audio downloads %@ of processing data, once. Download it now?"), size];
-    NSString *confirm = YTKACELocalized(@"Download");
-    if (YTKACEShowYouTubeConfirmation(title, message, confirm, start)) return;
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
-        message:message preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Cancel")
-        style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:confirm
-        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-            start();
-        }]];
-    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)saveArtworkForURL:(NSURL *)url {

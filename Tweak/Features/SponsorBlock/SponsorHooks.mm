@@ -47,7 +47,8 @@ static void YTKACERefreshPlaybackTimePreferenceState(void) {
         YTKACEFeatureEnabled(YTKACESpeedKey) ||
         YTKACEFeatureEnabled(YTKACESleepTimerKey) ||
         YTKACEFeatureEnabled(@"YTKACE.Preference.Playback.LocalQueue") ||
-        YTKACEFeatureEnabled(@"YTKACE.Preference.Player.ExitFullscreenAtEnd");
+        YTKACEFeatureEnabled(@"YTKACE.Preference.Player.ExitFullscreenAtEnd") ||
+        YTKACESpeedStartsAtLast();
 }
 
 static void YTKACEPublishPlaybackTime(id receiver, double time) {
@@ -479,6 +480,8 @@ static void YTKACEEvaluateSponsorTime(id controller, double time) {
 }
 
 static __weak id YTKACELastPlayerController;
+// A preview in the feed or a voice reply, which has a sound of its own.
+static __weak id YTKACELastOtherPlayer;
 
 id YTKACESponsorActiveController(void) {
     return YTKACELastPlayerController;
@@ -520,11 +523,25 @@ void YTKACESponsorSetActiveHandle(NSString *handle) {
 }
 
 void YTKACEPauseYouTubePlayer(void) {
-    id controller = YTKACELastPlayerController;
     SEL pause = NSSelectorFromString(@"pause");
-    if ([controller respondsToSelector:pause]) {
-        ((void (*)(id, SEL))objc_msgSend)(controller, pause);
-    }
+    id watched = YTKACELastPlayerController;
+    id other = YTKACELastOtherPlayer;
+    if ([watched respondsToSelector:pause]) ((void (*)(id, SEL))objc_msgSend)(watched, pause);
+    if ([other respondsToSelector:pause]) ((void (*)(id, SEL))objc_msgSend)(other, pause);
+}
+
+NSString *YTKACEPlayerPurpose(id player) {
+    if (player == nil) return nil;
+    Ivar ivar = class_getInstanceVariable(object_getClass(player), "_playerViewControllerTraits");
+    const char *type = ivar != NULL ? ivar_getTypeEncoding(ivar) : NULL;
+    id traits = type != NULL && type[0] == '@' ? object_getIvar(player, ivar) : nil;
+    id name = YTKACEObjectMessage(traits, @"name");
+    return [name isKindOfClass:NSString.class] ? name : nil;
+}
+
+BOOL YTKACEPlayerIsWatched(id player) {
+    NSString *purpose = YTKACEPlayerPurpose(player);
+    return purpose == nil || [purpose hasSuffix:@".watch"];
 }
 
 static void YTKACEDidActivateVideo(id receiver,
@@ -540,7 +557,15 @@ static void YTKACEDidActivateVideo(id receiver,
 
     YTKACEOpenPausedVideoActivated(receiver);
     YTKACEFullscreenVideoActivated(receiver);
-    YTKACELastPlayerController = receiver;
+    // Voice replies in the comments and the feed's previews have players of
+    // their own, and the video being watched isn't activated again after them.
+    const BOOL watched = YTKACEPlayerIsWatched(receiver);
+    if (watched) {
+        YTKACELastPlayerController = receiver;
+        YTKACESpeedVideoActivated(receiver);
+    } else {
+        YTKACELastOtherPlayer = receiver;
+    }
 
     // The playing video is kept whatever SponsorBlock is set to: Download a
     // Range also asks which video the player has.
@@ -573,7 +598,8 @@ static void YTKACEDidActivateVideo(id receiver,
                              YTKACESponsorSkippedAssociation,
                              [NSMutableSet set],
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    YTKACECurrentSponsorController = receiver;
+    // The seek bar's marks are the watched video's.
+    if (watched) YTKACECurrentSponsorController = receiver;
     objc_setAssociatedObject(receiver, YTKACESponsorWhitelistedAssociation, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(receiver, YTKACESponsorHandleAssociation, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
     NSArray *whitelist = [NSUserDefaults.standardUserDefaults arrayForKey:YTKACESponsorWhitelistKey];

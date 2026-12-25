@@ -7,9 +7,12 @@
 #import "DownloadControl.h"
 #import "ClipUploader.h"
 #import "ClipRangePicker.h"
+#import "PlaylistSync.h"
 #import "FFmpegMuxer.h"
 #import "AudioEffectRenderer.h"
 #import "StemSeparator.h"
+#import "MediaArtwork.h"
+#import "YTKACEDownloadPlayerController.h"
 #import "../Playback/PitchShift.h"
 #import "../Playback/EffectsMenu.h"
 #import "SABRDownloader.h"
@@ -24,6 +27,7 @@
 #import "../../UI/Notice.h"
 
 #import <AVKit/AVKit.h>
+#import <MediaPlayer/MediaPlayer.h>
 #import <UIKit/UIKit.h>
 #import <Photos/Photos.h>
 #import <errno.h>
@@ -75,11 +79,16 @@
 @property(nonatomic, strong, nullable) NSError *sabrError;
 // Called once with how the download ended, for whatever queued it.
 @property(nonatomic, copy, nullable) YTKACEDownloadResultHandler resultHandler;
+// Started by a playlist or by resuming, one after another: nothing is asked.
+@property(nonatomic, assign) BOOL queued;
 // When it was launched, so the oldest retry entries go first.
 @property(nonatomic, assign) NSUInteger launchOrder;
 // Pitch from the download menu, {"semitones", "speed"}; nil for none. The
 // audio is rendered with it, and a video is sped up or slowed to match.
 @property(nonatomic, copy, nullable) NSDictionary *audioEffect;
+// Backing Track Only: the part of the sound that's kept, a YTKACEStemKind; nil
+// for all of it.
+@property(nonatomic, strong, nullable) NSNumber *stemKind;
 // The card's cancel was tapped. Read by the Pitch steps, which run after the
 // download task is done and so can't be cancelled through it.
 @property(atomic, assign) BOOL cancelRequested;
@@ -109,7 +118,7 @@ static BOOL YTKACEErrorIsOutOfSpace(NSError *error) {
     return NO;
 }
 
-double YTKACECurrentPlaybackRate(void);
+double YTKACEActivePlaybackRate(void);
 
 // Pitch in the download menu, kept as {"semitones", "speed"}: semitones move
 // the pitch with the speed kept (-12...+12); speed plays it faster or slower
@@ -164,11 +173,20 @@ static BOOL YTKACEDownloadEffectActive(NSDictionary *effect) {
         YTKACEDownloadEffectReverb(effect) != 0;
 }
 
+// YES when the pitch is all that the sound moves by, with the speed's own part
+// of it counted in, as the player does it while pitch doesn't follow speed. NO
+// has the speed move the sound on top of the pitch.
+static BOOL YTKACEDownloadEffectKeepsPitch(NSDictionary *effect) {
+    id value = [effect isKindOfClass:NSDictionary.class] ? effect[@"keepsPitch"] : nil;
+    return [value respondsToSelector:@selector(boolValue)] && [value boolValue];
+}
+
 // What a job carries: nil when nothing would change.
 static NSDictionary *YTKACENormalizedDownloadEffect(NSDictionary *effect) {
     if (!YTKACEDownloadEffectActive(effect)) return nil;
     return @{@"semitones": @(YTKACEDownloadEffectSemitones(effect)),
              @"speed": @(YTKACEDownloadEffectSpeed(effect)),
+             @"keepsPitch": @(YTKACEDownloadEffectKeepsPitch(effect)),
              @"equalizer": @(YTKACEDownloadEffectEqualizer(effect)),
              @"reverb": @(YTKACEDownloadEffectReverb(effect))};
 }
@@ -236,7 +254,10 @@ static NSString *YTKACEDownloadEffectText(NSDictionary *effect) {
     const double semitones = YTKACEDownloadEffectSemitones(effect);
     const double speed = YTKACEDownloadEffectSpeed(effect);
     const BOOL pitched = fabs(semitones) > 0.001;
-    if (speed == 1.0) return pitched ? YTKACEPitchText(semitones) : YTKACELocalized(@"Off");
+    // "−3 · ×1" while the player is at another speed: the file doesn't get it.
+    if (speed == 1.0 && !(pitched && [effect[@"leavesSpeed"] boolValue])) {
+        return pitched ? YTKACEPitchText(semitones) : YTKACELocalized(@"Off");
+    }
     NSString *speedText = YTKACEDownloadSpeedText(speed);
     if (pitched) {
         return [NSString stringWithFormat:@"%@ · %@", YTKACEPitchText(semitones), speedText];
@@ -283,17 +304,62 @@ static NSString *YTKACEDownloadEffectSuffix(NSDictionary *effect) {
         [NSString stringWithFormat:@" [%@]", [parts componentsJoinedByString:@" "]];
 }
 
-// Same as Playback: YouTube's pitch, and its speed too while pitch follows
-// speed there. Shorts play as uploaded, so for them that changes nothing.
+// Reads those tags back from a saved file's name: whether the equalizer and
+// the reverb are in its sound, so that playing it doesn't add them once more.
+void YTKACEDownloadedFileEffects(NSURL *file, BOOL *equalizer, BOOL *reverb) {
+    *equalizer = NO;
+    *reverb = NO;
+    if (!file.isFileURL) return;
+    NSString *name = file.lastPathComponent.stringByDeletingPathExtension
+        .precomposedStringWithCanonicalMapping;
+    NSRange open = [name rangeOfString:@" [" options:NSBackwardsSearch];
+    // A part taken out of a saved file has its own tag behind those.
+    for (BOOL again = YES; again && open.location != NSNotFound;) {
+        again = NO;
+        for (NSInteger kind = YTKACEStemBacking; kind <= YTKACEStemOther; kind++) {
+            if (![[name substringFromIndex:open.location]
+                    hasPrefix:YTKACEStemKindSuffix((YTKACEStemKind)kind)]) continue;
+            name = [name substringToIndex:open.location];
+            open = [name rangeOfString:@" [" options:NSBackwardsSearch];
+            again = YES;
+            break;
+        }
+    }
+    if (open.location == NSNotFound) return;
+    NSString *tags = [name substringFromIndex:NSMaxRange(open)];
+    const NSRange close = [tags rangeOfString:@"]"];
+    if (close.location == NSNotFound) return;
+    tags = [@" " stringByAppendingString:[tags substringToIndex:close.location]];
+    // Last to first, the way they were added.
+    BOOL found[2] = {NO, NO};
+    NSString *const names[2] = {YTKACELocalized(@"Reverb"), YTKACELocalized(@"EQ")};
+    for (NSUInteger index = 0; index < 2; index++) {
+        NSString *tag = [@" " stringByAppendingString:names[index]];
+        if (![tags hasSuffix:tag]) continue;
+        found[index] = YES;
+        tags = [tags substringToIndex:tags.length - tag.length];
+    }
+    // Anything but a pitch and a speed in front, and the brackets are the
+    // video's own: "[Slowed + Reverb]".
+    NSCharacterSet *numbers = [NSCharacterSet characterSetWithCharactersInString:@"+−×.0123456789 "];
+    if ([tags stringByTrimmingCharactersInSet:numbers].length != 0) return;
+    *reverb = found[0];
+    *equalizer = found[1];
+}
+
+// Same as Playback: YouTube's pitch, and its speed too where that is part of the
+// sound: while pitch follows speed there, or when both go the same way. A speed
+// that is only for watching faster isn't saved. Shorts play as uploaded, so for
+// them that changes nothing.
 static NSDictionary *YTKACEPlaybackDownloadEffect(BOOL shorts) {
     if (shorts) return @{@"semitones": @0.0, @"speed": @1.0, @"same": @YES};
-    double speed = 1.0;
-    if (YTKACEPitchFollowsSpeed()) {
-        const double rate = YTKACECurrentPlaybackRate();
-        if (isfinite(rate) && rate > 0.0) speed = rate;
-    }
-    return @{@"semitones": @(YTKACEClampPitch(YTKACEYouTubePitch())),
-             @"speed": @(speed), @"same": @YES};
+    const double semitones = YTKACEClampPitch(YTKACEYouTubePitch());
+    const double rate = YTKACEActivePlaybackRate();
+    const BOOL follows = YTKACEPitchFollowsSpeed();
+    const double speed = follows ? rate : YTKACEPitchSharedSpeed(semitones, rate);
+    return @{@"semitones": @(semitones), @"speed": @(speed),
+             @"keepsPitch": @(!follows && speed != 1.0),
+             @"leavesSpeed": @(speed == 1.0 && rate != 1.0), @"same": @YES};
 }
 
 // A freshly opened download menu starts here: off, or Same as Playback when
@@ -456,27 +522,43 @@ void YTKACESetShortsNewFullscreen(UIView *container, BOOL fullscreen) {
 @implementation YTKACEDownloadJob
 @end
 
-// One song being taken apart. `cancelled` is read from the separator's own
-// queue, so it is atomic, as the download card's cancel is.
+// One song being taken apart, or waiting for its turn: a file in the library,
+// or the sound of a download that keeps only a part of it.
 @interface YTKACEStemJob : NSObject
+// The card's.
 @property(nonatomic, copy) NSString *identifier;
 @property(nonatomic, strong) NSURL *input;
 @property(nonatomic, assign) YTKACEStemKind kind;
+// Where the work is done.
+@property(nonatomic, strong) NSURL *folder;
+@property(nonatomic, assign) BOOL started;
+// Read from the separator's own queue, so it is atomic, as the download card's
+// cancel is.
 @property(atomic, assign) BOOL cancelled;
-// The model is still coming down. Only the main queue touches this, and only
-// the card's cancel reads it, to tell a fetch that can't be stopped from work
-// that can.
-@property(nonatomic, assign) BOOL fetching;
+// Called once, on the main queue, with the file that was made in `folder` or
+// what went wrong; with neither when it was cancelled. What is in `folder` is
+// then the caller's to move or throw away.
+@property(nonatomic, copy, nullable) void (^finished)(YTKACEStemJob *job, NSURL *_Nullable output,
+                                                      NSString *_Nullable error);
 @end
 
 @implementation YTKACEStemJob
 @end
 
 // "<name> [Backing].m4a" next to the file it was made from, numbered when
-// that name is taken, the way a download's own name is. The suffix is the
-// separator's, so the five parts are spelled the same way everywhere.
+// that name is taken, the way a download's own name is. Out of a video or a
+// Short it goes to Audio, where a sound file is looked for; a playlist's folder
+// keeps its own together. The suffix is the separator's, so the five parts are
+// spelled the same way everywhere.
 static NSURL *YTKACEStemDestination(NSURL *input, YTKACEStemKind kind) {
     NSURL *directory = input.URLByDeletingLastPathComponent;
+    NSURL *downloads = directory.URLByDeletingLastPathComponent;
+    if ([@[@"Video", @"Shorts"] containsObject:directory.lastPathComponent] &&
+        [downloads.lastPathComponent isEqualToString:@"Downloads"]) {
+        directory = [downloads URLByAppendingPathComponent:@"Audio" isDirectory:YES];
+        [NSFileManager.defaultManager createDirectoryAtURL:directory
+            withIntermediateDirectories:YES attributes:nil error:nil];
+    }
     NSString *base = [input.lastPathComponent.stringByDeletingPathExtension
         stringByAppendingString:YTKACEStemKindSuffix(kind)];
     NSURL *destination = [directory URLByAppendingPathComponent:
@@ -491,21 +573,31 @@ static NSURL *YTKACEStemDestination(NSURL *input, YTKACEStemKind kind) {
     return destination;
 }
 
-// The new file takes a copy of the original's artwork, which the library reads
-// from a .jpg or .png next to the file (MediaArtwork.mm), so its card isn't
-// blank.
-static void YTKACECopyStemArtwork(NSURL *input, NSURL *destination) {
-    NSFileManager *manager = NSFileManager.defaultManager;
-    for (NSString *extension in @[@"jpg", @"png"]) {
-        NSURL *source = [input.URLByDeletingPathExtension
-            URLByAppendingPathExtension:extension];
-        if (![manager fileExistsAtPath:source.path]) continue;
-        [manager copyItemAtURL:source
-                         toURL:[destination.URLByDeletingPathExtension
-                                   URLByAppendingPathExtension:extension]
-                         error:nil];
-        return;
+// What the library shows for the original goes with the new file: its artwork,
+// put in a picture next to it, and its channel and segments. Reads files, so
+// not on the main queue.
+static void YTKACECopyStemDetails(NSURL *input, NSURL *destination) {
+    NSData *artwork = YTKACEMediaArtworkData(input);
+    if (artwork.length > 2) {
+        const uint8_t *bytes = (const uint8_t *)artwork.bytes;
+        NSString *extension = bytes[0] == 0x89 && bytes[1] == 0x50 ? @"png" : @"jpg";
+        [artwork writeToURL:[destination.URLByDeletingPathExtension
+                                URLByAppendingPathExtension:extension] atomically:YES];
     }
+    YTKACECopyDownloadInfo(input, destination);
+}
+
+// The model doesn't run in the background, so the screen isn't left to go dark
+// while a song is taken apart. YouTube sets this for itself as it plays and
+// stops, so it is asked for again with every step, and left to YouTube at the
+// end while it plays. The library's player never touches it, so nothing would
+// put it back there.
+static void YTKACEStemKeepAwake(BOOL awake) {
+    if (!awake && !(YTKACEDownloadPlaybackSession.existingSession.player.rate > 0.0f)) {
+        NSDictionary *playing = MPNowPlayingInfoCenter.defaultCenter.nowPlayingInfo;
+        if ([playing[MPNowPlayingInfoPropertyPlaybackRate] doubleValue] > 0.0) return;
+    }
+    UIApplication.sharedApplication.idleTimerDisabled = awake;
 }
 
 @interface YTKACEDownloadCoordinator () <NSURLSessionDownloadDelegate>
@@ -526,16 +618,21 @@ static void YTKACECopyStemArtwork(NSURL *input, NSURL *destination) {
 @property(nonatomic, copy, nullable) NSDictionary *pendingAudioEffect;
 // The menu showing is the Shorts one.
 @property(nonatomic, assign) BOOL pendingShorts;
-// The song being taken apart, and the last one that failed, kept so the
-// card's retry can start it again.
-@property(nonatomic, strong, nullable) YTKACEStemJob *stemJob;
-@property(nonatomic, strong, nullable) YTKACEStemJob *failedStemJob;
+// Backing Track Only was tapped, until the download takes it.
+@property(nonatomic, strong, nullable) NSNumber *pendingStem;
+// The songs to take apart in the order they were asked for, the first of them
+// under way. One at a time: the model and its buffers are large, and this runs
+// inside YouTube, which iOS stops as a whole when the process grows too far.
+@property(nonatomic, strong) NSMutableArray<YTKACEStemJob *> *stemLine;
+// The ones out of the library that failed, by their cards, for its retry.
+@property(nonatomic, strong) NSMutableDictionary<NSString *, YTKACEStemJob *> *failedStems;
 @property(nonatomic, assign) BOOL batchSharing;
 @property(nonatomic, strong) NSMutableArray<NSURL *> *batchShareURLs;
 @property(nonatomic, copy, nullable) NSArray<YTKACEStreamOption *> *directOptions;
 @property(nonatomic, copy, nullable) NSString *directOptionsVideoID;
 @property(nonatomic, assign) BOOL forceSABRNext;
 @property(nonatomic, copy, nullable) YTKACEDownloadResultHandler pendingResult;
+@property(nonatomic, assign) BOOL pendingQueued;
 @property(nonatomic, assign) NSUInteger launchCount;
 - (void)resolveSaveDestinationFromView:(nullable UIView *)sourceView
                                   then:(dispatch_block_t)continuation;
@@ -570,11 +667,6 @@ static void YTKACECopyStemArtwork(NSURL *input, NSURL *destination) {
 - (NSString *)safeFilename:(NSString *)filename;
 - (NSString *)failureMessageForError:(nullable NSError *)error
                                   job:(nullable YTKACEDownloadJob *)job;
-- (void)runStemJob:(YTKACEStemJob *)job;
-- (void)renderStemJob:(YTKACEStemJob *)job;
-- (void)failStemJob:(YTKACEStemJob *)job message:(NSString *)message;
-- (BOOL)endStemJobIfCancelled:(YTKACEStemJob *)job
-                      scratch:(nullable NSURL *)scratch;
 @end
 
 static NSString * const YTKACESaveLocationKey =
@@ -738,6 +830,8 @@ void YTKACESaveVideoToPhotosFileWithDate(NSURL *url, NSDate *date,
     if (self) {
         _jobs = [NSMutableDictionary dictionary];
         _activeJobs = [NSMutableDictionary dictionary];
+        _stemLine = [NSMutableArray array];
+        _failedStems = [NSMutableDictionary dictionary];
         __weak YTKACEDownloadCoordinator *weakCoordinator = self;
         void (^prune)(NSNotification *) = ^(__unused NSNotification *note) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
@@ -763,33 +857,22 @@ void YTKACESaveVideoToPhotosFileWithDate(NSURL *url, NSDate *date,
             [weakSelf retryJobWithIdentifier:identifier];
         };
         YTKACEDownloadProgressView.sharedView.cancelHandler = ^(NSString *identifier) {
-            // A separation is asked to stop between its steps. The card closes
-            // now rather than when it notices, but the job is kept until it
-            // has: starting a second one while the first still holds the model
-            // would put two of them in YouTube's memory at once.
-            YTKACEStemJob *stemJob = weakSelf.stemJob;
-            if (stemJob != nil && [stemJob.identifier isEqualToString:identifier]) {
-                stemJob.cancelled = YES;
-                // While the model is still being fetched there is none of it in
-                // memory, and the fetch itself can't be stopped, so the slot is
-                // freed now rather than minutes later: holding it would answer
-                // the next song with "one at a time" and no card to explain it.
-                // The fetch's completion then sees this job is no longer the
-                // current one and stops there.
-                if (stemJob.fetching) weakSelf.stemJob = nil;
-                [YTKACEDownloadProgressView.sharedView finishJob:identifier
-                    success:NO message:YTKACELocalized(@"Cancelled")];
-                YTKACEDownloadLog(identifier, @"stem cancel requested");
-                return;
-            }
+            if (YTKACECancelClipUpload(identifier)) return;
             YTKACEDownloadJob *job = weakSelf.activeJobs[identifier];
-            if (job != nil && job.sabrTask == nil && job.task == nil && job.directTask == nil) {
-                job.cancelled = YES;
+            // A song being taken apart, in the library or for a download.
+            YTKACEStemJob *stem = [weakSelf stemJobWithIdentifier:identifier];
+            if (stem != nil ||
+                (job != nil && job.sabrTask == nil && job.task == nil && job.directTask == nil)) {
                 [YTKACEDownloadProgressView.sharedView finishJob:identifier
                     success:NO message:YTKACELocalized(@"Cancelled")];
-                [weakSelf reportOutcome:YTKACEDownloadOutcomeCancelled forJob:job];
-                [weakSelf.activeJobs removeObjectForKey:identifier];
-                YTKACEDownloadLog(identifier, @"cancelled before start");
+                if (job != nil) {
+                    job.cancelled = YES;
+                    [weakSelf reportOutcome:YTKACEDownloadOutcomeCancelled forJob:job];
+                    [weakSelf.activeJobs removeObjectForKey:identifier];
+                }
+                YTKACEDownloadLog(identifier, stem != nil ? @"cancelled while separating"
+                    : @"cancelled before start");
+                if (stem != nil) [weakSelf cancelStemJob:stem];
                 return;
             }
             job.cancelRequested = YES;
@@ -1183,27 +1266,34 @@ void YTKACESaveVideoToPhotosFileWithDate(NSURL *url, NSDate *date,
     return anchor;
 }
 
-- (void)showDownloadMenuForResponse:(id)response sourceView:(UIView *)sourceView {
+- (void)showDownloadMenuForResponse:(id)response
+                         sourceView:(UIView *)sourceView
+                             shorts:(BOOL)shorts {
     sourceView = [self sheetAnchorForView:sourceView];
     self.externalResponse = response;
     self.externalSourceView = sourceView;
-    [self showDownloadMenuFromButton:nil];
+    [self showDownloadMenuFromButton:nil shorts:shorts];
     self.externalResponse = nil;
     self.externalSourceView = nil;
 }
 
 - (void)showDownloadMenuFromButton:(UIButton *)button {
+    [self showDownloadMenuFromButton:button shorts:NO];
+}
+
+- (void)showDownloadMenuFromButton:(UIButton *)button shorts:(BOOL)shorts {
     if (!YTKACEDownloadsEnabled()) {
         return;
     }
     self.pendingClip = nil;
     // A fresh menu starts from the Downloads setting; coming back from the
     // Pitch picker goes straight to the sheet and keeps the choice.
-    self.pendingShorts = NO;
-    self.pendingAudioEffect = YTKACEDefaultDownloadEffect(NO);
+    self.pendingShorts = shorts;
+    self.pendingStem = nil;
+    self.pendingAudioEffect = YTKACEDefaultDownloadEffect(shorts);
     UIView *anchor = self.externalSourceView ?: button;
     id currentResponse = self.externalResponse
-        ? self.externalResponse : [self videoPlayerResponseFromView:button];
+        ?: ([self videoPlayerResponseFromView:button] ?: self.livePlayerResponse);
     if (currentResponse != nil) {
         self.playerResponse = currentResponse;
     }
@@ -1228,7 +1318,7 @@ void YTKACESaveVideoToPhotosFileWithDate(NSURL *url, NSDate *date,
                     YTKACEShowNotice(YTKACELocalized(@"Download unavailable"));
                     return;
                 }
-                [weakSelf showDownloadMenuForResponse:response sourceView:weakAnchor];
+                [weakSelf showDownloadMenuForResponse:response sourceView:weakAnchor shorts:NO];
             });
         });
         return;
@@ -1237,10 +1327,32 @@ void YTKACESaveVideoToPhotosFileWithDate(NSURL *url, NSDate *date,
     [self presentDownloadSheetFromView:anchor];
 }
 
+// Everything but the voice. The audio comes down as it always does and is
+// taken apart before it's saved, so the pitch and the effects picked for it
+// still count.
+- (void)startBackingTrackFromView:(UIView *)sourceView {
+    __weak YTKACEDownloadCoordinator *weakSelf = self;
+    [self resolveAudioDestinationFromView:sourceView then:^{
+        weakSelf.pendingStem = @(YTKACEStemBacking);
+        [weakSelf startAudioDownload];
+    }];
+}
+
+// The menus' Backing Track Only row, under Download Audio, where the model can
+// run at all.
+- (void)addBackingTrackActionTo:(NSMutableArray *)actions fromView:(UIView *)sourceView {
+    if (!YTKACEStemSeparationAvailable()) return;
+    __weak YTKACEDownloadCoordinator *weakSelf = self;
+    [actions insertObject:[self sheetAction:YTKACELocalized(@"Backing Track Only") icon:@"mic.slash"
+        secondary:[self menuIcon:@"chevron.right"] handler:^{
+            [weakSelf startBackingTrackFromView:sourceView];
+        }] atIndex:2];
+}
+
 - (void)presentDownloadSheetFromView:(UIView *)anchor {
     __weak YTKACEDownloadCoordinator *weakSelf = self;
     UIImage *chevron = [self menuIcon:@"chevron.right"];
-    NSArray *actions = @[
+    NSMutableArray *actions = [@[
         [self sheetAction:YTKACELocalized(@"Download Video") icon:@"play"
             secondary:chevron handler:^{
                 [weakSelf resolveSaveDestinationFromView:anchor then:^{
@@ -1277,7 +1389,8 @@ void YTKACESaveVideoToPhotosFileWithDate(NSURL *url, NSDate *date,
                         [weakSelf showCopyInformationMenuFromView:anchor];
                     });
             }]
-    ];
+    ] mutableCopy];
+    [self addBackingTrackActionTo:actions fromView:anchor];
     [self presentNativeSheetWithTitle:
         [YTKACEStreamResolver authorFromPlayerResponse:self.playerResponse]
         subtitle:[YTKACEStreamResolver titleFromPlayerResponse:self.playerResponse]
@@ -1333,7 +1446,14 @@ void YTKACESaveVideoToPhotosFileWithDate(NSURL *url, NSDate *date,
     NSMutableArray *actions = [NSMutableArray array];
     [actions addObject:[self audioEffectChoice:YTKACELocalized(@"Off") icon:@"slash.circle"
         effect:nil selected:isCurrent(0.0, 1.0) reopen:reopen]];
-    for (NSNumber *preset in YTKACEPitchPresets()) {
+    NSDictionary *playback = YTKACEPlaybackDownloadEffect(self.pendingShorts);
+    NSArray<NSNumber *> *steps = YTKACEPitchPresets();
+    NSNumber *heard = playback[@"semitones"];
+    if ([playback[@"speed"] doubleValue] != 1.0 && ![steps containsObject:heard]) {
+        // Same as Playback takes the speed along; this is its pitch alone.
+        steps = [[steps arrayByAddingObject:heard] sortedArrayUsingSelector:@selector(compare:)];
+    }
+    for (NSNumber *preset in steps) {
         const double semitones = YTKACEClampPitch(preset.doubleValue);
         if (fabs(semitones) < 0.001) continue;
         [actions addObject:[self audioEffectChoice:YTKACEPitchText(semitones) icon:@"tuningfork"
@@ -1350,7 +1470,6 @@ void YTKACESaveVideoToPhotosFileWithDate(NSURL *url, NSDate *date,
             effect:@{@"semitones": @0.0, @"speed": speedValue}
             selected:isCurrent(0.0, speed) reopen:reopen]];
     }
-    NSDictionary *playback = YTKACEPlaybackDownloadEffect(self.pendingShorts);
     NSString *playbackTitle = [NSString stringWithFormat:@"%@ · %@",
         YTKACELocalized(@"Same as Playback"), YTKACEDownloadEffectText(playback)];
     [actions addObject:[self audioEffectChoice:playbackTitle icon:@"play.circle"
@@ -1573,7 +1692,7 @@ void YTKACESaveVideoToPhotosFileWithDate(NSURL *url, NSDate *date,
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:URL options:nil];
     AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];
     // The same pitch as YouTube's player, which this stream stands in for.
-    YTKACEApplyPitchToPlayerItem(item, YTKACEYouTubePitch());
+    YTKACEApplyPitchToPlayerItem(item, self.pendingShorts ? 0.0 : YTKACEYouTubePitch());
     if (![NSUserDefaults.standardUserDefaults
             boolForKey:@"YTKACE.Preference.Downloads.SubtitlesHidden"]) {
         NSString *key = @"availableMediaCharacteristicsWithMediaSelectionOptions";
@@ -1723,6 +1842,7 @@ void YTKACESaveVideoToPhotosFileWithDate(NSURL *url, NSDate *date,
     self.downloadSourceView = sourceView;
     self.pendingClip = nil;
     self.pendingShorts = YES;
+    self.pendingStem = nil;
     self.pendingAudioEffect = YTKACEDefaultDownloadEffect(YES);
     [self presentShortsSheetFromView:sourceView];
 }
@@ -1739,7 +1859,7 @@ void YTKACESaveVideoToPhotosFileWithDate(NSURL *url, NSDate *date,
     NSString *fullscreenIcon = fullscreen
         ? @"arrow.down.right.and.arrow.up.left"
         : @"arrow.up.left.and.arrow.down.right";
-    NSArray *actions = @[
+    NSMutableArray *actions = [@[
         [self sheetAction:YTKACELocalized(@"Download Video") icon:@"play"
             secondary:chevron handler:^{
                 [weakSelf resolveSaveDestinationFromView:sourceView then:^{
@@ -1765,7 +1885,8 @@ void YTKACESaveVideoToPhotosFileWithDate(NSURL *url, NSDate *date,
         [self sheetAction:YTKACELocalized(@"Auto-Skip") icon:@"forward.end.fill"
             secondary:[self menuIcon:autoSkip ? @"checkmark.square" : @"square"]
             handler:^{ YTKACESetPreference(@"autoSkipShorts", !autoSkip); }]
-    ];
+    ] mutableCopy];
+    [self addBackingTrackActionTo:actions fromView:sourceView];
     [self presentNativeSheetWithTitle:
         [YTKACEStreamResolver authorFromPlayerResponse:self.playerResponse]
         subtitle:[YTKACEStreamResolver titleFromPlayerResponse:self.playerResponse]
@@ -1941,8 +2062,8 @@ static YTKACEStreamOption *YTKACEPreferredVideo(NSArray<YTKACEStreamOption *> *b
     return nil;
 }
 
-static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *options) {
-    if (!YTKACEDefaultDownloadAudio()) return nil;
+static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *options, BOOL always) {
+    if (!always && !YTKACEDefaultDownloadAudio()) return nil;
     for (YTKACEStreamOption *option in options) {
         if (option.isDefaultAudio) return option;
     }
@@ -2015,9 +2136,10 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     for (YTKACEStreamOption *option in self.directOptions) {
         if (option.audioOnly) [audios addObject:option];
     }
-    // Pitch and the effects need AAC as Compatible MP4 does: Opus can't be
-    // decoded for them.
-    if (YTKACECompatibleDownloads() || YTKACEDownloadEffectActive(self.pendingAudioEffect)) {
+    // Pitch, the effects and a backing track need AAC as Compatible MP4 does:
+    // Opus can't be decoded for them.
+    if (YTKACECompatibleDownloads() || YTKACEDownloadEffectActive(self.pendingAudioEffect) ||
+        self.pendingStem != nil) {
         NSMutableArray<YTKACEStreamOption *> *aac = [NSMutableArray array];
         for (YTKACEStreamOption *option in audios) {
             if ([option.mimeType hasPrefix:@"audio/mp4"]) [aac addObject:option];
@@ -2037,7 +2159,8 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
         return left.bitrate > right.bitrate ? NSOrderedAscending : NSOrderedDescending;
     }];
     __weak YTKACEDownloadCoordinator *weakSelf = self;
-    YTKACEStreamOption *preferredAudio = YTKACEPreferredAudio(audios);
+    // The language makes little difference once the voice is gone.
+    YTKACEStreamOption *preferredAudio = YTKACEPreferredAudio(audios, self.pendingStem != nil);
     if (preferredAudio != nil) {
         [self beginSABRDownloadVideo:videoOption audio:preferredAudio audioOnly:audioOnly category:category];
         return;
@@ -2153,7 +2276,7 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
                          message:YTKACELocalized(@"No compatible audio formats were found.")];
         return;
     }
-    YTKACEStreamOption *preferredAudio = YTKACEPreferredAudio(options);
+    YTKACEStreamOption *preferredAudio = YTKACEPreferredAudio(options, self.pendingStem != nil);
     if (preferredAudio != nil) {
         [self beginSABRDownloadVideo:videoOption audio:preferredAudio audioOnly:audioOnly category:category];
         return;
@@ -2214,13 +2337,20 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     job.folderIndex = self.pendingFolderIndex;
     job.orderBase = self.pendingOrderBase;
     job.resultHandler = result;
+    job.queued = self.pendingQueued;
     // Pitch from the menu is taken once, as the range is, and before it: a
     // range with Pitch isn't posted.
     job.audioEffect = YTKACENormalizedDownloadEffect(self.pendingAudioEffect);
     self.pendingAudioEffect = nil;
+    job.stemKind = audioOnly ? self.pendingStem : nil;
+    self.pendingStem = nil;
     // Taken now: choosing captions may wait for a tap, and the range must not
     // be lost in between.
     [self applyPendingClipToJob:job];
+    if (job.stemKind != nil) {
+        job.title = [job.title stringByAppendingString:
+            YTKACEStemKindSuffix((YTKACEStemKind)job.stemKind.integerValue)];
+    }
     if (job.audioEffect != nil) {
         // Named for the change once, here: a retry keeps the title as it is.
         job.title = [job.title stringByAppendingString:
@@ -2276,6 +2406,8 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
         estimate += (double)audioBytes * share *
             (1.0 + 2.0 / MIN(YTKACEDownloadEffectSpeed(job.audioEffect), 1.0));
     }
+    // The sound once more to work from, and the part that's kept of it.
+    if (job.stemKind != nil) estimate += (double)audioBytes * share * 3.0;
     const int64_t needed = (int64_t)estimate;
     NSURL *downloads = [YTKACEApplicationSupportDirectory()
         URLByAppendingPathComponent:@"Downloads" isDirectory:YES];
@@ -2321,8 +2453,8 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
         YTKACEDownloadCoordinator *strongSelf = weakSelf;
         if (strongSelf == nil) return;
         strongSelf.playerResponse = response;
-        NSMutableDictionary *clip = [@{@"videoID": videoID, @"start": @(from), @"end": @(to),
-                                       @"time": @(NSDate.date.timeIntervalSince1970)} mutableCopy];
+        NSMutableDictionary *clip =
+            [@{@"videoID": videoID, @"start": @(from), @"end": @(to)} mutableCopy];
         if (post != nil) {
             clip[@"post"] = post;
             // Only the video's own sound is posted, which the sheet says.
@@ -2366,13 +2498,13 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     [picker presentFromViewController:[self topViewController]];
 }
 
-// The range chosen in the sheet goes to the download it started.
+// The range chosen in the sheet goes to the download it started. A menu opened
+// since has dropped it.
 - (void)applyPendingClipToJob:(YTKACEDownloadJob *)job {
     NSDictionary *clip = self.pendingClip;
     if (clip == nil || YTKACEJobIsClip(job)) return;
     self.pendingClip = nil;
-    if (![clip[@"videoID"] isEqual:job.videoID ?: @""] ||
-        NSDate.date.timeIntervalSince1970 - [clip[@"time"] doubleValue] > 600.0) return;
+    if (![clip[@"videoID"] isEqual:job.videoID ?: @""]) return;
     job.clipStart = [clip[@"start"] doubleValue];
     job.clipEnd = [clip[@"end"] doubleValue];
     // A clip with Pitch isn't posted: its sound is no longer the video's.
@@ -2403,7 +2535,6 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
 }
 
 - (void)launchJob:(YTKACEDownloadJob *)job {
-    [self applyPendingClipToJob:job];
     {
         [self rememberRetryableJob:job];
         self.activeJobs[job.identifier] = job;
@@ -2418,8 +2549,10 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
             if (YTKACEJobIsClip(job)) {
                 entry[@"clipStart"] = @(job.clipStart);
                 entry[@"clipEnd"] = @(job.clipEnd);
+                if (job.uploadsClip) entry[@"post"] = job.clipPost ?: @{};
             }
             if (job.audioEffect != nil) entry[@"audioEffect"] = job.audioEffect;
+            if (job.stemKind != nil) entry[@"stem"] = job.stemKind;
             YTKACERememberPendingDownload(job.identifier, entry);
         }
         [YTKACEDownloadProgressView.sharedView beginJob:job.identifier
@@ -2466,9 +2599,9 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     // A failed post goes up again; it isn't a download.
     if (YTKACERetryClipUpload(identifier)) return;
     // Nor is a failed separation: it starts over on the same file.
-    YTKACEStemJob *stem = self.failedStemJob;
-    if (stem != nil && [stem.identifier isEqualToString:identifier]) {
-        self.failedStemJob = nil;
+    YTKACEStemJob *stem = self.failedStems[identifier];
+    if (stem != nil) {
+        [self.failedStems removeObjectForKey:identifier];
         [self separateStemForURL:stem.input kind:stem.kind];
         return;
     }
@@ -2502,6 +2635,7 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     job.clipSourceTitle = old.clipSourceTitle;
     job.clipPost = old.clipPost;
     job.audioEffect = old.audioEffect;
+    job.stemKind = old.stemKind;
     YTKACEDownloadLog(job.identifier, @"retry of %@", identifier);
     if (![self hasStorageForJob:job]) {
         // The tap took the card away; it comes back so the download can be
@@ -2515,6 +2649,40 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     }
     [self.retryableJobs removeObjectForKey:identifier];
     [self launchJob:job];
+}
+
+// How much two language codes have in common from the front: "zh-Hant-TW" and
+// "zh-Hant" two parts, "ja-JP" and "ja" one.
+static NSUInteger YTKACESharedLanguageParts(NSString *left, NSString *right) {
+    NSArray<NSString *> *first = [left.lowercaseString componentsSeparatedByString:@"-"];
+    NSArray<NSString *> *second = [right.lowercaseString componentsSeparatedByString:@"-"];
+    NSUInteger shared = 0;
+    while (shared < first.count && shared < second.count &&
+           [first[shared] isEqualToString:second[shared]]) shared += 1;
+    return shared;
+}
+
+// The captions for a download that nobody picks them for: in the Caption
+// Language setting's language, else one of the phone's, else the first of the
+// video's own, which the list has ahead of the translated ones.
+static NSDictionary *YTKACEPreferredCaptionChoice(NSArray<NSDictionary *> *choices) {
+    NSString *setting = [NSUserDefaults.standardUserDefaults
+        stringForKey:@"YTKACE.Preference.Playback.CaptionLanguage"];
+    NSMutableArray<NSString *> *wanted = [NSMutableArray array];
+    if (setting.length != 0) [wanted addObject:setting];
+    [wanted addObjectsFromArray:NSLocale.preferredLanguages];
+    for (NSString *language in wanted) {
+        NSDictionary *best = nil;
+        NSUInteger most = 0;
+        for (NSDictionary *choice in choices) {
+            const NSUInteger shared = YTKACESharedLanguageParts(language, choice[@"language"]);
+            if (shared <= most) continue;
+            best = choice;
+            most = shared;
+        }
+        if (best != nil) return best;
+    }
+    return choices.firstObject;
 }
 
 - (void)chooseCaptionsForJob:(YTKACEDownloadJob *)job
@@ -2531,9 +2699,12 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
         handler();
         return;
     }
-    if (choices.count == 1) {
-        job.captionURL = choices.firstObject[@"url"];
-        job.captionLanguage = choices.firstObject[@"language"];
+    // Asking would hold up the queue, or have it put one list over another.
+    NSDictionary *only = choices.count == 1 ? choices.firstObject
+        : (job.queued ? YTKACEPreferredCaptionChoice(choices) : nil);
+    if (only != nil) {
+        job.captionURL = only[@"url"];
+        job.captionLanguage = only[@"language"];
         handler();
         return;
     }
@@ -2573,14 +2744,22 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
                            sourceView:sourceView actions:actions];
 }
 
+// A download that is having its voice taken out has all it needs: the next one
+// doesn't wait for it, and it's no reason to keep YouTube running behind other
+// apps, where that work stands still.
 - (NSUInteger)activeJobCount {
-    return self.activeJobs.count;
+    NSUInteger count = 0;
+    for (NSString *identifier in self.activeJobs) {
+        if ([self stemJobWithIdentifier:identifier] == nil) count += 1;
+    }
+    return count;
 }
 
 - (void)cancelAllJobs {
     YTKACEDownloadCancelHandler cancel = YTKACEDownloadProgressView.sharedView.cancelHandler;
     if (cancel == nil) return;
     for (NSString *identifier in self.activeJobs.allKeys) cancel(identifier);
+    for (YTKACEStemJob *job in [self.stemLine copy]) cancel(job.identifier);
 }
 
 - (void)resolvePlaylistDestinationFromView:(UIView *)sourceView
@@ -2663,7 +2842,8 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     return [self enqueueDownloadForResponse:response quality:quality audioOnly:audioOnly
                               savesToPhotos:savesToPhotos sharesFile:sharesFile folder:folder
                                 folderIndex:folderIndex orderBase:orderBase clipStart:clipStart
-                                    clipEnd:clipEnd result:result audioEffect:nil];
+                                    clipEnd:clipEnd result:result audioEffect:nil stemKind:nil
+                                   clipPost:nil];
 }
 
 - (BOOL)enqueueDownloadForResponse:(id)response
@@ -2677,7 +2857,9 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
                          clipStart:(NSTimeInterval)clipStart
                            clipEnd:(NSTimeInterval)clipEnd
                             result:(YTKACEDownloadResultHandler)result
-                       audioEffect:(NSDictionary *)audioEffect {
+                       audioEffect:(NSDictionary *)audioEffect
+                          stemKind:(NSNumber *)stemKind
+                          clipPost:(NSDictionary *)clipPost {
     if (response == nil) return NO;
     YTKACEStreamOption *audio =
         [YTKACEStreamResolver audioOptionsFromPlayerResponse:response].firstObject;
@@ -2708,18 +2890,26 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     self.pendingOrderBase = orderBase;
     NSDictionary *previousClip = self.pendingClip;
     NSString *videoID = [YTKACEStreamResolver videoIDFromPlayerResponse:response] ?: @"";
-    self.pendingClip = clipEnd > clipStart
-        ? @{@"videoID": videoID, @"start": @(clipStart), @"end": @(clipEnd),
-            @"time": @(NSDate.date.timeIntervalSince1970)}
-        : nil;
+    self.pendingClip = nil;
+    if (clipEnd > clipStart) {
+        NSMutableDictionary *clip =
+            [@{@"videoID": videoID, @"start": @(clipStart), @"end": @(clipEnd)} mutableCopy];
+        if (clipPost != nil) clip[@"post"] = clipPost;
+        self.pendingClip = clip;
+    }
     self.pendingResult = result;
     // Set for this download alone, so Pitch picked in an open menu doesn't
     // reach a queued video, and is still there afterwards.
     NSDictionary *previousEffect = self.pendingAudioEffect;
+    NSNumber *previousStem = self.pendingStem;
     self.pendingAudioEffect = audioEffect;
+    self.pendingStem = stemKind;
+    self.pendingQueued = YES;
     const BOOL started = [self beginSABRDownloadVideo:video audio:audio audioOnly:audioOnly
                                              category:audioOnly ? @"Audio" : @"Video"];
+    self.pendingQueued = NO;
     self.pendingAudioEffect = previousEffect;
+    self.pendingStem = previousStem;
     self.pendingResult = nil;
     self.pendingClip = previousClip;
     self.playerResponse = previousResponse;
@@ -2796,6 +2986,11 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
 - (void)completeJob:(YTKACEDownloadJob *)job
            videoURL:(NSURL *)videoURL
            audioURL:(NSURL *)audioURL {
+    if ([self stopJobIfCancelled:job leftovers:audioURL.URLByDeletingLastPathComponent]) return;
+    if (job.stemKind != nil) {
+        [self completeStemJob:job videoURL:videoURL audioURL:audioURL];
+        return;
+    }
     if (job.audioEffect != nil) {
         [self completeEffectJob:job videoURL:videoURL audioURL:audioURL];
         return;
@@ -2813,6 +3008,8 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
         [YTKACEFFmpegMuxer remuxAudioURL:audioURL outputURL:output
             startTime:job.clipStart endTime:job.clipEnd
             completion:^(NSError *remuxError) {
+                if ([self stopJobIfCancelled:job
+                        leftovers:audioURL.URLByDeletingLastPathComponent]) return;
                 if (remuxError != nil) {
                     YTKACEDownloadLog(job.identifier,
                         @"audio remux failed error=%@",
@@ -2837,13 +3034,14 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     [self mergeVideoURL:videoURL audioURL:audioURL job:job];
 }
 
-// The card's cancel, seen between the Pitch steps and while rendering. A
-// Direct job's card was closed by the cancel handler already; a SABR job's,
-// whose finished task can't be cancelled, is closed here.
-- (BOOL)stopEffectJobIfCancelled:(YTKACEDownloadJob *)job scratch:(NSURL *)scratch {
+// The card's cancel, seen between the steps after the download itself and while
+// rendering. `leftovers` is the file or folder to clear away. A Direct job's
+// card was closed by the cancel handler already; a SABR job's, whose finished
+// task can't be cancelled, is closed here.
+- (BOOL)stopJobIfCancelled:(YTKACEDownloadJob *)job leftovers:(NSURL *)leftovers {
     if (!job.cancelled && !job.cancelRequested) return NO;
-    [NSFileManager.defaultManager removeItemAtURL:scratch error:nil];
-    YTKACEDownloadLog(job.identifier, @"effect cancelled");
+    if (leftovers != nil) [NSFileManager.defaultManager removeItemAtURL:leftovers error:nil];
+    YTKACEDownloadLog(job.identifier, @"stopped after cancel");
     if (job.cancelled) return YES;
     job.cancelled = YES;
     [YTKACEDownloadProgressView.sharedView finishJob:job.identifier
@@ -2866,7 +3064,7 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     if (job.audioOnly && videoURL != nil) {
         [NSFileManager.defaultManager removeItemAtURL:videoURL error:nil];
     }
-    if ([self stopEffectJobIfCancelled:job scratch:scratch]) return;
+    if ([self stopJobIfCancelled:job leftovers:scratch]) return;
     if (YTKACEDownloadAudioIsOpus(job.audioOption, audioURL)) {
         YTKACEDownloadLog(job.identifier, @"effect needs aac, got %@",
             job.audioOption.mimeType ?: audioURL.pathExtension);
@@ -2881,8 +3079,11 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
                 }]];
         return;
     }
-    const double semitones = YTKACEDownloadEffectSemitones(job.audioEffect);
     const double speed = YTKACEDownloadEffectSpeed(job.audioEffect);
+    // The speed moves the sound part of the way by itself.
+    const double semitones = YTKACEDownloadEffectKeepsPitch(job.audioEffect)
+        ? YTKACEPitchLeftAtSpeed(YTKACEDownloadEffectSemitones(job.audioEffect), speed)
+        : YTKACEDownloadEffectSemitones(job.audioEffect);
     const YTKACEEffectSettings effects = YTKACEDownloadRenderEffects(job.audioEffect);
     const int64_t bytes = job.audioBytes + (job.audioOnly ? 0 : job.videoBytes);
     NSString *identifier = job.identifier;
@@ -2894,10 +3095,13 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     NSURL *effect = [scratch URLByAppendingPathComponent:@"effect.m4a"];
     YTKACEDownloadLog(identifier, @"effect cut start");
     __weak YTKACEDownloadCoordinator *weakSelf = self;
+    // A backing track was cut to the range before the voice was taken out.
+    const BOOL precut = job.stemKind != nil;
     [YTKACEFFmpegMuxer remuxAudioURL:audioURL outputURL:cut
-        startTime:job.clipStart endTime:job.clipEnd completion:^(NSError *cutError) {
+        startTime:(precut ? 0.0 : job.clipStart) endTime:(precut ? 0.0 : job.clipEnd)
+        completion:^(NSError *cutError) {
         YTKACEDownloadCoordinator *strongSelf = weakSelf;
-        if (strongSelf == nil || [strongSelf stopEffectJobIfCancelled:job scratch:scratch]) return;
+        if (strongSelf == nil || [strongSelf stopJobIfCancelled:job leftovers:scratch]) return;
         if (cutError != nil) {
             YTKACEDownloadLog(identifier, @"effect cut failed error=%@",
                 cutError.localizedDescription);
@@ -2918,7 +3122,7 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
             completion:^(NSError *renderError) {
                 YTKACEDownloadCoordinator *renderSelf = weakSelf;
                 if (renderSelf == nil ||
-                    [renderSelf stopEffectJobIfCancelled:job scratch:scratch]) return;
+                    [renderSelf stopJobIfCancelled:job leftovers:scratch]) return;
                 if (renderError != nil) {
                     YTKACEDownloadLog(identifier, @"effect render failed error=%@",
                         renderError.localizedDescription);
@@ -2950,7 +3154,7 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
                     videoSpeed:speed completion:^(NSError *mergeError) {
                     YTKACEDownloadCoordinator *mergeSelf = weakSelf;
                     if (mergeSelf == nil ||
-                        [mergeSelf stopEffectJobIfCancelled:job scratch:scratch]) return;
+                        [mergeSelf stopJobIfCancelled:job leftovers:scratch]) return;
                     if (mergeError != nil) {
                         YTKACEDownloadLog(identifier, @"effect merge failed error=%@",
                             mergeError.localizedDescription);
@@ -2971,159 +3175,216 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
 
 #pragma mark - Audio separation
 
-- (BOOL)isSeparatingStem {
-    return self.stemJob != nil;
+- (YTKACEStemJob *)stemJobWithIdentifier:(NSString *)identifier {
+    for (YTKACEStemJob *job in self.stemLine) {
+        if ([job.identifier isEqualToString:identifier]) return job;
+    }
+    return nil;
 }
 
 - (BOOL)separateStemForURL:(NSURL *)url kind:(YTKACEStemKind)kind {
     if (url == nil) return NO;
     if (!YTKACEStemSeparationAvailable()) {
-        [self showCompactNotice:YTKACELocalized(@"Separating audio needs iOS 16 or later.")];
-        return NO;
-    }
-    // One at a time: the model and its buffers are large, and this runs inside
-    // YouTube, which iOS stops as a whole when the process grows too far.
-    if (self.stemJob != nil) {
-        [self showCompactNotice:
-            YTKACELocalized(@"One song at a time. Wait for the first one to finish.")];
+        [self showCompactNotice:YTKACELocalized(@"Separating audio needs iOS 17 or later.")];
         return NO;
     }
     YTKACEStemJob *job = [YTKACEStemJob new];
-    job.identifier = NSUUID.UUID.UUIDString;
+    // The Live Activity knows by the name that this isn't a download.
+    job.identifier = [@"stem-" stringByAppendingString:NSUUID.UUID.UUIDString];
     job.input = url;
     job.kind = kind;
-    self.stemJob = job;
+    job.folder = [NSFileManager.defaultManager.temporaryDirectory
+        URLByAppendingPathComponent:[@"YTKACE-" stringByAppendingString:job.identifier]
+                        isDirectory:YES];
+    __weak YTKACEDownloadCoordinator *weakSelf = self;
+    job.finished = ^(YTKACEStemJob *done, NSURL *output, NSString *error) {
+        [weakSelf keepStemJob:done output:output error:error];
+    };
     // The card carries the part in its title: five of them can be asked for,
     // and the same song is often put through more than once.
     [YTKACEDownloadProgressView.sharedView beginJob:job.identifier
         title:[url.lastPathComponent.stringByDeletingPathExtension
                   stringByAppendingString:YTKACEStemKindSuffix(kind)]
         thumbnailURL:nil];
-    // The downloads that are running are logged too: they share the memory
-    // this needs, and a crash report here starts with that number.
-    YTKACEDownloadLog(job.identifier, @"stem queued kind=%ld downloads=%lu file=%@",
-        (long)kind, (unsigned long)self.activeJobs.count, url.lastPathComponent);
-    [self runStemJob:job];
+    [self lineUpStemJob:job];
     return YES;
 }
 
-// The model isn't shipped with the tweak, so the first separation fetches it.
-// That part is shown with its bytes, so a slow link doesn't look like a card
-// that has stopped moving, and only then does the work itself start.
-- (void)runStemJob:(YTKACEStemJob *)job {
-    if (YTKACEStemModelReady()) {
-        [self renderStemJob:job];
-        return;
+- (void)lineUpStemJob:(YTKACEStemJob *)job {
+    [self.stemLine addObject:job];
+    // The downloads that are running are logged too: they share the memory
+    // this needs, and a crash report here starts with that number.
+    YTKACEDownloadLog(job.identifier, @"stem queued kind=%ld place=%lu downloads=%lu file=%@",
+        (long)job.kind, (unsigned long)self.stemLine.count, (unsigned long)self.activeJobs.count,
+        job.input.lastPathComponent);
+    if (self.stemLine.count > 1) {
+        [YTKACEDownloadProgressView.sharedView updateJob:job.identifier
+            stage:YTKACELocalized(@"Waiting for the other song") progress:0.0
+            downloadedBytes:0 totalBytes:0];
     }
-    NSString *identifier = job.identifier;
-    const int64_t bytes = (int64_t)YTKACEStemModelBytes();
-    NSString *stage = YTKACELocalized(@"Getting the audio tools");
-    [YTKACEDownloadProgressView.sharedView updateJob:identifier stage:stage
-        progress:0.0 downloadedBytes:0 totalBytes:bytes];
-    YTKACEDownloadLog(identifier, @"stem model fetch start bytes=%lld", bytes);
-    job.fetching = YES;
-    __weak YTKACEDownloadCoordinator *weakSelf = self;
-    YTKACEFetchStemModel(^(double fraction) {
-        const double clamped = isfinite(fraction) ? MIN(MAX(fraction, 0.0), 1.0) : 0.0;
-        [YTKACEDownloadProgressView.sharedView updateJob:identifier stage:stage
-            progress:clamped downloadedBytes:(int64_t)(clamped * (double)bytes)
-            totalBytes:bytes];
-    }, ^(BOOL ready, NSString *error) {
-        YTKACEDownloadCoordinator *strongSelf = weakSelf;
-        if (strongSelf == nil) return;
-        // Cancelling here doesn't stop the fetch, which has no way to be
-        // stopped; what it has fetched is kept for the next time.
-        if ([strongSelf endStemJobIfCancelled:job scratch:nil]) return;
-        if (!ready) {
-            YTKACEDownloadLog(identifier, @"stem model fetch failed error=%@", error ?: @"");
-            [strongSelf failStemJob:job message:error.length != 0 ? error
-                : YTKACELocalized(@"The audio tools could not be downloaded.")];
-            return;
-        }
-        YTKACEDownloadLog(identifier, @"stem model ready");
-        [strongSelf renderStemJob:job];
-    });
+    [self startNextStem];
 }
 
-// The new file is written in a scratch folder and moved next to the original
-// once it is whole, as a finished download is saved: a failure partway leaves
-// nothing in the library.
-- (void)renderStemJob:(YTKACEStemJob *)job {
-    job.fetching = NO;
+- (void)startNextStem {
+    YTKACEStemJob *job = self.stemLine.firstObject;
+    YTKACEStemKeepAwake(job != nil);
+    if (job == nil || job.started) return;
+    job.started = YES;
     NSString *identifier = job.identifier;
-    NSFileManager *manager = NSFileManager.defaultManager;
-    NSURL *scratch = [manager.temporaryDirectory URLByAppendingPathComponent:identifier
-                                                                 isDirectory:YES];
-    NSError *scratchError = nil;
-    if (![manager createDirectoryAtURL:scratch withIntermediateDirectories:YES
-                            attributes:nil error:&scratchError]) {
-        [self failStemJob:job message:scratchError.localizedDescription.length != 0
-            ? scratchError.localizedDescription
-            : YTKACELocalized(@"The audio could not be separated.")];
+    NSError *folderError = nil;
+    if (![NSFileManager.defaultManager createDirectoryAtURL:job.folder
+            withIntermediateDirectories:YES attributes:nil error:&folderError]) {
+        [self endStemJob:job output:nil error:folderError.localizedDescription ?:
+            YTKACELocalized(@"Something went wrong partway. Try again.")];
         return;
     }
-    NSURL *output = [scratch URLByAppendingPathComponent:@"stem.m4a"];
+    // The first song also has the model made ready, which takes a while with
+    // nothing to count.
     NSString *stage = YTKACELocalized(@"Separating audio");
-    [YTKACEDownloadProgressView.sharedView updateJob:identifier stage:stage
+    [YTKACEDownloadProgressView.sharedView updateJob:identifier
+        stage:YTKACEStemModelReady() ? stage : YTKACELocalized(@"Getting ready (first time only)")
         progress:0.0 downloadedBytes:0 totalBytes:0];
-    const CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
-    YTKACEDownloadLog(identifier, @"stem start kind=%ld", (long)job.kind);
+    YTKACEDownloadLog(identifier, @"stem start");
+    NSURL *output = [job.folder URLByAppendingPathComponent:@"stem.m4a"];
     __weak YTKACEDownloadCoordinator *weakSelf = self;
     YTKACESeparateStem(job.input, output, job.kind, ^(double fraction) {
+        if (job.cancelled) return;
+        YTKACEStemKeepAwake(YES);
         [YTKACEDownloadProgressView.sharedView updateJob:identifier stage:stage
             progress:fraction downloadedBytes:0 totalBytes:0];
     }, ^BOOL {
         return job.cancelled;
     }, ^(BOOL saved, NSString *error) {
-        YTKACEDownloadCoordinator *strongSelf = weakSelf;
-        if (strongSelf == nil) return;
-        if ([strongSelf endStemJobIfCancelled:job scratch:scratch]) return;
-        YTKACEDownloadLog(identifier, @"stem ended saved=%d seconds=%.1f error=%@",
-            saved, CFAbsoluteTimeGetCurrent() - started, error ?: @"none");
-        if (!saved) {
-            [manager removeItemAtURL:scratch error:nil];
-            [strongSelf failStemJob:job message:error.length != 0 ? error
-                : YTKACELocalized(@"The audio could not be separated.")];
-            return;
-        }
-        NSURL *destination = YTKACEStemDestination(job.input, job.kind);
+        const BOOL stopped = job.cancelled;
+        [weakSelf endStemJob:job output:(saved && !stopped ? output : nil)
+                       error:(saved || stopped ? nil
+                              : error ?: YTKACELocalized(@"Something went wrong partway. Try again."))];
+    });
+}
+
+- (void)endStemJob:(YTKACEStemJob *)job output:(NSURL *)output error:(NSString *)error {
+    [self.stemLine removeObjectIdenticalTo:job];
+    YTKACEDownloadLog(job.identifier, @"stem ended made=%d stopped=%d error=%@",
+        output != nil, job.cancelled, error ?: @"none");
+    void (^finished)(YTKACEStemJob *, NSURL *, NSString *) = job.finished;
+    job.finished = nil;
+    if (finished != nil) finished(job, output, error);
+    [self startNextStem];
+}
+
+// The card is closed by now. A song under way keeps its place until the work
+// has noticed: starting the next one while it still holds the model would put
+// two of them in YouTube's memory at once.
+- (void)cancelStemJob:(YTKACEStemJob *)job {
+    job.cancelled = YES;
+    if (!job.started) [self endStemJob:job output:nil error:nil];
+}
+
+// The new file is put next to the original only once it is whole, as a
+// finished download is: a failure partway leaves nothing in the library.
+- (void)keepStemJob:(YTKACEStemJob *)job output:(NSURL *)output error:(NSString *)error {
+    NSFileManager *manager = NSFileManager.defaultManager;
+    NSString *identifier = job.identifier;
+    NSURL *destination = nil;
+    if (output != nil) {
+        destination = YTKACEStemDestination(job.input, job.kind);
         NSError *moveError = nil;
-        const BOOL moved = [manager moveItemAtURL:output toURL:destination error:&moveError];
-        [manager removeItemAtURL:scratch error:nil];
-        if (!moved) {
-            YTKACEDownloadLog(identifier, @"stem save failed error=%@",
-                moveError.localizedDescription);
-            [strongSelf failStemJob:job message:moveError.localizedDescription.length != 0
-                ? moveError.localizedDescription : YTKACELocalized(@"Save failed")];
-            return;
+        if (![manager moveItemAtURL:output toURL:destination error:&moveError]) {
+            destination = nil;
+            error = moveError.localizedDescription ?: YTKACELocalized(@"Save failed");
         }
-        strongSelf.stemJob = nil;
-        YTKACECopyStemArtwork(job.input, destination);
-        YTKACEDownloadLog(identifier, @"stem saved path=%@", destination.path);
-        [YTKACEDownloadProgressView.sharedView finishJob:identifier success:YES
-            message:YTKACELocalized(@"Complete")];
-        [NSNotificationCenter.defaultCenter
-            postNotificationName:@"YTKACEDownloadLibraryChanged" object:nil];
+    }
+    [manager removeItemAtURL:job.folder error:nil];
+    if (destination == nil) {
+        if (error != nil) [self failStemJob:job message:error];
+        return;
+    }
+    YTKACEDownloadLog(identifier, @"stem saved path=%@", destination.path);
+    NSURL *input = job.input;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        YTKACECopyStemDetails(input, destination);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [YTKACEDownloadProgressView.sharedView finishJob:identifier success:YES
+                message:YTKACELocalized(@"Saved in the YTKACE tab")];
+            [NSNotificationCenter.defaultCenter
+                postNotificationName:@"YTKACEDownloadLibraryChanged" object:nil];
+        });
     });
 }
 
 - (void)failStemJob:(YTKACEStemJob *)job message:(NSString *)message {
-    self.stemJob = nil;
     // Kept so the card's retry starts it again, as a failed download's is.
-    self.failedStemJob = job;
+    self.failedStems[job.identifier] = job;
     [YTKACEDownloadProgressView.sharedView finishJob:job.identifier success:NO
         message:[message stringByReplacingOccurrencesOfString:@"\n" withString:@" "]];
-    [self showAlertWithTitle:YTKACELocalized(@"Separating audio failed") message:message];
+    // It may have been minutes since the phone was looked at, so this one stays
+    // until it's closed.
+    NSString *title = YTKACELocalized(@"Separating audio failed");
+    if (!YTKACEShowYouTubeDialog(title, message)) [self showAlertWithTitle:title message:message];
 }
 
-// The card was closed when cancel was tapped; what is left is to throw the
-// half-written file away and let the next separation start.
-- (BOOL)endStemJobIfCancelled:(YTKACEStemJob *)job scratch:(NSURL *)scratch {
-    if (!job.cancelled && self.stemJob == job) return NO;
-    if (scratch != nil) [NSFileManager.defaultManager removeItemAtURL:scratch error:nil];
-    if (self.stemJob == job) self.stemJob = nil;
-    YTKACEDownloadLog(job.identifier, @"stem stopped");
-    return YES;
+// Backing Track Only: the last step before the file is saved. The sound is cut
+// to the range first, and gets its pitch and effects once it's been taken
+// apart, which the model does best on the song as it was.
+- (void)completeStemJob:(YTKACEDownloadJob *)job
+               videoURL:(NSURL *)videoURL
+               audioURL:(NSURL *)audioURL {
+    NSURL *scratch = audioURL.URLByDeletingLastPathComponent;
+    if (videoURL != nil) [NSFileManager.defaultManager removeItemAtURL:videoURL error:nil];
+    if (YTKACEDownloadAudioIsOpus(job.audioOption, audioURL)) {
+        YTKACEDownloadLog(job.identifier, @"stem needs aac, got %@",
+            job.audioOption.mimeType ?: audioURL.pathExtension);
+        [NSFileManager.defaultManager removeItemAtURL:scratch error:nil];
+        [self failJob:job title:YTKACELocalized(@"Download failed")
+                error:[NSError errorWithDomain:@"YTKACEStem" code:1 userInfo:@{
+                    NSLocalizedDescriptionKey: YTKACELocalized(
+                        @"Taking out the voice needs AAC audio. Pick an AAC (M4A) audio track, then try again.")
+                }]];
+        return;
+    }
+    [YTKACEDownloadProgressView.sharedView updateJob:job.identifier
+        stage:YTKACELocalized(@"Finalizing") progress:0.96
+        downloadedBytes:job.audioBytes totalBytes:job.audioBytes];
+    NSURL *whole = [scratch URLByAppendingPathComponent:@"whole.m4a"];
+    __weak YTKACEDownloadCoordinator *weakSelf = self;
+    [YTKACEFFmpegMuxer remuxAudioURL:audioURL outputURL:whole
+        startTime:job.clipStart endTime:job.clipEnd completion:^(NSError *cutError) {
+        YTKACEDownloadCoordinator *strongSelf = weakSelf;
+        if (strongSelf == nil || [strongSelf stopJobIfCancelled:job leftovers:scratch]) return;
+        if (cutError != nil) {
+            YTKACEDownloadLog(job.identifier, @"stem cut failed error=%@",
+                cutError.localizedDescription);
+            [NSFileManager.defaultManager removeItemAtURL:scratch error:nil];
+            [strongSelf failJob:job title:YTKACELocalized(@"Download failed") error:cutError];
+            return;
+        }
+        [NSFileManager.defaultManager removeItemAtURL:audioURL error:nil];
+        YTKACEStemJob *stem = [YTKACEStemJob new];
+        stem.identifier = job.identifier;
+        stem.input = whole;
+        stem.kind = (YTKACEStemKind)job.stemKind.integerValue;
+        stem.folder = scratch;
+        stem.finished = ^(__unused YTKACEStemJob *done, NSURL *output, NSString *error) {
+            YTKACEDownloadCoordinator *stemSelf = weakSelf;
+            if (stemSelf == nil || [stemSelf stopJobIfCancelled:job leftovers:scratch]) return;
+            if (output == nil) {
+                [NSFileManager.defaultManager removeItemAtURL:scratch error:nil];
+                [stemSelf failJob:job title:YTKACELocalized(@"Separating audio failed")
+                    error:[NSError errorWithDomain:@"YTKACEStem" code:2 userInfo:@{
+                        NSLocalizedDescriptionKey:
+                            error ?: YTKACELocalized(@"Something went wrong partway. Try again.")
+                    }]];
+                return;
+            }
+            [NSFileManager.defaultManager removeItemAtURL:whole error:nil];
+            if (job.audioEffect != nil) {
+                [stemSelf completeEffectJob:job videoURL:nil audioURL:output];
+            } else {
+                [stemSelf saveCompletedURL:output job:job extension:@"m4a"];
+            }
+        };
+        [strongSelf lineUpStemJob:stem];
+    }];
 }
 
 #pragma mark - Downloads
@@ -3159,7 +3420,7 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
 }
 
 - (void)startDirectJob:(YTKACEDownloadJob *)job {
-    if (job.cancelled) return;
+    if ([self stopJobIfCancelled:job leftovers:nil]) return;
     job.triedDirect = YES;
     __weak YTKACEDownloadCoordinator *weakSelf = self;
     job.directTask = [YTKACEDirectDownloader downloadVideoID:job.videoID
@@ -3176,6 +3437,9 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
             job.directTask = nil;
             YTKACEDownloadCoordinator *strongSelf = weakSelf;
             if (strongSelf == nil) return;
+            // Before it can go on to the other method.
+            if ([strongSelf stopJobIfCancelled:job
+                    leftovers:audioURL.URLByDeletingLastPathComponent]) return;
             if (error == nil && audioURL != nil && (job.audioOnly || videoURL != nil)) {
                 [strongSelf completeJob:job videoURL:videoURL audioURL:audioURL];
                 return;
@@ -3218,7 +3482,8 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
 }
 
 - (void)startSABRJob:(YTKACEDownloadJob *)job {
-    if (job.cancelled) return;
+    // Cancelled in the moment before a lower quality is tried.
+    if ([self stopJobIfCancelled:job leftovers:nil]) return;
     __weak YTKACEDownloadCoordinator *weakSelf = self;
     job.sabrTask = [YTKACESABRDownloader downloadPlayerResponse:job.playerResponse
         videoOption:job.videoOption audioOption:job.audioOption audioOnly:job.audioOnly
@@ -3514,14 +3779,10 @@ static NSArray<NSDictionary *> *YTKACESpeedCues(NSArray<NSDictionary *> *cues, d
 - (void)saveCompletedURL:(NSURL *)URL
                       job:(YTKACEDownloadJob *)job
                 extension:(NSString *)extension {
+    if ([self stopJobIfCancelled:job leftovers:URL.URLByDeletingLastPathComponent]) return;
     NSURL *destination = [self destinationForJob:job extension:extension];
     NSError *error = nil;
     [NSFileManager.defaultManager moveItemAtURL:URL toURL:destination error:&error];
-    // Newest first then lists a playlist in its own order.
-    if (error == nil && job.orderBase != nil) {
-        [destination setResourceValue:[job.orderBase dateByAddingTimeInterval:-(double)job.folderIndex]
-                               forKey:NSURLContentModificationDateKey error:nil];
-    }
     NSURL *temporaryDirectory = URL.URLByDeletingLastPathComponent;
     [NSFileManager.defaultManager removeItemAtURL:temporaryDirectory error:nil];
     if (error != nil) {
@@ -3532,16 +3793,31 @@ static NSArray<NSDictionary *> *YTKACESpeedCues(NSArray<NSDictionary *> *cues, d
         __weak YTKACEDownloadCoordinator *weakSelf = self;
         [self attachSubtitlesForJob:job destination:destination then:^{
             YTKACEDownloadCoordinator *strongSelf = weakSelf;
-            if (strongSelf == nil) return;
-            if (job.uploadsClip && job.savesToPhotos) {
-                // Photos may take the library's copy, so the upload gets its own.
+            // Cancelled while the captions were fetched and put in.
+            if (strongSelf == nil ||
+                [strongSelf stopJobIfCancelled:job leftovers:destination]) return;
+            // Newest first then lists a playlist in its own order. Now, since
+            // adding the captions makes the file anew.
+            if (job.orderBase != nil) {
+                [NSFileManager.defaultManager setAttributes:@{NSFileModificationDate:
+                    [job.orderBase dateByAddingTimeInterval:-(double)job.folderIndex]}
+                                               ofItemAtPath:destination.path error:nil];
+            }
+            if (job.uploadsClip) {
+                // The library's file is written again for its artwork, and may
+                // go to Photos, while the post is being sent: it gets its own.
                 NSURL *copy = [NSFileManager.defaultManager.temporaryDirectory URLByAppendingPathComponent:
                     [NSString stringWithFormat:@"%@.%@", NSUUID.UUID.UUIDString, extension]];
-                if ([NSFileManager.defaultManager copyItemAtURL:destination toURL:copy error:nil]) {
-                    YTKACEUploadClip(copy, [strongSelf clipInfoForJob:job], YES);
+                NSError *copyError = nil;
+                if ([NSFileManager.defaultManager copyItemAtURL:destination toURL:copy error:&copyError]) {
+                    YTKACEUploadClip(copy, [strongSelf clipInfoForJob:job]);
+                } else {
+                    YTKACEDownloadLog(job.identifier, @"no copy to post error=%@",
+                        copyError.localizedDescription);
+                    YTKACEShowNotice([NSString stringWithFormat:@"%@\n%@",
+                        YTKACELocalized(@"Couldn't post to YouTube."),
+                        copyError.localizedDescription ?: @""]);
                 }
-            } else if (job.uploadsClip) {
-                YTKACEUploadClip(destination, [strongSelf clipInfoForJob:job], NO);
             }
             if (job.savesToPhotos) {
                 YTKACEDownloadLog(job.identifier, @"saved path=%@ pending photos",
@@ -3553,6 +3829,7 @@ static NSArray<NSDictionary *> *YTKACESpeedCues(NSArray<NSDictionary *> *cues, d
                 }];
             } else {
                 [strongSelf writeMetadataForJob:job destination:destination];
+                if (job.folder.length != 0) YTKACENoteSyncedVideo(job.folder, job.category, job.videoID);
                 [YTKACEDownloadProgressView.sharedView finishJob:job.identifier
                     success:YES message:YTKACELocalized(@"Complete")];
                 YTKACEDownloadLog(job.identifier, @"saved path=%@",
@@ -3736,6 +4013,9 @@ static NSArray<NSDictionary *> *YTKACESpeedCues(NSArray<NSDictionary *> *cues, d
     __weak YTKACEDownloadCoordinator *weakSelf = self;
     [YTKACEFFmpegMuxer remuxVideoURL:videoURL audioURL:audioURL
         outputURL:output startTime:job.clipStart endTime:job.clipEnd completion:^(NSError *error) {
+            YTKACEDownloadCoordinator *strongSelf = weakSelf;
+            if (strongSelf != nil && [strongSelf stopJobIfCancelled:job
+                    leftovers:videoURL.URLByDeletingLastPathComponent]) return;
             if (error != nil) {
                 YTKACEDownloadLog(job.identifier, @"merge failed error=%@",
                     error.localizedDescription);

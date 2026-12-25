@@ -1,5 +1,6 @@
 #import "../Interface/AiSList.h"
 #import "../Playback/PitchControls.h"
+#import "../Playback/PitchShift.h"
 #import "DownloadCoordinator.h"
 #import "DownloadLog.h"
 #import "SABRDownloader.h"
@@ -1083,6 +1084,18 @@ static NSString *YTKACEOfflineCommandVideoID(id command) {
     return nil;
 }
 
+id YTKACESponsorActiveController(void);
+NSString *YTKACESponsorActiveVideoID(void);
+
+// Upright or square, and up to three minutes: what YouTube makes a Short of. A
+// menu in a feed doesn't say which of the two it was opened on.
+static BOOL YTKACEResponseIsShort(id response) {
+    YTKACEStreamOption *video =
+        [YTKACEStreamResolver videoOptionsFromPlayerResponse:response].firstObject;
+    const NSTimeInterval duration = [YTKACEStreamResolver durationFromPlayerResponse:response];
+    return video.width > 0 && video.height >= video.width && duration > 0.0 && duration <= 180.0;
+}
+
 static BOOL YTKACEHandleFeedDownload(id command, id view, id sender) {
     const NSInteger placement = YTKACEDownloadPlacement();
     NSString *videoID = YTKACEOfflineCommandVideoID(command);
@@ -1107,6 +1120,9 @@ static BOOL YTKACEHandleFeedDownload(id command, id view, id sender) {
     }
     if (placement != 2 && placement != 3) return NO;
     if (videoID.length == 0) return NO;
+    // The one that is playing is told by its player.
+    const BOOL playing = [YTKACESponsorActiveVideoID() isEqualToString:videoID];
+    const BOOL playsAsShort = playing && YTKACEPitchSkipsPlayer(YTKACESponsorActiveController());
     YTKACEShowNotice(YTKACELocalized(@"Preparing download"));
     YTKACEResolvePlayerResponse(videoID, ^(id response, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1118,7 +1134,8 @@ static BOOL YTKACEHandleFeedDownload(id command, id view, id sender) {
             }
             [YTKACEDownloadCoordinator.sharedCoordinator
                 showDownloadMenuForResponse:response
-                                 sourceView:anchor];
+                                 sourceView:anchor
+                                     shorts:playing ? playsAsShort : YTKACEResponseIsShort(response)];
         });
     });
     return YES;
@@ -1420,7 +1437,7 @@ static void YTKACESetPlayerResponse(id receiver,
             receiver, selector, playerResponse, cpn
         );
     }
-    YTKACEDownloadCoordinator.sharedCoordinator.playerResponse = playerResponse;
+    YTKACEDownloadCoordinator.sharedCoordinator.livePlayerResponse = playerResponse;
 }
 
 static void YTKACESetPoToken(id receiver, SEL selector, NSData *token) {

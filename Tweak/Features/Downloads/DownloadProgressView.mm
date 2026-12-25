@@ -25,6 +25,11 @@
 
 NSNotificationName const YTKACEDownloadJobsDidChangeNotification = @"YTKACEDownloadJobsDidChangeNotification";
 
+BOOL YTKACEStageIsSeparating(NSString *stage) {
+    return [@[YTKACELocalized(@"Separating audio"), YTKACELocalized(@"Waiting for the other song"),
+              YTKACELocalized(@"Getting ready (first time only)")] containsObject:stage ?: @""];
+}
+
 @implementation YTKACEDownloadProgressItem
 @end
 
@@ -175,6 +180,9 @@ NSNotificationName const YTKACEDownloadJobsDidChangeNotification = @"YTKACEDownl
 }
 
 - (UIWindow *)keyWindow {
+    // A dialog's window goes when the dialog does, and the card with it.
+    UIWindow *main = YTKACEMainWindow();
+    if (main != nil) return main;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:UIWindowScene.class] ||
             scene.activationState != UISceneActivationStateForegroundActive) continue;
@@ -322,12 +330,13 @@ NSNotificationName const YTKACEDownloadJobsDidChangeNotification = @"YTKACEDownl
         }
     }
     if (item.failed) bytes = @"";
-    NSString *stageText = item.failed && item.detail.length != 0
+    NSString *stageText = item.detail.length != 0
         ? [NSString stringWithFormat:@"%@ · %@", item.stage, item.detail] : item.stage;
     BOOL paused = YTKACEDownloadsPaused();
     BOOL inProgress = !item.failed && ![item.stage isEqualToString:YTKACELocalized(@"Complete")] &&
         ![item.stage isEqualToString:YTKACELocalized(@"Cancelled")];
-    if (paused && inProgress) stageText = YTKACELocalized(@"Paused");
+    const BOOL pausable = inProgress && !YTKACEStageIsSeparating(item.stage);
+    if (paused && pausable) stageText = YTKACELocalized(@"Paused");
     self.statusLabel.textColor = item.failed ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
     NSString *detail = [bytes stringByReplacingOccurrencesOfString:@"  •  " withString:@""];
     NSString *summary = [count stringByReplacingOccurrencesOfString:@"  •  " withString:@""];
@@ -337,7 +346,7 @@ NSNotificationName const YTKACEDownloadJobsDidChangeNotification = @"YTKACEDownl
     [details insertObject:stageText atIndex:0];
     self.statusLabel.text = [details componentsJoinedByString:@" · "];
     self.retryButton.hidden = !item.failed || self.retryHandler == nil;
-    self.pauseButton.hidden = !inProgress;
+    self.pauseButton.hidden = !pausable;
     [self.pauseButton setImage:[UIImage systemImageNamed:paused ? @"play.circle.fill" : @"pause.circle.fill"]
                       forState:UIControlStateNormal];
     // With more than this one download going, cancel asks: this one, or all.
@@ -368,7 +377,9 @@ NSNotificationName const YTKACEDownloadJobsDidChangeNotification = @"YTKACEDownl
     }
     self.renderedIdentifier = [item.identifier copy];
     self.thumbnailView.image = item.thumbnail;
+    // Nothing to cancel by then: a post YouTube is making can't be taken back.
     self.cancelButton.hidden = !item.failed && ([item.stage isEqualToString:YTKACELocalized(@"Merging")] ||
+        [item.stage isEqualToString:YTKACELocalized(@"Creating the video")] ||
         [item.stage isEqualToString:YTKACELocalized(@"Complete")] ||
         [item.stage isEqualToString:YTKACELocalized(@"Cancelled")]);
     if ([item.stage isEqualToString:YTKACELocalized(@"Downloading audio")]) {
@@ -569,7 +580,7 @@ NSNotificationName const YTKACEDownloadJobsDidChangeNotification = @"YTKACEDownl
         item.stage = success ? YTKACELocalized(@"Complete")
             : (cancelled ? YTKACELocalized(@"Cancelled") : YTKACELocalized(@"Failed"));
         item.failed = !success && !cancelled;
-        if (item.failed && message.length != 0 && ![message isEqualToString:YTKACELocalized(@"Failed")]) item.detail = message;
+        if (message.length != 0 && ![message isEqualToString:item.stage]) item.detail = message;
         item.progress = success ? 1.0 : item.progress;
         if (item.failed) {
             YTKACEDownloadLog(identifier, @"kept failed job on card detail=%@", item.detail ?: @"");
@@ -581,7 +592,9 @@ NSNotificationName const YTKACEDownloadJobsDidChangeNotification = @"YTKACEDownl
         }
         if ([self.visibleIdentifier isEqualToString:identifier]) [self renderItem:item];
         [self postChange];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+        // Longer with something to read.
+        const int64_t seconds = item.detail.length != 0 ? 4 : 2;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, seconds * (int64_t)NSEC_PER_SEC),
                        dispatch_get_main_queue(), ^{
             if (self.items[identifier] == item) [self removeItem:identifier];
         });

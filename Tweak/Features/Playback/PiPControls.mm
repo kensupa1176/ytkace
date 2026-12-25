@@ -126,7 +126,7 @@ BOOL YTKACEPiPUserStartActive(void);
             }
         }
     }
-    return YTKACEDownloadCoordinator.sharedCoordinator.playerResponse;
+    return YTKACEDownloadCoordinator.sharedCoordinator.livePlayerResponse;
 }
 
 - (id)activeYouTubePlayer {
@@ -384,13 +384,18 @@ double YTKACECurrentPlaybackRate(void);
     if (option != nil) {
         [self pauseYouTubePlayer];
         self.playerItem = [AVPlayerItem playerItemWithURL:option.URL];
-        // It carries on YouTube's video, so it keeps YouTube's pitch. At the
-        // original pitch without varispeed the item is left as it always was,
-        // and so is a Short's.
-        double pitch = YTKACEYouTubePitch();
-        if (!YTKACEPitchSkipsPlayer(self.youtubePlayer) &&
-            (fabs(pitch) >= 0.001 || YTKACEPitchFollowsSpeed())) {
-            YTKACEApplyPitchToPlayerItemAtSpeed(self.playerItem, pitch, self.fallbackRate);
+        // It carries on YouTube's video, so it keeps YouTube's pitch and
+        // effects. A Short's is left as it is.
+        if (!YTKACEPitchSkipsPlayer(self.youtubePlayer)) {
+            const double pitch = YTKACEYouTubePitch();
+            double speed = self.fallbackRate;
+            if ([option.mimeType isEqualToString:@"application/x-mpegURL"]) {
+                // HLS can't be processed, so nothing adds what the speed leaves
+                // of the pitch. The speed helps only if it alone comes closer.
+                const double shift = 12.0 * log2(speed);
+                if (!(fabs(shift - pitch) < fabs(pitch))) speed = 1.0;
+            }
+            YTKACEApplyPitchToPlayerItemAtSpeed(self.playerItem, pitch, speed);
         }
         self.player = [AVPlayer playerWithPlayerItem:self.playerItem];
         self.player.volume = 0.0;

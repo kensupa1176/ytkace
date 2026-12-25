@@ -1024,6 +1024,8 @@ static void YTKACEStoreCompleted(NSURL *URL, NSTimeInterval duration,
 
 - (void)setPlaybackRate:(float)playbackRate {
     _playbackRate = MAX(0.25f, MIN(playbackRate, 5.0f));
+    // Picture in Picture's own button starts the player again at this speed.
+    if (@available(iOS 16.0, *)) self.player.defaultRate = _playbackRate;
     // How much of the pitch the speed takes on changes with it.
     [self applyPitchToItem:self.player.currentItem];
     if (self.player.rate != 0.0f) {
@@ -1053,8 +1055,7 @@ static void YTKACEStoreCompleted(NSURL *URL, NSTimeInterval duration,
     double semitones = self.pitch;
     // 1 at the original pitch, so there a new speed never touches the item.
     double speed = follows ? 1.0 : YTKACEPitchSharedSpeed(semitones, self.playbackRate);
-    BOOL fresh = item != self.pitchItem;
-    if (!fresh && fabs(self.pitchItemSemitones - semitones) < 0.001 &&
+    if (item == self.pitchItem && fabs(self.pitchItemSemitones - semitones) < 0.001 &&
         fabs(self.pitchItemSpeed - speed) < 0.001 &&
         self.pitchItemFollowsSpeed == follows) {
         return;
@@ -1064,9 +1065,6 @@ static void YTKACEStoreCompleted(NSURL *URL, NSTimeInterval duration,
     self.pitchItemSemitones = semitones;
     self.pitchItemSpeed = speed;
     self.pitchItemFollowsSpeed = follows;
-    // A new file at the original pitch, without varispeed, plays as it
-    // always did.
-    if (fresh && fabs(semitones) < 0.001 && !follows) return;
     YTKACEApplyPitchToPlayerItemAtSpeed(item, semitones, speed);
 }
 
@@ -2377,7 +2375,7 @@ static BOOL YTKACECanForceOrientation(void) {
     self.captionButton.hidden = self.captionChoices.count <= 1;
     self.captionButton.tintColor = self.captionIndex != 0
         ? UIColor.systemRedColor : UIColor.whiteColor;
-    self.speedDetail.text = [NSString stringWithFormat:@"· %.2gx", self.session.playbackRate];
+    self.speedDetail.text = [NSString stringWithFormat:@"· %gx", self.session.playbackRate];
     self.pitchDetail.text = [NSString stringWithFormat:@"· %@", YTKACEPitchLabel(self.session.pitch)];
     if (self.session.pauseAtEnd) {
         self.sleepDetail.text = YTKACELocalized(@"· End of track");
@@ -2773,7 +2771,7 @@ static BOOL YTKACECanForceOrientation(void) {
     NSUInteger selected = 0;
     for (NSUInteger index = 0; index < speeds.count; index++) {
         NSNumber *speed = speeds[index];
-        [titles addObject:[NSString stringWithFormat:@"%.2gx", speed.floatValue]];
+        [titles addObject:[NSString stringWithFormat:@"%gx", speed.floatValue]];
         if (fabs(speed.floatValue - self.session.playbackRate) < 0.01) {
             selected = index;
         }

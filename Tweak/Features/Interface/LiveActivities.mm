@@ -438,6 +438,12 @@ static NSMutableSet<NSString *> *YTKACELiveFailedJobs;
 static NSUInteger YTKACELiveCompletedCount;
 static NSUInteger YTKACELiveCancelledCount;
 
+// A file of the library being taken apart isn't a download, and stands still
+// while YouTube is away, which is when these are looked at.
+static BOOL YTKACELiveIsDownload(NSDictionary *job) {
+    return ![[job[@"identifier"] description] hasPrefix:@"stem-"];
+}
+
 static void YTKACELiveRecordOutcomes(void) {
     if (YTKACELiveJobStates == nil) {
         YTKACELiveJobStates = [NSMutableDictionary dictionary];
@@ -449,7 +455,7 @@ static void YTKACELiveRecordOutcomes(void) {
         if (![identifier isKindOfClass:NSString.class]) continue;
         [present addObject:identifier];
         // A post of a saved clip isn't a download of its own.
-        if ([identifier hasPrefix:@"upload-"]) continue;
+        if ([identifier hasPrefix:@"upload-"] || !YTKACELiveIsDownload(job)) continue;
         NSString *state = [job[@"failed"] boolValue] ? @"failed"
             : ([job[@"stage"] isEqual:YTKACELocalized(@"Cancelled")] ? @"cancelled"
             : ([job[@"stage"] isEqual:YTKACELocalized(@"Complete")] ? @"complete" : @"running"));
@@ -507,7 +513,7 @@ static void YTKACEPushDownloadActivity(void) {
     NSDictionary *current = nil;
     for (NSDictionary *job in YTKACEDownloadProgressView.sharedView.jobSnapshot) {
         if (![job[@"failed"] boolValue] && [job[@"progress"] doubleValue] < 1.0 &&
-            ![job[@"stage"] isEqual:YTKACELocalized(@"Cancelled")]) {
+            ![job[@"stage"] isEqual:YTKACELocalized(@"Cancelled")] && YTKACELiveIsDownload(job)) {
             current = job;
             break;
         }
@@ -626,8 +632,11 @@ static void YTKACEScheduleDownloadActivity(void) {
 
 void YTKACELiveActivityBatch(NSString *name, NSUInteger done, NSUInteger total, BOOL active) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        // A new or resumed playlist times itself from here.
-        if (active && !YTKACELiveBatchActive) YTKACELiveEtaStart = 0.0;
+        // A new or resumed playlist times itself from here, and so does one
+        // that has waited for another to end.
+        if (active && (!YTKACELiveBatchActive || done < YTKACELiveBatchDone)) {
+            YTKACELiveEtaStart = 0.0;
+        }
         YTKACELiveBatchName = [name copy];
         YTKACELiveBatchDone = done;
         YTKACELiveBatchTotal = total;

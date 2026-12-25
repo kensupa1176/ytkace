@@ -8,7 +8,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 // Takes a song apart: the drums, the bass, the voice, or everything but the
 // voice. A model does the work, so it runs over a file that has been
-// downloaded, not while something plays. iOS 16 and up.
+// downloaded, not while something plays. iOS 17 and up.
 
 typedef NS_ENUM(NSInteger, YTKACEStemKind) {
     YTKACEStemBacking = 0,  // everything but the voice
@@ -26,31 +26,15 @@ FOUNDATION_EXPORT NSString *YTKACEStemKindName(YTKACEStemKind kind);
 // The suffix put on the file that is written, like " [Bass]".
 FOUNDATION_EXPORT NSString *YTKACEStemKindSuffix(YTKACEStemKind kind);
 
-// Where the model file lives once it has been fetched, and whether it is
-// there. The model is fetched the first time it is needed, not shipped.
-FOUNDATION_EXPORT BOOL YTKACEStemModelReady(void);
-// About 23 MB, or 45 MB for the exact one.
-FOUNDATION_EXPORT unsigned long long YTKACEStemModelBytes(void);
-// The lighter model returned nothing but silence in Apple's simulator, and
-// nobody has said whether an iPhone does the same. When that happens, this
-// turns on the exact one, which is twice the size, and the next fetch brings
-// it instead.
-FOUNDATION_EXPORT BOOL YTKACEStemModelUsesExact(void);
-FOUNDATION_EXPORT void YTKACESetStemModelUsesExact(BOOL exact);
-// Fetches and prepares the model. `progress` runs on the main queue with
-// 0...1; `completion` on the main queue. Calling it while a fetch is running
-// joins that one instead of starting a second.
-FOUNDATION_EXPORT void YTKACEFetchStemModel(void (^_Nullable progress)(double fraction),
-                                            void (^_Nullable completion)(BOOL ready,
-                                                                         NSString *_Nullable error));
-// Throws the model file away, for the setting that frees the space.
-FOUNDATION_EXPORT BOOL YTKACERemoveStemModel(void);
+// YES on iOS 17 and up, where the model can run at all.
+FOUNDATION_EXPORT BOOL YTKACEStemSeparationAvailable(void);
 
 // Writes `kind` of `input` (any audio file iOS can read) to `output` as an
 // m4a. Both blocks run on the main queue. `cancelled` is asked often and from
-// a background queue; returning YES stops the work and leaves no output.
-// The model is fetched first when it isn't there yet, and its progress
-// counts as the first part of `progress`.
+// a background queue; returning YES stops the work and leaves no output. While
+// YouTube is in the background the work waits, and goes on when it's back.
+// `output` has to be in a folder of its own: a file iOS doesn't open as audio
+// is unpacked beside it first.
 FOUNDATION_EXPORT void YTKACESeparateStem(NSURL *input,
                                           NSURL *output,
                                           YTKACEStemKind kind,
@@ -58,8 +42,14 @@ FOUNDATION_EXPORT void YTKACESeparateStem(NSURL *input,
                                           BOOL (^_Nullable cancelled)(void),
                                           void (^completion)(BOOL saved,
                                                              NSString *_Nullable error));
+// YES while one is being taken apart; there is only ever one.
+FOUNDATION_EXPORT BOOL YTKACEStemSeparationRunning(void);
 
-// YES on iOS 16 and up, where the model can run at all.
-FOUNDATION_EXPORT BOOL YTKACEStemSeparationAvailable(void);
+// The model has to be compiled once on the iPhone before it runs, which the
+// first separation does. NO until then, for saying why that one takes longer.
+FOUNDATION_EXPORT BOOL YTKACEStemModelReady(void);
+// Deletes what that left on the disk, and answers how much it was; the next
+// separation makes it again. 0 while one is running.
+FOUNDATION_EXPORT unsigned long long YTKACEPurgeStemModel(void);
 
 NS_ASSUME_NONNULL_END

@@ -1,4 +1,5 @@
 #import "DownloadControl.h"
+#import "ClipUploader.h"
 #import "DownloadCoordinator.h"
 #import "DownloadLog.h"
 #import "DownloadProgressView.h"
@@ -105,6 +106,7 @@ void YTKACEStopAllDownloads(void) {
         YTKACEStopPlaylistDownload();
         YTKACELiveActivityDownloadsStopped();
         [YTKACEDownloadCoordinator.sharedCoordinator cancelAllJobs];
+        YTKACECancelClipUploads();
         NSMutableSet<NSURLSessionTask *> *tasks = YTKACEDownloadTasks();
         @synchronized (tasks) {
             for (NSURLSessionTask *task in tasks) [task cancel];
@@ -150,6 +152,7 @@ void YTKACEInstallDownloadControls(void) {
                                                      queue:NSOperationQueue.mainQueue
                                                 usingBlock:^(__unused NSNotification *note) {
         if (YTKACEDownloadsPaused() && !YTKACEPlaylistDownloadIsRunning() &&
+            !YTKACEClipUploadsActive() &&
             YTKACEDownloadCoordinator.sharedCoordinator.activeJobCount == 0) {
             YTKACEResumeDownloads();
         }
