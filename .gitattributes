@@ -1,2 +1,4 @@
 # Built extensions, kept byte for byte.
 Prebuilt/** -text
+# The separation model, checked by its SHA-256.
+Resources/YTKACE.bundle/Stem/** -text

@@ -54,9 +54,37 @@ How to raise YouTube's volume past 100% in `Tweak/Features/Playback/YouTubeVolum
 
 ## SCNet separation model
 
-Separate Audio runs `SCNet`, a Core ML conversion of a music source separation model that writes four parts: drums, bass, other and vocals. The weights are **not shipped in the build**: `Tweak/Features/Downloads/StemModel.mm` fetches the three files of the `.mlpackage` on first use from a pinned commit of [simopa71/preso-stems](https://huggingface.co/simopa71/preso-stems), checks their size and SHA-256, and compiles them on the device. Two builds live there and the Accurate Model setting picks between them: `SCNet_fp16.mlpackage` (about 23 MB) by default, `SCNet_fp32.mlpackage` (about 45 MB) when it is on. Only the STFT around the model and the overlap-add that rebuilds the sound were written for YTKACE.
+Separate Vocals and Backing, and Backing Track Only in the download menu, run `SCNet`, a Core ML conversion of a music source separation model that writes four parts: drums, bass, other and vocals. It is shipped in the build, unmodified, as `Resources/YTKACE.bundle/Stem/SCNet_fp32.mlpackage` (about 45 MB), and compiled on the device the first time a song is taken apart. The conversion is `SCNet_fp32.mlpackage` from [simopa71/preso-stems](https://huggingface.co/simopa71/preso-stems), as it was published in December 2026; that page has since been taken down. Its files have these SHA-256 sums:
+
+- `Manifest.json`: `ec12c22b1fde29a7427e665c223d9f69fa5987f7759d6b61cf1d4a19a41d5dea`
+- `Data/com.apple.CoreML/model.mlmodel`: `1a96b1efe357797abca675f0d854924a6056b7cc8785ebe4725febd9aae124d0`
+- `Data/com.apple.CoreML/weights/weight.bin`: `19068667fcbdb502673e9b15a3887170303b4c5aac99550dc923ad11f794cd37`
+
+Only the STFT around the model and the overlap-add that rebuilds the sound were written for YTKACE.
 
 The model itself is **SCNet**, by **Weinan Tong** and the other authors of *SCNet: Sparse Compression Network for Music Source Separation*, published at [starrytong/SCNet](https://github.com/starrytong/SCNet) and trained on MUSDB18-HQ. Both the code and the trained weights are released under the MIT licence: asked about redistribution in [issue #35](https://github.com/starrytong/SCNet/issues/35) of that repository, the author stated that the trained weights are MIT as well and may be passed on, converted formats included, with attribution. The Core ML conversion is released under the MIT licence too. MUSDB18-HQ, the data the weights were trained on, is itself licensed for research and education.
+
+> MIT License
+>
+> Copyright (c) 2024 starrytong
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy
+> of this software and associated documentation files (the "Software"), to deal
+> in the Software without restriction, including without limitation the rights
+> to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+> copies of the Software, and to permit persons to whom the Software is
+> furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all
+> copies or substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+> IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+> FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+> AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+> LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+> OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+> SOFTWARE.
 
 ## Apple frameworks
 
