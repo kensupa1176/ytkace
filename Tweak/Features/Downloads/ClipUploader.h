@@ -6,10 +6,17 @@ NS_ASSUME_NONNULL_BEGIN
 FOUNDATION_EXPORT NSTimeInterval YTKACEParseClipTime(NSString *text);
 FOUNDATION_EXPORT NSString *YTKACEClipTimeText(NSTimeInterval seconds);
 
-// Uploads a clip to the signed-in account's channel with the title,
-// description and privacy set in Downloads. info: title, author, videoID,
-// start, end. The file is removed afterwards when deleteWhenDone.
+// Uploads a clip to the signed-in account's channel. info: title, author,
+// videoID, start, end, and what the range sheet picked for this one post:
+// postTitle, and privacy (0 private, 1 unlisted, 2 public). Without those, and
+// for the description, what Downloads has set is used. The file is removed
+// afterwards when deleteWhenDone.
 FOUNDATION_EXPORT void YTKACEUploadClip(NSURL *file, NSDictionary *info, BOOL deleteWhenDone);
+// The title a clip gets on its own: the one set in Downloads, filled in from
+// the same info.
+FOUNDATION_EXPORT NSString *YTKACEClipAutomaticTitle(NSDictionary *info);
+// The privacy set in Downloads.
+FOUNDATION_EXPORT NSInteger YTKACEClipDefaultPrivacy(void);
 FOUNDATION_EXPORT BOOL YTKACEClipUploadsActive(void);
 // The retry button of a failed post's card: posts the clip again. NO when
 // identifier isn't a post's, so it's retried as a download instead.

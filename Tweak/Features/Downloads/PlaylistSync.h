@@ -20,6 +20,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, copy) NSString *title;
 // The video ids that were downloaded, in the playlist's order.
 @property(nonatomic, copy) NSArray<NSString *> *videoIDs;
+// The ones left out when picking what to download. They were seen and not
+// wanted, so a check doesn't call them new; picking them later takes them off.
+@property(nonatomic, copy, nullable) NSArray<NSString *> *skippedIDs;
 // What the files were downloaded with, so an addition matches them.
 @property(nonatomic, copy, nullable) NSString *quality;
 @property(nonatomic, assign) BOOL audioOnly;
@@ -31,6 +34,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, copy, nullable) NSArray<NSString *> *pendingIDs;
 @end
 
+// Posted on the main queue when anything written down has changed, for a
+// screen that is showing it.
+FOUNDATION_EXPORT NSNotificationName const YTKACESyncedPlaylistsDidChangeNotification;
+
 // Everything written down, newest first. A playlist whose folder is gone is
 // dropped on the way.
 FOUNDATION_EXPORT NSArray<YTKACESyncedPlaylist *> *YTKACESyncedPlaylists(void);
@@ -38,22 +45,29 @@ FOUNDATION_EXPORT YTKACESyncedPlaylist *_Nullable YTKACESyncedPlaylistForFolder(
                                                                                 NSString *category);
 // Writes down a playlist that has just been downloaded (or adds to one that
 // was). Saving to Photos leaves nothing in the library, so those aren't
-// written down.
+// written down. `skippedIDs` are the playlist's videos that weren't picked.
 FOUNDATION_EXPORT void YTKACERememberSyncedPlaylist(NSString *playlistID,
                                                     NSString *title,
                                                     NSString *category,
                                                     NSString *folder,
                                                     NSArray<NSString *> *videoIDs,
+                                                    NSArray<NSString *> *skippedIDs,
                                                     NSString *_Nullable quality,
                                                     BOOL audioOnly,
                                                     NSDate *_Nullable orderBase);
 FOUNDATION_EXPORT void YTKACEForgetSyncedPlaylist(NSString *playlistID, NSString *category);
+// How many videos or songs its folder holds now, additions included.
+FOUNDATION_EXPORT NSUInteger YTKACESyncedPlaylistFileCount(YTKACESyncedPlaylist *playlist);
+// Additions that were offered and not picked: they aren't offered again.
+FOUNDATION_EXPORT void YTKACESkipPlaylistAdditions(YTKACESyncedPlaylist *playlist,
+                                                   NSArray<NSString *> *videoIDs);
 
 // Looks the playlist up again and reports what is in it but not in the folder.
 // Only videos that can still be played are counted; one that has been made
-// private or taken down is not an addition. `completion` runs on the main
-// queue. `error` is set when the playlist couldn't be read, and `additions`
-// is then nil (not an empty list, which means "nothing new").
+// private or taken down is not an addition. What it finds is written down as
+// the playlist's `pendingIDs`. `completion` runs on the main queue. `error` is
+// set when the playlist couldn't be read, and `additions` is then nil (not an
+// empty list, which means "nothing new").
 FOUNDATION_EXPORT void YTKACECheckPlaylistForAdditions(YTKACESyncedPlaylist *playlist,
                                                        void (^completion)(NSArray<NSDictionary *> *_Nullable additions,
                                                                           NSString *_Nullable error));

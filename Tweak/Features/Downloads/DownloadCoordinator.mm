@@ -66,6 +66,8 @@
 @property(nonatomic, assign) NSTimeInterval clipEnd;
 @property(nonatomic, assign) BOOL uploadsClip;
 @property(nonatomic, copy, nullable) NSString *clipSourceTitle;
+// The title and privacy the range sheet picked for the post.
+@property(nonatomic, copy, nullable) NSDictionary *clipPost;
 // Each method falls back to the other once: Direct when SABR gives up, SABR
 // when Direct does. sabrError keeps SABR's reason for the card.
 @property(nonatomic, assign) BOOL triedDirect;
@@ -282,8 +284,9 @@ static NSString *YTKACEDownloadEffectSuffix(NSDictionary *effect) {
 }
 
 // Same as Playback: YouTube's pitch, and its speed too while pitch follows
-// speed there.
-static NSDictionary *YTKACEPlaybackDownloadEffect(void) {
+// speed there. Shorts play as uploaded, so for them that changes nothing.
+static NSDictionary *YTKACEPlaybackDownloadEffect(BOOL shorts) {
+    if (shorts) return @{@"semitones": @0.0, @"speed": @1.0, @"same": @YES};
     double speed = 1.0;
     if (YTKACEPitchFollowsSpeed()) {
         const double rate = YTKACECurrentPlaybackRate();
@@ -295,9 +298,9 @@ static NSDictionary *YTKACEPlaybackDownloadEffect(void) {
 
 // A freshly opened download menu starts here: off, or Same as Playback when
 // the Downloads setting says so.
-static NSDictionary *YTKACEDefaultDownloadEffect(void) {
+static NSDictionary *YTKACEDefaultDownloadEffect(BOOL shorts) {
     return [YTKACEPreferenceObject(YTKACEDownloadPitchKey) integerValue] == 1
-        ? YTKACEPlaybackDownloadEffect() : nil;
+        ? YTKACEPlaybackDownloadEffect(shorts) : nil;
 }
 
 // FFmpeg here has no Opus decoder and iOS isn't sure to have one, so Pitch
@@ -521,6 +524,8 @@ static void YTKACECopyStemArtwork(NSURL *input, NSURL *destination) {
 @property(nonatomic, copy, nullable) NSDictionary *pendingClip;
 // Pitch picked in the download menu, until a download takes it.
 @property(nonatomic, copy, nullable) NSDictionary *pendingAudioEffect;
+// The menu showing is the Shorts one.
+@property(nonatomic, assign) BOOL pendingShorts;
 // The song being taken apart, and the last one that failed, kept so the
 // card's retry can start it again.
 @property(nonatomic, strong, nullable) YTKACEStemJob *stemJob;
@@ -1194,7 +1199,8 @@ void YTKACESaveVideoToPhotosFileWithDate(NSURL *url, NSDate *date,
     self.pendingClip = nil;
     // A fresh menu starts from the Downloads setting; coming back from the
     // Pitch picker goes straight to the sheet and keeps the choice.
-    self.pendingAudioEffect = YTKACEDefaultDownloadEffect();
+    self.pendingShorts = NO;
+    self.pendingAudioEffect = YTKACEDefaultDownloadEffect(NO);
     UIView *anchor = self.externalSourceView ?: button;
     id currentResponse = self.externalResponse
         ? self.externalResponse : [self videoPlayerResponseFromView:button];
@@ -1247,7 +1253,7 @@ void YTKACESaveVideoToPhotosFileWithDate(NSURL *url, NSDate *date,
                     [weakSelf startAudioDownload];
                 }];
             }],
-        [self sheetAction:YTKACELocalized(@"Download a Range") icon:@"scissors"
+        [self sheetAction:YTKACELocalized(@"Download or Post a Range") icon:@"scissors"
             secondary:chevron handler:^{
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                     (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -1344,7 +1350,7 @@ void YTKACESaveVideoToPhotosFileWithDate(NSURL *url, NSDate *date,
             effect:@{@"semitones": @0.0, @"speed": speedValue}
             selected:isCurrent(0.0, speed) reopen:reopen]];
     }
-    NSDictionary *playback = YTKACEPlaybackDownloadEffect();
+    NSDictionary *playback = YTKACEPlaybackDownloadEffect(self.pendingShorts);
     NSString *playbackTitle = [NSString stringWithFormat:@"%@ · %@",
         YTKACELocalized(@"Same as Playback"), YTKACEDownloadEffectText(playback)];
     [actions addObject:[self audioEffectChoice:playbackTitle icon:@"play.circle"
@@ -1716,7 +1722,8 @@ void YTKACESaveVideoToPhotosFileWithDate(NSURL *url, NSDate *date,
     self.playerResponse = response;
     self.downloadSourceView = sourceView;
     self.pendingClip = nil;
-    self.pendingAudioEffect = YTKACEDefaultDownloadEffect();
+    self.pendingShorts = YES;
+    self.pendingAudioEffect = YTKACEDefaultDownloadEffect(YES);
     [self presentShortsSheetFromView:sourceView];
 }
 
@@ -2310,13 +2317,20 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     YTKACEClipRangeController *picker = [[YTKACEClipRangeController alloc]
         initWithTitle:[YTKACEStreamResolver titleFromPlayerResponse:response]
              duration:duration start:now end:end
-              handler:^(NSTimeInterval from, NSTimeInterval to, BOOL audioOnly, BOOL upload) {
+              handler:^(NSTimeInterval from, NSTimeInterval to, BOOL audioOnly, NSDictionary *post) {
         YTKACEDownloadCoordinator *strongSelf = weakSelf;
         if (strongSelf == nil) return;
         strongSelf.playerResponse = response;
-        strongSelf.pendingClip = @{@"videoID": videoID, @"start": @(from), @"end": @(to),
-                                   @"upload": @(upload), @"time": @(NSDate.date.timeIntervalSince1970)};
-        YTKACEDownloadLog(@"clip", @"range %.1f-%.1f audio=%d upload=%d", from, to, audioOnly, upload);
+        NSMutableDictionary *clip = [@{@"videoID": videoID, @"start": @(from), @"end": @(to),
+                                       @"time": @(NSDate.date.timeIntervalSince1970)} mutableCopy];
+        if (post != nil) {
+            clip[@"post"] = post;
+            // Only the video's own sound is posted, which the sheet says.
+            strongSelf.pendingAudioEffect = nil;
+        }
+        strongSelf.pendingClip = clip;
+        YTKACEDownloadLog(@"clip", @"range %.1f-%.1f audio=%d post=%d privacy=%@", from, to, audioOnly,
+                          post != nil, post[@"privacy"] ?: @"-");
         if (audioOnly) {
             [strongSelf resolveAudioDestinationFromView:anchor then:^{
                 [weakSelf startAudioDownload];
@@ -2327,6 +2341,12 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
             }];
         }
     }];
+    picker.postInfo = @{
+        @"title": [YTKACEStreamResolver titleFromPlayerResponse:response] ?: @"",
+        @"author": [YTKACEStreamResolver authorFromPlayerResponse:response] ?: @"",
+        @"videoID": videoID
+    };
+    picker.postDropsEffects = YTKACEDownloadEffectActive(self.pendingAudioEffect);
     if (live) {
         picker.chapters = YTKACEVideoChapters(duration);
         picker.currentTime = ^NSTimeInterval {
@@ -2356,8 +2376,12 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     job.clipStart = [clip[@"start"] doubleValue];
     job.clipEnd = [clip[@"end"] doubleValue];
     // A clip with Pitch isn't posted: its sound is no longer the video's.
-    job.uploadsClip = [clip[@"upload"] boolValue] && !job.audioOnly && job.audioEffect == nil;
-    job.clipSourceTitle = job.title;
+    NSDictionary *post = clip[@"post"];
+    job.uploadsClip = post != nil && !job.audioOnly && job.audioEffect == nil;
+    job.clipPost = post;
+    // Not the file's name, which has had some characters replaced.
+    NSString *sourceTitle = [YTKACEStreamResolver titleFromPlayerResponse:job.playerResponse];
+    job.clipSourceTitle = sourceTitle.length != 0 ? sourceTitle : job.title;
     NSString *range = [NSString stringWithFormat:@"%@〜%@", YTKACEClipTimeText(job.clipStart),
                        YTKACEClipTimeText(job.clipEnd)];
     job.title = [NSString stringWithFormat:@"%@ [%@]", job.title ?: @"",
@@ -2374,6 +2398,7 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
         @"end": @(job.clipEnd)
     } mutableCopy];
     if (job.thumbnailURL != nil) info[@"thumbnailURL"] = job.thumbnailURL;
+    if (job.clipPost != nil) [info addEntriesFromDictionary:job.clipPost];
     return info;
 }
 
@@ -2475,6 +2500,7 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     job.clipEnd = old.clipEnd;
     job.uploadsClip = old.uploadsClip;
     job.clipSourceTitle = old.clipSourceTitle;
+    job.clipPost = old.clipPost;
     job.audioEffect = old.audioEffect;
     YTKACEDownloadLog(job.identifier, @"retry of %@", identifier);
     if (![self hasStorageForJob:job]) {
@@ -2683,7 +2709,7 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
     NSDictionary *previousClip = self.pendingClip;
     NSString *videoID = [YTKACEStreamResolver videoIDFromPlayerResponse:response] ?: @"";
     self.pendingClip = clipEnd > clipStart
-        ? @{@"videoID": videoID, @"start": @(clipStart), @"end": @(clipEnd), @"upload": @NO,
+        ? @{@"videoID": videoID, @"start": @(clipStart), @"end": @(clipEnd),
             @"time": @(NSDate.date.timeIntervalSince1970)}
         : nil;
     self.pendingResult = result;

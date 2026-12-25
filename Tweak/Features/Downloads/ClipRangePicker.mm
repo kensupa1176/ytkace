@@ -3,10 +3,19 @@
 #import "../../Runtime/Localization.h"
 #import "../../UI/Assets.h"
 
-// Download a Range. The sheet stays at half height so the video above it
-// keeps showing: dragging a handle moves the player to that frame, and
-// Preview plays the range once.
+// Download a Range. The sheet is no taller than leaves the video above it
+// showing: dragging a handle moves the player to that frame, and Preview plays
+// the range once. What becomes of the range (a video, audio, or a post) is
+// picked at the bottom, which never scrolls away.
 
+static NSString *const YTKACEClipSheetDetent = @"YTKACEClipRange";
+static const CGFloat YTKACEClipSheetMargin = 18.0;
+static const CGFloat YTKACEClipSheetTop = 22.0;
+static const CGFloat YTKACEClipSheetGap = 10.0;
+static const NSUInteger YTKACEClipTitleLength = 100;
+// The choices at the bottom of the sheet.
+static const NSInteger YTKACEClipKindAudio = 1;
+static const NSInteger YTKACEClipKindPost = 2;
 static const NSTimeInterval YTKACEClipMinimumLength = 0.5;
 static const CGFloat YTKACEClipHandleWidth = 16.0;
 
@@ -570,7 +579,7 @@ static UIView *YTKACEClipPlainView(void) {
 
 #pragma mark - Sheet
 
-@interface YTKACEClipRangeController ()
+@interface YTKACEClipRangeController () <UITextFieldDelegate>
 @property(nonatomic, copy) NSString *videoTitle;
 @property(nonatomic, assign) NSTimeInterval duration;
 @property(nonatomic, assign) NSTimeInterval start;
@@ -592,9 +601,16 @@ static UIView *YTKACEClipPlainView(void) {
 @property(nonatomic, assign) CFTimeInterval repeatBegan;
 @property(nonatomic, strong) UIButton *previewButton;
 @property(nonatomic, strong) UIButton *downloadButton;
+@property(nonatomic, strong) UIStackView *content;
+@property(nonatomic, strong) UIStackView *footer;
 @property(nonatomic, strong) UISegmentedControl *kindControl;
-@property(nonatomic, strong) UIView *uploadRow;
-@property(nonatomic, strong) UISwitch *uploadSwitch;
+@property(nonatomic, strong) UIView *postForm;
+@property(nonatomic, strong) UISegmentedControl *privacyControl;
+@property(nonatomic, strong) UITextField *titleField;
+@property(nonatomic, strong) UIButton *titleButton;
+// The post's title follows the range until it's typed over.
+@property(nonatomic, assign) BOOL titleEdited;
+@property(nonatomic, copy) NSString *detentBeforeTyping;
 @property(nonatomic, strong) NSTimer *timer;
 @property(nonatomic, assign) BOOL previewing;
 @property(nonatomic, assign) BOOL previewReachedRange;
@@ -685,7 +701,9 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     self.view.tintColor = YTKACEAccentColor();
 
     UILabel *heading = YTKACEClipLabel([UIFont systemFontOfSize:17.0 weight:UIFontWeightBold], UIColor.labelColor);
-    heading.text = YTKACELocalized(@"Download a Range");
+    heading.text = YTKACELocalized(@"Download or Post a Range");
+    heading.adjustsFontSizeToFitWidth = YES;
+    heading.minimumScaleFactor = 0.8;
     UILabel *subtitle = YTKACEClipLabel([UIFont systemFontOfSize:13.0], UIColor.secondaryLabelColor);
     subtitle.text = self.videoTitle;
     subtitle.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -792,21 +810,8 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
         [arranged addObject:[self scrollingRow:chapterButtons]];
     }
 
-    self.kindControl = [[UISegmentedControl alloc] initWithItems:@[YTKACELocalized(@"Video"),
-                                                                   YTKACELocalized(@"Audio")]];
-    self.kindControl.selectedSegmentIndex = 0;
-    [self.kindControl addTarget:self action:@selector(kindChanged) forControlEvents:UIControlEventValueChanged];
-    [arranged addObject:self.kindControl];
-
-    UILabel *uploadLabel = YTKACEClipLabel([UIFont systemFontOfSize:15.0], UIColor.labelColor);
-    uploadLabel.text = YTKACELocalized(@"Post to YouTube After Download");
-    uploadLabel.numberOfLines = 2;
-    self.uploadSwitch = [UISwitch new];
-    [self.uploadSwitch setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    self.uploadRow = [self row:@[uploadLabel, self.uploadSwitch] spacing:12.0];
-    [arranged addObject:self.uploadRow];
-
     UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:arranged];
+    self.content = stack;
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 14.0;
     [stack setCustomSpacing:18.0 afterView:header];
@@ -818,6 +823,7 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     scroll.alwaysBounceVertical = YES;
     // The handles follow the finger from the first touch.
     scroll.delaysContentTouches = NO;
+    scroll.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     [scroll addSubview:stack];
     [self.view addSubview:scroll];
 
@@ -834,29 +840,114 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     [self.downloadButton addTarget:self action:@selector(downloadTapped) forControlEvents:UIControlEventTouchUpInside];
     UIStackView *actions = [self row:@[self.previewButton, self.downloadButton] spacing:10.0];
     actions.alignment = UIStackViewAlignmentFill;
-    actions.translatesAutoresizingMaskIntoConstraints = NO;
     NSLayoutConstraint *previewWidth = [self.previewButton.widthAnchor constraintEqualToAnchor:actions.widthAnchor
                                                                                     multiplier:0.34];
     previewWidth.priority = UILayoutPriorityRequired - 1;
     previewWidth.active = YES;
-    [self.view addSubview:actions];
+
+    self.kindControl = [[UISegmentedControl alloc] initWithItems:@[YTKACELocalized(@"Video"),
+                                                                   YTKACELocalized(@"Audio"),
+                                                                   YTKACELocalized(@"Post to YouTube")]];
+    self.kindControl.apportionsSegmentWidthsByContent = YES;
+    self.kindControl.selectedSegmentIndex = 0;
+    [self.kindControl addTarget:self action:@selector(kindChanged) forControlEvents:UIControlEventValueChanged];
+    self.postForm = [self makePostForm];
+    self.postForm.hidden = YES;
+    self.footer = [[UIStackView alloc] initWithArrangedSubviews:@[self.kindControl, self.postForm, actions]];
+    self.footer.axis = UILayoutConstraintAxisVertical;
+    self.footer.spacing = 12.0;
+    self.footer.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.footer];
+    UIView *line = [UIView new];
+    line.backgroundColor = UIColor.separatorColor;
+    line.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:line];
+    // Above the keyboard while the title is typed. On a phone on its side that
+    // may leave too little room, and the buttons then stay under the keyboard.
+    NSLayoutConstraint *footerBottom = [self.footer.bottomAnchor
+        constraintEqualToAnchor:self.view.keyboardLayoutGuide.topAnchor constant:-YTKACEClipSheetGap];
+    footerBottom.priority = UILayoutPriorityRequired - 1;
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
         [scroll.topAnchor constraintEqualToAnchor:self.view.topAnchor],
         [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
         [scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
-        [scroll.bottomAnchor constraintEqualToAnchor:actions.topAnchor constant:-8.0],
-        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:22.0],
-        [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-8.0],
-        [stack.leadingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.leadingAnchor constant:18.0],
-        [stack.trailingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.trailingAnchor constant:-18.0],
-        [actions.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:18.0],
-        [actions.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-18.0],
-        [actions.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-10.0],
+        [scroll.bottomAnchor constraintEqualToAnchor:line.topAnchor],
+        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:YTKACEClipSheetTop],
+        [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor
+                                           constant:-YTKACEClipSheetGap],
+        [stack.leadingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.leadingAnchor
+                                            constant:YTKACEClipSheetMargin],
+        [stack.trailingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.trailingAnchor
+                                             constant:-YTKACEClipSheetMargin],
+        [line.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [line.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [line.heightAnchor constraintEqualToConstant:0.5],
+        [self.footer.topAnchor constraintEqualToAnchor:line.bottomAnchor constant:YTKACEClipSheetGap],
+        [self.footer.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:YTKACEClipSheetMargin],
+        [self.footer.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-YTKACEClipSheetMargin],
+        footerBottom,
         [actions.heightAnchor constraintEqualToConstant:54.0],
     ]];
     [self refresh];
+}
+
+// The post's privacy and title, there while Post to YouTube is picked. Both
+// start from what Downloads has set, and what's changed here is for this post.
+- (UIView *)makePostForm {
+    UIFont *small = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+    UILabel *privacyLabel = YTKACEClipLabel(small, UIColor.secondaryLabelColor);
+    privacyLabel.text = YTKACELocalized(@"Privacy");
+    [privacyLabel setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    self.privacyControl = [[UISegmentedControl alloc] initWithItems:@[YTKACELocalized(@"Private"),
+                                                                      YTKACELocalized(@"Unlisted"),
+                                                                      YTKACELocalized(@"Public")]];
+    self.privacyControl.selectedSegmentIndex = YTKACEClipDefaultPrivacy();
+    [self.privacyControl addTarget:self action:@selector(refresh) forControlEvents:UIControlEventValueChanged];
+    UIStackView *privacyRow = [self row:@[privacyLabel, self.privacyControl] spacing:12.0];
+
+    UILabel *titleLabel = YTKACEClipLabel(small, UIColor.secondaryLabelColor);
+    titleLabel.text = YTKACELocalized(@"Title");
+    UIButtonConfiguration *configuration = UIButtonConfiguration.plainButtonConfiguration;
+    configuration.contentInsets = NSDirectionalEdgeInsetsZero;
+    configuration.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *attributes) {
+        NSMutableDictionary *result = [attributes mutableCopy];
+        result[NSFontAttributeName] = [UIFont systemFontOfSize:13.0];
+        return result;
+    };
+    self.titleButton = [UIButton buttonWithConfiguration:configuration primaryAction:nil];
+    [self.titleButton addTarget:self action:@selector(titleButtonTapped)
+               forControlEvents:UIControlEventTouchUpInside];
+    [self.titleButton setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    UIStackView *titleRow = [self row:@[titleLabel, self.titleButton] spacing:12.0];
+    [titleRow.heightAnchor constraintEqualToConstant:20.0].active = YES;
+
+    self.titleField = [UITextField new];
+    self.titleField.font = [UIFont systemFontOfSize:15.0];
+    self.titleField.backgroundColor = UIColor.tertiarySystemFillColor;
+    self.titleField.layer.cornerRadius = 10.0;
+    self.titleField.layer.cornerCurve = kCACornerCurveContinuous;
+    self.titleField.leftView = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 10.0, 1.0)];
+    self.titleField.leftViewMode = UITextFieldViewModeAlways;
+    self.titleField.clearButtonMode = UITextFieldViewModeWhileEditing;
+    self.titleField.returnKeyType = UIReturnKeyDone;
+    self.titleField.accessibilityLabel = titleLabel.text;
+    self.titleField.delegate = self;
+    [self.titleField addTarget:self action:@selector(titleChanged) forControlEvents:UIControlEventEditingChanged];
+    [self.titleField.heightAnchor constraintEqualToConstant:40.0].active = YES;
+
+    UIStackView *form = [[UIStackView alloc] initWithArrangedSubviews:@[privacyRow, titleRow, self.titleField]];
+    form.axis = UILayoutConstraintAxisVertical;
+    form.spacing = 10.0;
+    [form setCustomSpacing:4.0 afterView:titleRow];
+    if (self.postDropsEffects) {
+        UILabel *note = YTKACEClipLabel([UIFont systemFontOfSize:12.0], UIColor.secondaryLabelColor);
+        note.text = YTKACELocalized(@"Posted with the original sound, without the pitch or effects.");
+        note.numberOfLines = 0;
+        [form addArrangedSubview:note];
+    }
+    return form;
 }
 
 // Under the bar: the times at its ends and the zoom button; while a handle is
@@ -1011,18 +1102,55 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     preview.image = [UIImage systemImageNamed:self.previewing ? @"stop.fill" : @"play.fill"];
     self.previewButton.configuration = preview;
 
-    BOOL audio = self.kindControl.selectedSegmentIndex == 1;
-    self.uploadRow.hidden = audio;
+    BOOL posting = [self posting];
+    if (self.postForm.hidden == posting) self.postForm.hidden = !posting;
+    NSString *action = self.kindControl.selectedSegmentIndex == YTKACEClipKindAudio
+        ? YTKACELocalized(@"Download Audio") : YTKACELocalized(@"Download Video");
+    NSString *extra = [NSString stringWithFormat:@"(%@)", length];
+    if (posting) {
+        [self refreshTitle];
+        action = YTKACELocalized(@"Post to YouTube");
+        // Who will see it, said once more on the button that posts it. The
+        // length is already above, and both don't fit.
+        NSInteger privacy = self.privacyControl.selectedSegmentIndex;
+        extra = [@"· " stringByAppendingString:
+            [self.privacyControl titleForSegmentAtIndex:(NSUInteger)MAX(privacy, 0)] ?: @""];
+    }
+    NSString *detail = [NSString stringWithFormat:@"%@〜%@ %@", YTKACEClipPreciseText(self.start),
+                        YTKACEClipPreciseText(self.end), extra];
     UIButtonConfiguration *download = self.downloadButton.configuration;
     download.attributedTitle = [[NSAttributedString alloc]
-        initWithString:audio ? YTKACELocalized(@"Download Audio") : YTKACELocalized(@"Download Video")
+        initWithString:action
             attributes:@{NSFontAttributeName: [UIFont systemFontOfSize:16.0 weight:UIFontWeightBold]}];
     download.attributedSubtitle = [[NSAttributedString alloc]
-        initWithString:[NSString stringWithFormat:@"%@〜%@ (%@)", YTKACEClipPreciseText(self.start),
-                        YTKACEClipPreciseText(self.end), length]
+        initWithString:detail
             attributes:@{NSFontAttributeName: [UIFont monospacedDigitSystemFontOfSize:12.0
                                                                               weight:UIFontWeightMedium]}];
     self.downloadButton.configuration = download;
+}
+
+- (BOOL)posting {
+    return self.kindControl.selectedSegmentIndex == YTKACEClipKindPost;
+}
+
+- (NSString *)automaticTitle {
+    NSMutableDictionary *info = [self.postInfo mutableCopy] ?: [NSMutableDictionary dictionary];
+    if (info[@"title"] == nil) info[@"title"] = self.videoTitle;
+    info[@"start"] = @(self.start);
+    info[@"end"] = @(self.end);
+    return YTKACEClipAutomaticTitle(info);
+}
+
+// Left alone, the field shows the title the post will get, range included; it
+// can be edited from there, and emptying it goes back to that title.
+- (void)refreshTitle {
+    NSString *automatic = [self automaticTitle];
+    self.titleField.placeholder = automatic;
+    if (!self.titleEdited && !self.titleField.isFirstResponder) self.titleField.text = automatic;
+    UIButtonConfiguration *configuration = self.titleButton.configuration;
+    configuration.title = self.titleEdited ? YTKACELocalized(@"Use Automatic Title") : YTKACELocalized(@"Auto");
+    self.titleButton.configuration = configuration;
+    self.titleButton.enabled = self.titleEdited;
 }
 
 - (void)refreshScale {
@@ -1217,7 +1345,59 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
 }
 
 - (void)kindChanged {
+    [self.view endEditing:YES];
     [self refresh];
+    // The post's fields come and go, and the sheet's height with them.
+    UISheetPresentationController *sheet = self.sheetPresentationController;
+    if (@available(iOS 16.0, *)) {
+        [sheet animateChanges:^{
+            [sheet invalidateDetents];
+        }];
+    }
+}
+
+- (void)titleChanged {
+    NSString *text = self.titleField.text ?: @"";
+    // Not while a word is still being converted by the Japanese keyboard.
+    if (self.titleField.markedTextRange == nil && text.length > YTKACEClipTitleLength) {
+        text = [text substringToIndex:
+            [text rangeOfComposedCharacterSequenceAtIndex:YTKACEClipTitleLength].location];
+        self.titleField.text = text;
+    }
+    self.titleEdited = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].length != 0 &&
+        ![text isEqualToString:[self automaticTitle]];
+    [self refreshTitle];
+}
+
+- (void)titleButtonTapped {
+    self.titleEdited = NO;
+    [self.titleField resignFirstResponder];
+    [self refreshTitle];
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)field {
+    [field resignFirstResponder];
+    return NO;
+}
+
+// With the keyboard up the sheet needs its full height; it goes back after.
+- (void)textFieldDidBeginEditing:(UITextField *)field {
+    (void)field;
+    UISheetPresentationController *sheet = self.sheetPresentationController;
+    self.detentBeforeTyping = sheet.selectedDetentIdentifier;
+    [sheet animateChanges:^{
+        sheet.selectedDetentIdentifier = UISheetPresentationControllerDetentIdentifierLarge;
+    }];
+}
+
+- (void)textFieldDidEndEditing:(UITextField *)field {
+    if (!self.titleEdited) field.text = [self automaticTitle];
+    [self refreshTitle];
+    UISheetPresentationController *sheet = self.sheetPresentationController;
+    NSString *before = self.detentBeforeTyping;
+    [sheet animateChanges:^{
+        sheet.selectedDetentIdentifier = before;
+    }];
 }
 
 - (void)previewTapped {
@@ -1236,28 +1416,63 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
 }
 
 - (void)downloadTapped {
-    BOOL audio = self.kindControl.selectedSegmentIndex == 1;
-    BOOL upload = !audio && self.uploadSwitch.isOn;
+    [self.view endEditing:YES];
+    BOOL audio = self.kindControl.selectedSegmentIndex == YTKACEClipKindAudio;
+    NSDictionary *post = nil;
+    if ([self posting]) {
+        post = @{
+            @"postTitle": (self.titleEdited ? self.titleField.text : nil) ?: [self automaticTitle],
+            @"privacy": @(MAX(self.privacyControl.selectedSegmentIndex, 0))
+        };
+    }
     NSTimeInterval start = self.start;
     NSTimeInterval end = self.end;
     YTKACEClipRangeHandler handler = self.handler;
     [self dismissViewControllerAnimated:YES completion:^{
-        if (handler != nil) handler(start, end, audio, upload);
+        if (handler != nil) handler(start, end, audio, post);
     }];
+}
+
+// Tall enough for everything in it, up to what's free under the video of an
+// iPhone held upright: about two thirds of the screen.
+- (CGFloat)sheetHeightWithin:(CGFloat)maximum {
+    CGFloat width = MAX(CGRectGetWidth(self.view.bounds) - YTKACEClipSheetMargin * 2.0, 240.0);
+    CGFloat height = YTKACEClipSheetTop + YTKACEClipSheetGap * 3.0;
+    for (UIView *view in @[self.content, self.footer]) {
+        height += [view systemLayoutSizeFittingSize:CGSizeMake(width, UILayoutFittingCompressedSize.height)
+                      withHorizontalFittingPriority:UILayoutPriorityRequired
+                            verticalFittingPriority:UILayoutPriorityFittingSizeLevel].height;
+    }
+    return MIN(ceil(height), floor(maximum * 0.68));
 }
 
 - (void)presentFromViewController:(UIViewController *)presenter {
     self.modalPresentationStyle = UIModalPresentationPageSheet;
     UISheetPresentationController *sheet = self.sheetPresentationController;
     if (sheet != nil) {
-        sheet.detents = @[UISheetPresentationControllerDetent.mediumDetent,
-                          UISheetPresentationControllerDetent.largeDetent];
+        [self loadViewIfNeeded];
+        UISheetPresentationControllerDetent *resting = UISheetPresentationControllerDetent.mediumDetent;
+        NSString *restingIdentifier = UISheetPresentationControllerDetentIdentifierMedium;
+        if (@available(iOS 16.0, *)) {
+            __weak YTKACEClipRangeController *weakSelf = self;
+            restingIdentifier = YTKACEClipSheetDetent;
+            resting = [UISheetPresentationControllerDetent
+                customDetentWithIdentifier:restingIdentifier
+                                  resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> context) {
+                // On its side a phone has no room under the video: full height.
+                if (context.containerTraitCollection.verticalSizeClass == UIUserInterfaceSizeClassCompact) {
+                    return UISheetPresentationControllerDetentInactive;
+                }
+                YTKACEClipRangeController *strongSelf = weakSelf;
+                return strongSelf != nil ? [strongSelf sheetHeightWithin:context.maximumDetentValue]
+                    : context.maximumDetentValue * 0.5;
+            }];
+        }
+        sheet.detents = @[resting, UISheetPresentationControllerDetent.largeDetent];
         sheet.prefersGrabberVisible = YES;
         sheet.prefersScrollingExpandsWhenScrolledToEdge = NO;
         // The player above stays bright so the chosen frame can be seen.
-        if ([self live]) {
-            sheet.largestUndimmedDetentIdentifier = UISheetPresentationControllerDetentIdentifierMedium;
-        }
+        if ([self live]) sheet.largestUndimmedDetentIdentifier = restingIdentifier;
     }
     [presenter presentViewController:self animated:YES completion:nil];
 }

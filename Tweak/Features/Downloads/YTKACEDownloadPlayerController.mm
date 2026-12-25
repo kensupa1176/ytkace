@@ -163,6 +163,7 @@ static NSArray<YTKACESubtitleCue *> *YTKACEReadSubtitles(NSURL *mediaURL) {
 // What the item last got, so the same pitch isn't applied to it twice.
 @property(nonatomic, weak, nullable) AVPlayerItem *pitchItem;
 @property(nonatomic, assign) double pitchItemSemitones;
+@property(nonatomic, assign) double pitchItemSpeed;
 @property(nonatomic, assign) BOOL pitchItemFollowsSpeed;
 @end
 
@@ -1023,6 +1024,8 @@ static void YTKACEStoreCompleted(NSURL *URL, NSTimeInterval duration,
 
 - (void)setPlaybackRate:(float)playbackRate {
     _playbackRate = MAX(0.25f, MIN(playbackRate, 5.0f));
+    // How much of the pitch the speed takes on changes with it.
+    [self applyPitchToItem:self.player.currentItem];
     if (self.player.rate != 0.0f) {
         self.player.rate = _playbackRate;
     }
@@ -1048,19 +1051,23 @@ static void YTKACEStoreCompleted(NSURL *URL, NSTimeInterval duration,
     if (item == nil) return;
     BOOL follows = YTKACEPitchFollowsSpeed();
     double semitones = self.pitch;
+    // 1 at the original pitch, so there a new speed never touches the item.
+    double speed = follows ? 1.0 : YTKACEPitchSharedSpeed(semitones, self.playbackRate);
     BOOL fresh = item != self.pitchItem;
     if (!fresh && fabs(self.pitchItemSemitones - semitones) < 0.001 &&
+        fabs(self.pitchItemSpeed - speed) < 0.001 &&
         self.pitchItemFollowsSpeed == follows) {
         return;
     }
     // Noted first, so a change announced from inside doesn't apply it again.
     self.pitchItem = item;
     self.pitchItemSemitones = semitones;
+    self.pitchItemSpeed = speed;
     self.pitchItemFollowsSpeed = follows;
     // A new file at the original pitch, without varispeed, plays as it
     // always did.
     if (fresh && fabs(semitones) < 0.001 && !follows) return;
-    YTKACEApplyPitchToPlayerItem(item, semitones);
+    YTKACEApplyPitchToPlayerItemAtSpeed(item, semitones, speed);
 }
 
 // Picks up a saved pitch changed elsewhere, then brings the current item up

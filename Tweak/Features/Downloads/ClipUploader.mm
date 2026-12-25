@@ -17,6 +17,9 @@ static NSString *const YTKACEClipTitleKey = @"YTKACE.Preference.Clips.TitleTempl
 static NSString *const YTKACEClipDescriptionKey = @"YTKACE.Preference.Clips.DescriptionTemplate";
 static NSString *const YTKACEClipShortsTagKey = @"YTKACE.Preference.Clips.ShortsTag";
 
+// The longest title YouTube takes.
+static const NSUInteger YTKACEClipTitleLimit = 100;
+
 static NSInteger YTKACEClipUploadCount;
 
 NSTimeInterval YTKACEParseClipTime(NSString *text) {
@@ -46,9 +49,16 @@ BOOL YTKACEClipUploadsActive(void) {
 }
 
 static NSString *YTKACEFillTemplate(NSString *pattern, NSDictionary *info) {
+    // The range sheet fills the title in again at every move of a handle.
+    static NSDateFormatter *formatter;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        formatter = [NSDateFormatter new];
+        // The year stays 2026 on an iPhone set to the Japanese calendar.
+        formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        formatter.dateFormat = @"yyyy/MM/dd";
+    });
     NSString *videoID = info[@"videoID"] ?: @"";
-    NSDateFormatter *formatter = [NSDateFormatter new];
-    formatter.dateFormat = @"yyyy/MM/dd";
     NSDictionary<NSString *, NSString *> *values = @{
         @"{title}": info[@"title"] ?: @"",
         @"{channel}": info[@"author"] ?: @"",
@@ -64,6 +74,48 @@ static NSString *YTKACEFillTemplate(NSString *pattern, NSDictionary *info) {
     // The settings field is one line; <br> or \n starts a new one.
     text = [text stringByReplacingOccurrencesOfString:@"<br>" withString:@"\n"];
     return [text stringByReplacingOccurrencesOfString:@"\\n" withString:@"\n"];
+}
+
+// Never through the middle of an emoji: half of one can't be sent.
+static NSString *YTKACETitleCut(NSString *title, NSUInteger limit) {
+    if (title.length <= limit) return title;
+    return [title substringToIndex:[title rangeOfComposedCharacterSequenceAtIndex:limit].location];
+}
+
+// One line, and without the two characters YouTube refuses in a title.
+static NSString *YTKACETitleText(id value) {
+    if (![value isKindOfClass:NSString.class]) return @"";
+    NSString *text = [[(NSString *)value componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]
+        componentsJoinedByString:@" "];
+    text = [text stringByReplacingOccurrencesOfString:@"<" withString:@"＜"];
+    text = [text stringByReplacingOccurrencesOfString:@">" withString:@"＞"];
+    return [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+}
+
+NSString *YTKACEClipAutomaticTitle(NSDictionary *info) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *pattern = [defaults stringForKey:YTKACEClipTitleKey];
+    NSString *title = YTKACETitleText(YTKACEFillTemplate(pattern, info));
+    // Often there already: a Short's own title tends to have it.
+    const BOOL tagged = [title rangeOfString:@"#Shorts" options:NSCaseInsensitiveSearch].location != NSNotFound;
+    NSString *tag = [defaults boolForKey:YTKACEClipShortsTagKey] && !tagged ? @" #Shorts" : @"";
+    const NSUInteger limit = YTKACEClipTitleLimit - tag.length;
+    NSString *source = YTKACETitleText(info[@"title"]);
+    if (title.length > limit) {
+        // Too long: the video's title is what gives way, not the range after it.
+        const NSUInteger over = title.length - limit + 1;
+        if (source.length > over) {
+            NSMutableDictionary *shorter = [info mutableCopy];
+            shorter[@"title"] = [YTKACETitleCut(source, source.length - over) stringByAppendingString:@"…"];
+            title = YTKACETitleText(YTKACEFillTemplate(pattern, shorter));
+        }
+    }
+    if (title.length == 0) title = source.length != 0 ? source : YTKACELocalized(@"Clip");
+    return [YTKACETitleCut(title, limit) stringByAppendingString:tag];
+}
+
+NSInteger YTKACEClipDefaultPrivacy(void) {
+    return MIN(MAX([NSUserDefaults.standardUserDefaults integerForKey:YTKACEClipPrivacyKey], 0), 2);
 }
 
 static id YTKACEFindKey(id node, NSString *key, NSUInteger depth) {
@@ -227,15 +279,12 @@ static void YTKACEFinishUpload(NSString *identifier, NSURL *file, BOOL deleteWhe
 
 static void YTKACECreateVideo(NSString *identifier, NSURL *file, BOOL deleteWhenDone, NSDictionary *info,
                               NSString *auth, NSString *pageID, NSString *uploadID, NSString *resourceID) {
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    NSString *title = YTKACEFillTemplate([defaults stringForKey:YTKACEClipTitleKey], info);
-    if ([defaults boolForKey:YTKACEClipShortsTagKey] && ![title containsString:@"#Shorts"]) {
-        title = [title stringByAppendingString:@" #Shorts"];
-    }
-    if (title.length > 100) title = [title substringToIndex:100];
-    if (title.length == 0) title = info[@"title"] ?: @"Clip";
-    NSString *description = YTKACEFillTemplate([defaults stringForKey:YTKACEClipDescriptionKey], info);
-    NSInteger privacy = [defaults integerForKey:YTKACEClipPrivacyKey];
+    NSString *title = YTKACETitleCut(YTKACETitleText(info[@"postTitle"]), YTKACEClipTitleLimit);
+    if (title.length == 0) title = YTKACEClipAutomaticTitle(info);
+    NSString *description = YTKACEFillTemplate(
+        [NSUserDefaults.standardUserDefaults stringForKey:YTKACEClipDescriptionKey], info);
+    id chosen = info[@"privacy"];
+    NSInteger privacy = [chosen isKindOfClass:NSNumber.class] ? [chosen integerValue] : YTKACEClipDefaultPrivacy();
     NSString *privacyName = privacy == 2 ? @"PUBLIC" : (privacy == 1 ? @"UNLISTED" : @"PRIVATE");
     NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"21.47.6";
     NSMutableDictionary *context = [@{@"client": @{
@@ -279,7 +328,8 @@ void YTKACEUploadClip(NSURL *file, NSDictionary *info, BOOL deleteWhenDone) {
     NSString *identifier = [@"upload-" stringByAppendingString:NSUUID.UUID.UUIDString];
     YTKACEClipUploadCount += 1;
     [YTKACEDownloadProgressView.sharedView beginJob:identifier
-        title:[NSString stringWithFormat:@"%@ %@", YTKACELocalized(@"Posting"), info[@"title"] ?: @""]
+        title:[NSString stringWithFormat:@"%@ %@", YTKACELocalized(@"Posting"),
+               info[@"postTitle"] ?: info[@"title"] ?: @""]
         thumbnailURL:info[@"thumbnailURL"]];
     [YTKACEDownloadProgressView.sharedView updateJob:identifier stage:YTKACELocalized(@"Uploading to YouTube")
         progress:0.0 downloadedBytes:0 totalBytes:0];

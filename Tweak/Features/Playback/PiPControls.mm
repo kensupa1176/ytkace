@@ -385,10 +385,12 @@ double YTKACECurrentPlaybackRate(void);
         [self pauseYouTubePlayer];
         self.playerItem = [AVPlayerItem playerItemWithURL:option.URL];
         // It carries on YouTube's video, so it keeps YouTube's pitch. At the
-        // original pitch without varispeed the item is left as it always was.
+        // original pitch without varispeed the item is left as it always was,
+        // and so is a Short's.
         double pitch = YTKACEYouTubePitch();
-        if (fabs(pitch) >= 0.001 || YTKACEPitchFollowsSpeed()) {
-            YTKACEApplyPitchToPlayerItem(self.playerItem, pitch);
+        if (!YTKACEPitchSkipsPlayer(self.youtubePlayer) &&
+            (fabs(pitch) >= 0.001 || YTKACEPitchFollowsSpeed())) {
+            YTKACEApplyPitchToPlayerItemAtSpeed(self.playerItem, pitch, self.fallbackRate);
         }
         self.player = [AVPlayer playerWithPlayerItem:self.playerItem];
         self.player.volume = 0.0;

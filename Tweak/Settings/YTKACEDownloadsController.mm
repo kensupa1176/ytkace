@@ -740,6 +740,10 @@ static void YTKACEStoreMode(NSString *field, NSInteger segment, NSInteger mode) 
     [NSNotificationCenter.defaultCenter addObserver:self
         selector:@selector(downloadInfoChanged:)
         name:YTKACEDownloadInfoDidChangeNotification object:nil];
+    // A playlist's folder says how many videos wait to be fetched into it.
+    [NSNotificationCenter.defaultCenter addObserver:self
+        selector:@selector(downloadInfoChanged:)
+        name:YTKACESyncedPlaylistsDidChangeNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self
         selector:@selector(downloadJobsChanged:)
         name:YTKACEDownloadJobsDidChangeNotification object:nil];

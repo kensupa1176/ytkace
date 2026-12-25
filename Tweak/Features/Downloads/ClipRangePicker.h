@@ -2,8 +2,10 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+// post is nil unless the range is to be posted to YouTube; then it holds the
+// post's postTitle and privacy, as YTKACEUploadClip takes them.
 typedef void (^YTKACEClipRangeHandler)(NSTimeInterval start, NSTimeInterval end,
-                                       BOOL audioOnly, BOOL upload);
+                                       BOOL audioOnly, NSDictionary *_Nullable post);
 
 // The range sheet's trimmer bar, also used where a background clip is chosen.
 // Set start and end, then setNeedsLayout; `changed` follows the handles.
@@ -34,6 +36,8 @@ typedef void (^YTKACEClipRangeHandler)(NSTimeInterval start, NSTimeInterval end,
 // Download a Range: a sheet with the video's timeline. Two handles mark the
 // start and end; when the video is the one playing, moving them seeks the
 // player above the sheet so the frame shows, and the range can be previewed.
+// The range is saved as a video or as audio, or posted to YouTube with the
+// privacy and title chosen in the sheet.
 @interface YTKACEClipRangeController : UIViewController
 - (instancetype)initWithTitle:(NSString *)title
                      duration:(NSTimeInterval)duration
@@ -42,6 +46,10 @@ typedef void (^YTKACEClipRangeHandler)(NSTimeInterval start, NSTimeInterval end,
                       handler:(YTKACEClipRangeHandler)handler;
 // Chapters as {start, end, title}.
 @property(nonatomic, copy, nullable) NSArray<NSDictionary *> *chapters;
+// The video's title, author and videoID, which a post's own title is made from.
+@property(nonatomic, copy, nullable) NSDictionary *postInfo;
+// A pitch or an effect is set for the download; a post goes up without it.
+@property(nonatomic, assign) BOOL postDropsEffects;
 // Set only when the video is the one playing.
 @property(nonatomic, copy, nullable) NSTimeInterval (^currentTime)(void);
 @property(nonatomic, copy, nullable) void (^seek)(NSTimeInterval time);

@@ -12,6 +12,8 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
+id YTKACESponsorActiveController(void);
+
 // The player's − pitch + buttons, next to speed's, and the sheet the number
 // opens: a semitone ruler, the amounts people reach for, Pitch Follows Speed
 // and Reset. The sound itself is changed by PitchShift.mm.
@@ -959,6 +961,8 @@ static BOOL YTKACEPitchMenuHasSpeedRow(id renderers) {
 // YouTube's rows hasn't been tried on a device.
 id YTKACEPitchAppendMenuAction(id renderers, id actions, UIView *view) {
     if (!YTKACEMasterEnabled() || !YTKACEPitchMenuHasSpeedRow(renderers)) return actions;
+    // The Shorts menu can have a speed row as well.
+    if (YTKACEPitchSkipsPlayer(YTKACESponsorActiveController())) return actions;
     if (![actions isKindOfClass:NSArray.class] || [actions count] == 0) return actions;
     Class actionClass = NSClassFromString(@"YTActionSheetAction");
     if (actionClass == Nil || ![[actions firstObject] isKindOfClass:actionClass]) return actions;

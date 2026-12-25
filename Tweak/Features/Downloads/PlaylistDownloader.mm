@@ -495,14 +495,19 @@ static void YTKACEStartPlaylistDownload(NSArray<NSDictionary *> *items,
                                         UIView *source) {
     NSMutableArray<NSDictionary *> *queue = [NSMutableArray array];
     NSMutableArray<NSString *> *videoIDs = [NSMutableArray array];
+    // Left out in Select videos. Written down too, or every check after this
+    // would call them new.
+    NSMutableArray<NSString *> *skippedIDs = [NSMutableArray array];
     for (NSUInteger position = 0; position < items.count; position++) {
         NSDictionary *item = items[position];
-        if (selection == nil || [selection containsObject:item[@"videoId"]]) {
+        NSString *videoID = item[@"videoId"];
+        if (selection == nil || [selection containsObject:videoID]) {
             NSMutableDictionary *entry = [item mutableCopy];
             entry[@"position"] = @(position + 1);
             [queue addObject:entry];
-            NSString *videoID = item[@"videoId"];
             if (videoID.length != 0) [videoIDs addObject:videoID];
+        } else if (videoID.length != 0) {
+            [skippedIDs addObject:videoID];
         }
     }
     NSString *folder = YTKACEBatchFolder;
@@ -536,7 +541,8 @@ static void YTKACEStartPlaylistDownload(NSArray<NSDictionary *> *items,
                 YTKACERememberSyncedPlaylist(playlistID, playlistTitle,
                                              audioOnly ? @"Audio" : @"Video",
                                              YTKACEPlaylistFolderOnDisk(folder),
-                                             videoIDs, qualityText, audioOnly, orderBase);
+                                             videoIDs, skippedIDs, qualityText,
+                                             audioOnly, orderBase);
                 YTKACEDownloadLog(@"sync",
                                   @"remembered playlist=%@ folder=%@ audioOnly=%d count=%lu",
                                   playlistID, folder, audioOnly,
@@ -651,13 +657,16 @@ static void YTKACEPickPlaylistAdditions(YTKACESyncedPlaylist *playlist,
     }
     picker.onDone = ^(NSSet<NSString *> *selection) {
         NSMutableArray<NSDictionary *> *chosen = [NSMutableArray array];
+        NSMutableArray<NSString *> *skipped = [NSMutableArray array];
         for (NSDictionary *item in additions) {
             if ([selection containsObject:item[@"videoId"]]) [chosen addObject:item];
+            else [skipped addObject:item[@"videoId"]];
         }
         if (chosen.count == 0) {
             YTKACEShowNotice(YTKACELocalized(@"No videos selected"));
             return;
         }
+        YTKACESkipPlaylistAdditions(playlist, skipped);
         // The picker is still going away; what the download puts up waits.
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{

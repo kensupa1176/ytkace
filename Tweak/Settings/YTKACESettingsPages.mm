@@ -1981,7 +1981,8 @@ static NSDictionary *YTKACEPitchPicker(void) {
         [titles addObject:YTKACEPitchChoiceTitle(value.doubleValue)];
     }
     const NSUInteger original = [values indexOfObject:@0];
-    return YTKACEPickerDetail(@"Pitch", @"Raise or lower the sound in semitones. The speed stays the same.",
+    return YTKACEPickerDetail(@"Pitch",
+                              @"Raise or lower the sound in semitones. The speed stays the same. Shorts aren't affected.",
                               YTKACEPitchSemitonesKey, titles, values,
                               original == NSNotFound ? 0 : original);
 }
@@ -2817,8 +2818,8 @@ static NSString *YTKACESyncedPlaylistsSummary(void) {
 }
 
 // The playlists that were downloaded into the library and can be kept up to
-// date. Forgetting one leaves its files alone; only the note of which
-// playlist they came from goes.
+// date. A tap looks for what was added to one. Forgetting one leaves its files
+// alone; only the note of which playlist they came from goes.
 @interface YTKACESyncedPlaylistsController : UITableViewController
 @end
 
@@ -2830,6 +2831,18 @@ static NSString *YTKACESyncedPlaylistsSummary(void) {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (self != nil) self.title = YTKACELocalized(@"Downloaded Playlists");
     return self;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    // The check a tap starts ends while the list is still showing.
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(playlistsChanged)
+        name:YTKACESyncedPlaylistsDidChangeNotification object:nil];
+}
+
+- (void)playlistsChanged {
+    _playlists = YTKACESyncedPlaylists();
+    [self.tableView reloadData];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -2854,7 +2867,7 @@ static NSString *YTKACESyncedPlaylistsSummary(void) {
     (void)section;
     return _playlists.count == 0
         ? YTKACELocalized(@"A playlist is listed here once you download it into the library. Hold its folder in Downloads to look for new videos.")
-        : YTKACELocalized(@"Swipe left to forget a playlist. Its files stay in the library.");
+        : YTKACELocalized(@"Tap a playlist to look for new videos. Swipe left to forget it; its files stay in the library.");
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -2863,24 +2876,30 @@ static NSString *YTKACESyncedPlaylistsSummary(void) {
         ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                   reuseIdentifier:identifier];
     cell.backgroundColor = YTKACESettingsCellBackground();
-    cell.selectionStyle = UITableViewCellSelectionStyleNone;
     cell.textLabel.font = [UIFont systemFontOfSize:17.0];
     cell.detailTextLabel.font = [UIFont systemFontOfSize:12.0];
     cell.detailTextLabel.numberOfLines = 2;
     cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
     if (_playlists.count == 0) {
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.accessoryView = nil;
         cell.textLabel.text = YTKACELocalized(@"No playlists");
         cell.textLabel.textColor = UIColor.secondaryLabelColor;
         cell.detailTextLabel.text = @"";
         return cell;
     }
     YTKACESyncedPlaylist *playlist = _playlists[(NSUInteger)indexPath.row];
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    UIImageView *glyph = [[UIImageView alloc]
+        initWithImage:[UIImage systemImageNamed:@"arrow.triangle.2.circlepath"]];
+    glyph.tintColor = YTKACEAccentColor();
+    cell.accessoryView = glyph;
     cell.textLabel.textColor = UIColor.labelColor;
     cell.textLabel.text = playlist.title.length != 0 ? playlist.title : playlist.folder;
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     if (playlist.category.length != 0) [parts addObject:YTKACELocalized(playlist.category)];
     [parts addObject:[NSString stringWithFormat:YTKACELocalized(@"%lu videos"),
-        (unsigned long)playlist.videoIDs.count]];
+        (unsigned long)YTKACESyncedPlaylistFileCount(playlist)]];
     [parts addObject:YTKACESyncCheckedText(playlist.checkedAt)];
     if (playlist.pendingIDs.count != 0) {
         [parts addObject:[NSString stringWithFormat:YTKACELocalized(@"%lu new"),
@@ -2888,6 +2907,12 @@ static NSString *YTKACESyncedPlaylistsSummary(void) {
     }
     cell.detailTextLabel.text = [parts componentsJoinedByString:@" · "];
     return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if ((NSUInteger)indexPath.row >= _playlists.count) return;
+    YTKACEPresentPlaylistUpdate(_playlists[(NSUInteger)indexPath.row], self);
 }
 
 - (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -3004,16 +3029,6 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
                          @"YTKACE.Preference.Downloads.Placement",
                          @[@"Off", @"Player overlay", @"YouTube's button", @"Both"],
                          @[@0, @1, @2, @3], 0),
-            YTKACEToggle(@"Playlist Download Button",
-                         @"YTKACE.Preference.Downloads.PlaylistEnabled", @"", @""),
-            YTKACEToggleDetail(@"Check Playlists for Updates",
-                @"Once a day, when YouTube opens, look for videos added to a playlist you downloaded. It only tells you; nothing is downloaded until you pick it.",
-                @"YTKACE.Preference.Downloads.PlaylistSyncCheck"),
-            YTKACEActionDetail(@"Downloaded Playlists", YTKACESyncedPlaylistsSummary(),
-                               ^(UIViewController *controller) {
-                [controller.navigationController
-                    pushViewController:[YTKACESyncedPlaylistsController new] animated:YES];
-            }),
             YTKACEPicker(@"Save Videos To",
                          @"YTKACE.Preference.Downloads.SaveLocation",
                          @[@"YTKACE Library", @"Photos", @"Ask", @"Share Sheet"],
@@ -3021,44 +3036,6 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
             YTKACEInput(@"Photos Album",
                         @"Videos saved to Photos go into this album. Leave it empty to skip the album.",
                         @"YTKACE.Preference.Downloads.PhotosAlbum", @"YouTube"),
-            YTKACEToggleDetail(@"Keep Downloading in Background",
-                @"Downloads keep going after you leave YouTube. Uses a little more battery.",
-                @"YTKACE.Preference.Downloads.KeepRunning"),
-            YTKACEToggleDetail(@"Download Live Activity",
-                @"Show download progress on the Lock Screen and in the Dynamic Island.",
-                @"YTKACE.Preference.LiveActivity.Downloads"),
-            YTKACEToggleDetail(@"Now Playing Live Activity",
-                @"Show the playing video on the Lock Screen and in the Dynamic Island.",
-                @"YTKACE.Preference.LiveActivity.NowPlaying"),
-            YTKACEActionDetail(@"Diagnostic Log",
-                               @"What YTPRO recorded. Copy it and send it when something doesn't work.",
-                               ^(UIViewController *controller) {
-                [controller.navigationController pushViewController:YTKACEMakeDownloadLogController() animated:YES];
-            }),
-            YTKACEActionDetail(@"Test Live Activity", @"Shows a sample and tells you if iOS refused it.",
-                               ^(UIViewController *controller) {
-                UIAlertController *alert = [UIAlertController
-                    alertControllerWithTitle:YTKACELocalized(@"Test Live Activity")
-                                     message:YTKACELiveActivityTestMessage()
-                              preferredStyle:UIAlertControllerStyleAlert];
-                [alert addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"OK")
-                    style:UIAlertActionStyleDefault handler:nil]];
-                [controller presentViewController:alert animated:YES completion:nil];
-            }),
-            YTKACEToggleDetail(@"Compatible MP4",
-                @"Save videos as H.264 and AAC so they play anywhere, like on a PC or in editing apps. Up to 1080p.",
-                @"YTKACE.Preference.Downloads.CompatibleMP4"),
-            YTKACEPickerDetail(@"Clip Privacy",
-                         @"Clips posted with Download a Range go up with this privacy.",
-                         @"YTKACE.Preference.Clips.Privacy",
-                         @[@"Private", @"Unlisted", @"Public"], @[@0, @1, @2], 0),
-            YTKACEInput(@"Clip Title", @"{title} {channel} {start} {end} {date} are filled in.",
-                        @"YTKACE.Preference.Clips.TitleTemplate", @"{title}【{start}〜{end}】"),
-            YTKACEInput(@"Clip Description", @"{url} is the original video's link. <br> starts a new line.",
-                        @"YTKACE.Preference.Clips.DescriptionTemplate", @"元動画: {url}"),
-            YTKACEToggleDetail(@"Add #Shorts",
-                @"Adds #Shorts to the title. YouTube makes a Short only from vertical or square clips up to 3 minutes.",
-                @"YTKACE.Preference.Clips.ShortsTag"),
             YTKACEPicker(@"Save Audio To",
                          @"YTKACE.Preference.Downloads.AudioSaveLocation",
                          @[@"YTKACE Library", @"Photos", @"Ask", @"Share Sheet"],
@@ -3079,14 +3056,82 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
             YTKACEToggleDetail(@"Include Subtitles",
                                @"Embed captions into downloaded videos.",
                                @"YTKACE.Preference.Downloads.Subtitles"),
+            YTKACEToggleDetail(@"Compatible MP4",
+                @"Save videos as H.264 and AAC so they play anywhere, like on a PC or in editing apps. Up to 1080p.",
+                @"YTKACE.Preference.Downloads.CompatibleMP4"),
             YTKACEToggleDetail(@"Resume Where You Left Off",
                 @"Downloaded videos and audio continue from where you stopped. Off starts them from the beginning.",
                 @"YTKACE.Preference.Downloads.ResumePlayback"),
+            YTKACEToggleDetail(@"Keep Downloading in Background",
+                @"Downloads keep going after you leave YouTube. Uses a little more battery.",
+                @"YTKACE.Preference.Downloads.KeepRunning"),
             YTKACEPickerDetail(@"Download Method",
                 @"SABR is the default. Use TV Client or Direct if downloads fail.",
                 @"YTKACE.Preference.Downloads.Method",
                 @[@"SABR", @"TV Client", @"Direct"], @[@0, @2, @1], 0),
-            YTKACEActionDetail(@"Import", @"Add video, audio, Shorts, artwork, or subtitles.", importMedia)
+            YTKACEActionDetail(@"Import", @"Add video, audio, Shorts, artwork, or subtitles.", importMedia),
+            YTKACEActionDetail(@"Diagnostic Log",
+                               @"What YTPRO recorded. Copy it and send it when something doesn't work.",
+                               ^(UIViewController *controller) {
+                [controller.navigationController pushViewController:YTKACEMakeDownloadLogController() animated:YES];
+            })
+        ],
+        // A row's own text is cut after two lines, so how these two work is
+        // told under them.
+        @[
+            YTKACEToggleDetail(@"Playlist Download Button",
+                @"Show a button on a playlist's page that downloads all of it.",
+                @"YTKACE.Preference.Downloads.PlaylistEnabled"),
+            YTKACEToggleDetail(@"Check Playlists for Updates",
+                @"Once a day, look for videos added to the playlists below. It only tells you.",
+                @"YTKACE.Preference.Downloads.PlaylistSyncCheck"),
+            YTKACEWithFooter(
+                YTKACEActionDetail(@"Downloaded Playlists", YTKACESyncedPlaylistsSummary(),
+                                   ^(UIViewController *controller) {
+                    [controller.navigationController
+                        pushViewController:[YTKACESyncedPlaylistsController new] animated:YES];
+                }),
+                @"A playlist you download into the library is remembered. To look for videos added "
+                @"since, tap it in Downloaded Playlists, or hold its folder in the library and pick "
+                @"Check for Updates. Nothing is downloaded until you choose it, and what you choose "
+                @"goes into the same folder at the same quality. Videos you leave out aren't shown "
+                @"as new again.")
+        ],
+        @[
+            YTKACEPickerDetail(@"Clip Privacy",
+                         @"What a post starts with. You can change it for each post.",
+                         @"YTKACE.Preference.Clips.Privacy",
+                         @[@"Private", @"Unlisted", @"Public"], @[@0, @1, @2], 0),
+            YTKACEInput(@"Clip Title", @"{title} {channel} {start} {end} {date} are filled in.",
+                        @"YTKACE.Preference.Clips.TitleTemplate", @"{title}【{start}〜{end}】"),
+            YTKACEInput(@"Clip Description", @"{url} is the original video's link. <br> starts a new line.",
+                        @"YTKACE.Preference.Clips.DescriptionTemplate", @"元動画: {url}"),
+            YTKACEWithFooter(
+                YTKACEToggleDetail(@"Add #Shorts",
+                    @"Adds #Shorts to the title. YouTube makes a Short only from vertical or square clips up to 3 minutes.",
+                    @"YTKACE.Preference.Clips.ShortsTag"),
+                @"To post part of a video to your channel, open its download menu, pick Download or "
+                @"Post a Range, set the range, and choose Post to YouTube at the bottom. The privacy "
+                @"and the title can be changed there for each post; the title is filled in from here "
+                @"until you edit it.")
+        ],
+        @[
+            YTKACEToggleDetail(@"Download Live Activity",
+                @"Show download progress on the Lock Screen and in the Dynamic Island.",
+                @"YTKACE.Preference.LiveActivity.Downloads"),
+            YTKACEToggleDetail(@"Now Playing Live Activity",
+                @"Show the playing video on the Lock Screen and in the Dynamic Island.",
+                @"YTKACE.Preference.LiveActivity.NowPlaying"),
+            YTKACEActionDetail(@"Test Live Activity", @"Shows a sample and tells you if iOS refused it.",
+                               ^(UIViewController *controller) {
+                UIAlertController *alert = [UIAlertController
+                    alertControllerWithTitle:YTKACELocalized(@"Test Live Activity")
+                                     message:YTKACELiveActivityTestMessage()
+                              preferredStyle:UIAlertControllerStyleAlert];
+                [alert addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"OK")
+                    style:UIAlertActionStyleDefault handler:nil]];
+                [controller presentViewController:alert animated:YES completion:nil];
+            })
         ],
         @[
             YTKACEInfo(@"Processing Data", ^NSString *{ return YTKACEStemModelStatusText(); }),
@@ -3119,8 +3164,9 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
                                @"YTKACE.Preference.Downloads.ClearOnStartup"),
             YTKACEActionDetail(@"Clear Cache Now", @"Delete temporary files and YouTube's cache.", clearCache)
         ]
-    ], @[YTKACELocalized(@"DOWNLOADS"), YTKACELocalized(@"SEPARATE AUDIO"),
-         YTKACELocalized(@"STORAGE")]);
+    ], @[YTKACELocalized(@"DOWNLOADS"), YTKACELocalized(@"PLAYLISTS"),
+         YTKACELocalized(@"POST A RANGE TO YOUTUBE"), YTKACELocalized(@"LIVE ACTIVITIES"),
+         YTKACELocalized(@"SEPARATE AUDIO"), YTKACELocalized(@"STORAGE")]);
 }
 
 static NSDictionary *YTKACEGestureOptionsDefinition(void) {
