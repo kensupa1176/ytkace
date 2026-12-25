@@ -67,6 +67,11 @@ FOUNDATION_EXPORT void YTKACEPresentLibraryPitchMenu(UIViewController *presenter
                                                      UIView *sourceView,
                                                      YTKACEDownloadPlaybackSession *session,
                                                      dispatch_block_t _Nullable changed);
+// The same for its speed.
+FOUNDATION_EXPORT void YTKACEPresentLibrarySpeedMenu(UIViewController *presenter,
+                                                     UIView *sourceView,
+                                                     YTKACEDownloadPlaybackSession *session,
+                                                     dispatch_block_t _Nullable changed);
 
 @interface YTKACELibraryPiP : NSObject
 

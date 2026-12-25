@@ -155,6 +155,8 @@ static NSArray<YTKACESubtitleCue *> *YTKACEReadSubtitles(NSURL *mediaURL) {
 @property(nonatomic, assign) BOOL resumeAfterInterruption;
 @property(nonatomic, assign) BOOL stateChangePending;
 @property(nonatomic, weak, nullable) AVPlayerItem *failedItem;
+// A speed was picked here, and every file from then on plays at it.
+@property(nonatomic, assign) BOOL speedPicked;
 // The Lock Screen's channel and artwork, read once per file.
 @property(nonatomic, copy, nullable) NSString *nowPlayingPath;
 @property(nonatomic, copy, nullable) NSString *nowPlayingChannel;
@@ -206,8 +208,7 @@ static YTKACEDownloadPlaybackSession *YTKACESharedPlaybackSession;
     self.autoplayEnabled = YES;
     self.gesturesEnabled = NO;
     self.repeatEnabled = NO;
-    double defaultRate = YTKACEStartPlaybackRate();
-    self.playbackRate = defaultRate >= 0.25 ? (float)defaultRate : 1.0f;
+    [self startAtSpeedForURL:nil];
     // Read straight in: the setter would save it back and announce it.
     _pitch = YTKACEStoredLibraryPitch();
     self.player.allowsExternalPlayback = YES;
@@ -853,6 +854,7 @@ static void YTKACEStoreCompleted(NSURL *URL, NSTimeInterval duration,
         if (self.currentURL == nil) YTKACECloseYouTubeMiniplayer();
         self.currentURL = URL;
         AVPlayerItem *item = [AVPlayerItem playerItemWithURL:URL];
+        if (!self.speedPicked) [self startAtSpeedForURL:URL];
         // Set before the player gets the item, so it starts at the pitch.
         [self applyPitchToItem:item];
         [self.player replaceCurrentItemWithPlayerItem:item];
@@ -1022,10 +1024,20 @@ static void YTKACEStoreCompleted(NSURL *URL, NSTimeInterval duration,
     self.player.rate == 0.0f ? [self play] : [self pause];
 }
 
-- (void)setPlaybackRate:(float)playbackRate {
-    _playbackRate = MAX(0.25f, MIN(playbackRate, 5.0f));
+// The speed a video starts at, unless the file was saved at one of its own.
+- (void)startAtSpeedForURL:(NSURL *)URL {
+    [self useSpeed:YTKACEStoredFileSpeed(URL) == 1.0 ? (float)YTKACEStartPlaybackRate() : 1.0f];
+}
+
+- (void)useSpeed:(float)speed {
+    _playbackRate = MAX(0.25f, MIN(speed, 5.0f));
     // Picture in Picture's own button starts the player again at this speed.
     if (@available(iOS 16.0, *)) self.player.defaultRate = _playbackRate;
+}
+
+- (void)setPlaybackRate:(float)playbackRate {
+    self.speedPicked = YES;
+    [self useSpeed:playbackRate];
     // How much of the pitch the speed takes on changes with it.
     [self applyPitchToItem:self.player.currentItem];
     if (self.player.rate != 0.0f) {
@@ -1279,6 +1291,30 @@ void YTKACEPresentLibraryPitchMenu(UIViewController *presenter, UIView *sourceVi
     YTKACEPresentSelectionMenu(presenter, sourceView, YTKACELocalized(@"Pitch"), titles,
         selected, ^(NSUInteger index) {
             session.pitch = choices[index].doubleValue;
+            if (changed != nil) changed();
+        });
+}
+
+// Here too the current one gets a row of its own when it's between them: the
+// lock screen's buttons and the settings have more speeds than these.
+void YTKACEPresentLibrarySpeedMenu(UIViewController *presenter, UIView *sourceView,
+                                   YTKACEDownloadPlaybackSession *session,
+                                   dispatch_block_t changed) {
+    NSMutableArray<NSNumber *> *speeds = [@[@0.25, @0.5, @0.75, @1.0, @1.25, @1.5, @1.75,
+                                            @2.0, @2.5, @3.0, @4.0, @5.0] mutableCopy];
+    const float current = session.playbackRate;
+    NSUInteger selected = 0;
+    while (selected < speeds.count && speeds[selected].floatValue < current - 0.01f) selected++;
+    if (selected == speeds.count || speeds[selected].floatValue > current + 0.01f) {
+        [speeds insertObject:@(current) atIndex:selected];
+    }
+    NSMutableArray<NSString *> *titles = [NSMutableArray arrayWithCapacity:speeds.count];
+    for (NSNumber *speed in speeds) {
+        [titles addObject:[NSString stringWithFormat:@"%gx", speed.floatValue]];
+    }
+    YTKACEPresentSelectionMenu(presenter, sourceView, YTKACELocalized(@"Playback Speed"), titles,
+        selected, ^(NSUInteger index) {
+            session.playbackRate = speeds[index].floatValue;
             if (changed != nil) changed();
         });
 }
@@ -2765,22 +2801,9 @@ static BOOL YTKACECanForceOrientation(void) {
 }
 
 - (void)selectSpeed {
-    NSArray<NSNumber *> *speeds = @[@0.25, @0.5, @0.75, @1.0, @1.25, @1.5, @1.75,
-                                    @2.0, @2.5, @3.0, @4.0, @5.0];
-    NSMutableArray<NSString *> *titles = [NSMutableArray array];
-    NSUInteger selected = 0;
-    for (NSUInteger index = 0; index < speeds.count; index++) {
-        NSNumber *speed = speeds[index];
-        [titles addObject:[NSString stringWithFormat:@"%gx", speed.floatValue]];
-        if (fabs(speed.floatValue - self.session.playbackRate) < 0.01) {
-            selected = index;
-        }
-    }
-    YTKACEPresentSelectionMenu(self, self.view, YTKACELocalized(@"Playback Speed"), titles,
-        selected, ^(NSUInteger index) {
-            self.session.playbackRate = speeds[index].floatValue;
-            [self refreshControls];
-        });
+    YTKACEPresentLibrarySpeedMenu(self, self.view, self.session, ^{
+        [self refreshControls];
+    });
 }
 
 - (void)selectPitch {

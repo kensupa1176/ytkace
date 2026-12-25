@@ -1088,24 +1088,9 @@ static void YTKACELoadQueueInfo(NSURL *URL, void (^completion)(NSDictionary *inf
 }
 
 - (void)selectSpeed {
-    NSArray<NSNumber *> *speeds = @[
-        @0.25, @0.5, @0.75, @1.0, @1.25, @1.5, @1.75,
-        @2.0, @2.5, @3.0, @4.0, @5.0
-    ];
-    NSMutableArray<NSString *> *titles = [NSMutableArray array];
-    NSUInteger selected = 0;
-    for (NSUInteger index = 0; index < speeds.count; index++) {
-        NSNumber *speed = speeds[index];
-        [titles addObject:[NSString stringWithFormat:@"%gx", speed.floatValue]];
-        if (fabs(speed.floatValue - self.session.playbackRate) < 0.01) {
-            selected = index;
-        }
-    }
-    YTKACEPresentSelectionMenu(self, self.optionsCard, YTKACELocalized(@"Playback Speed"), titles,
-        selected, ^(NSUInteger index) {
-            self.session.playbackRate = speeds[index].floatValue;
-            [self refresh];
-        });
+    YTKACEPresentLibrarySpeedMenu(self, self.optionsCard, self.session, ^{
+        [self refresh];
+    });
 }
 
 - (void)selectPitch {

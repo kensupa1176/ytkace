@@ -281,6 +281,9 @@ didCompleteWithError:(NSError *)error {
 @property(nonatomic, copy) NSString *draftID;
 // YouTube was asked for the video, and no answer said whether it made it.
 @property(nonatomic, assign) BOOL unanswered;
+// The same of the draft's title and privacy: it may be a video like any other
+// by now, and public.
+@property(nonatomic, assign) BOOL namingUnanswered;
 // The app's part that is asking, which nothing else keeps, and a number for
 // each time, so that an answer that comes too late is known as one.
 @property(nonatomic, strong) id service;
@@ -304,25 +307,6 @@ static NSMutableURLRequest *YTKACEUploadRequest(NSString *url, NSDictionary<NSSt
     [request setValue:@"5" forHTTPHeaderField:@"X-Youtube-Client-Name"];
     [request setValue:version forHTTPHeaderField:@"X-Youtube-Client-Version"];
     return request;
-}
-
-// Now, or once YouTube is on the screen again when it isn't.
-static void YTKACEWhenOnScreen(dispatch_block_t block) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (UIApplication.sharedApplication.applicationState != UIApplicationStateBackground) {
-            block();
-            return;
-        }
-        __block id observer = [NSNotificationCenter.defaultCenter
-            addObserverForName:UIApplicationDidBecomeActiveNotification object:nil
-                         queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) {
-            [NSNotificationCenter.defaultCenter removeObserver:observer];
-            observer = nil;
-            // A moment for what was on the screen to be back on it.
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), block);
-        }];
-    });
 }
 
 #pragma mark - Failing, and trying again
@@ -404,6 +388,16 @@ static NSString *YTKACEPostFailure(NSError *error, NSString *step, NSInteger sta
         : [NSString stringWithFormat:YTKACELocalized(@"YouTube turned it down (%@)."), where];
 }
 
+// It stays until it's closed: minutes may have gone by since anyone looked at
+// the phone, and the card has room for the first few words only.
+void YTKACESayAboutPost(NSString *title, NSString *message) {
+    YTKACEWhenOnScreen(^{
+        if (message.length != 0 && YTKACEShowYouTubeDialog(title, message)) return;
+        YTKACEShowNotice(message.length != 0
+            ? [NSString stringWithFormat:@"%@\n%@", title, message] : title);
+    });
+}
+
 static void YTKACEFinishPost(YTKACEClipPost *post, NSString *videoID, NSString *failure) {
     NSString *identifier = post.identifier;
     NSMutableDictionary<NSString *, id> *posts = YTKACEPosts();
@@ -434,14 +428,20 @@ static void YTKACEFinishPost(YTKACEClipPost *post, NSString *videoID, NSString *
         } else if (cancelled) {
             [YTKACEDownloadProgressView.sharedView finishJob:identifier success:NO
                 message:YTKACELocalized(@"Cancelled")];
+            // Too late to keep it off YouTube altogether, or maybe so.
+            if (post.draftID.length != 0 && !post.namingUnanswered) {
+                YTKACESayAboutPost(YTKACELocalized(@"Cancelled"), YTKACELocalized(
+                    @"The video stays on YouTube as a private draft. You can delete it in YouTube Studio."));
+            } else if (post.unanswered || post.namingUnanswered) {
+                YTKACESayAboutPost(YTKACELocalized(@"Cancelled"), YTKACELocalized(
+                    @"It may have been posted all the same. Look at your channel before you try again."));
+            }
         } else {
             YTKACEDownloadLog(identifier, @"upload failed %@", failure ?: @"");
             [YTKACEDownloadProgressView.sharedView finishJob:identifier success:NO
-                message:failure ?: YTKACELocalized(@"Failed")];
-            YTKACEWhenOnScreen(^{
-                YTKACEShowNotice([NSString stringWithFormat:@"%@\n%@",
-                    YTKACELocalized(@"Couldn't post to YouTube."), failure ?: @""]);
-            });
+                message:[failure stringByReplacingOccurrencesOfString:@"\n" withString:@" "]
+                    ?: YTKACELocalized(@"Failed")];
+            YTKACESayAboutPost(YTKACELocalized(@"Couldn't post to YouTube."), failure);
         }
     });
 }
@@ -599,7 +599,7 @@ static NSInteger YTKACEPostPrivacy(YTKACEClipPost *post) {
 static NSString *YTKACERegistrationFailure(NSInteger reason) {
     switch (reason) {
         case 1:
-            return YTKACELocalized(@"There may be something in the title or the description that YouTube doesn't take.");
+            return YTKACELocalized(@"YouTube doesn't seem to take something in the title or the description. Open Download or Post a Range again and change the title; the description is under Clip Description on the Downloads page.");
         case 2:
             return YTKACELocalized(@"YouTube wants your email address confirmed first. Look for its email.");
         case 3: case 5: case 8: case 12:
@@ -676,19 +676,19 @@ static void YTKACEVideoAnswered(YTKACEClipPost *post, YTKACEVideoAnswer *answer)
         YTKACECreateVideo(post);
         return;
     }
+    NSString *failure = nil;
     if (answer.unregistered) {
         // A next try sends the file anew, under a name YouTube hasn't had.
+        failure = YTKACERegistrationFailure(answer.reason);
         post.resourceID = nil;
         post.way = YTKACEPostWayPlain;
-        YTKACEFinishPost(post, nil, YTKACERegistrationFailure(answer.reason));
-        return;
-    }
-    NSString *failure = nil;
-    // Trying again asks for this same file's video, and the same way, so as
-    // not to post a second one: it may have been made without us being told.
-    if (answer.status < 300 || answer.status == 408 || answer.status >= 500) {
+    } else if (answer.status < 300 || answer.status == 408 || answer.status >= 500) {
+        // Trying again asks for this same file's video, and the same way, so as
+        // not to post a second one: it may have been made without us being told.
         failure = YTKACEPostFailure(answer.error, @"createvideo", answer.status);
-        if (!YTKACENeverSent(answer.error)) post.unanswered = YES;
+        // The app's part asks more than once by itself, and only tells how the
+        // last one went.
+        if (post.way != YTKACEPostWayPlain || !YTKACENeverSent(answer.error)) post.unanswered = YES;
     } else {
         // "title" and "description" are what its fields are called.
         NSString *words = answer.words.lowercaseString;
@@ -1042,15 +1042,27 @@ static void YTKACENameDraft(YTKACEClipPost *post) {
     [YTKACEDownloadProgressView.sharedView updateJob:post.identifier
         stage:YTKACELocalized(@"Creating the video") progress:1.0 downloadedBytes:0 totalBytes:0];
     dispatch_async(dispatch_get_main_queue(), ^{
+        // Cancelled by now, it's left the private draft it is.
+        if (!YTKACEPostGoesOn(post.identifier, nil)) {
+            YTKACEFinishPost(post, nil, nil);
+            return;
+        }
         const NSUInteger round = YTKACENewRound(post);
-        void (^ended)(NSString *) = ^(NSString *refusal) {
+        void (^ended)(NSString *, BOOL) = ^(NSString *refusal, BOOL answered) {
             if (!YTKACETakeRound(post, round)) return;
+            if (!answered) post.namingUnanswered = YES;
             YTKACEDownloadLog(post.identifier, @"draft named=%d said=%@", refusal == nil,
                 YTKACELogText(refusal ?: @"nothing"));
             if (refusal == nil) {
                 NSString *videoID = post.draftID;
                 post.draftID = nil;
                 YTKACEFinishPost(post, videoID, nil);
+                return;
+            }
+            // A private draft is what it was, not surely what it still is.
+            if (post.namingUnanswered) {
+                YTKACEFinishPost(post, nil, [NSString stringWithFormat:@"%@\n%@", refusal, YTKACELocalized(
+                    @"It may have been posted all the same. Look at your channel before you try again.")]);
                 return;
             }
             YTKACEFinishPost(post, nil, [NSString stringWithFormat:@"%@\n%@", YTKACELocalized(
@@ -1064,7 +1076,7 @@ static void YTKACENameDraft(YTKACEClipPost *post) {
             !YTKACEPartTakes(part, @selector(initWithAccountID:), "@24@0:8@16") ||
             !YTKACEPartTakes(part, @selector(makeMetadataUpdateRequest:responseBlock:errorBlock:),
                              "v40@0:8@16@?24@?32")) {
-            ended(@"metadata_update");
+            ended(@"metadata_update", YES);
             return;
         }
         @try {
@@ -1082,23 +1094,26 @@ static void YTKACENameDraft(YTKACEClipPost *post) {
             [post.service makeMetadataUpdateRequest:update responseBlock:^(id response) {
                 NSString *refusal = YTKACEUpdateRefusal(response);
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    ended(refusal);
+                    ended(refusal, YES);
                 });
             } errorBlock:^(NSError *error) {
                 NSString *said = YTKACEPieceText(YTKACEPiece(error, @"yt_formattedMessage"));
                 NSString *refusal = said.length != 0 ? said : (error.localizedDescription ?: @"metadata_update");
-                YTKACEDownloadLog(post.identifier, @"metadata_update %@", YTKACEAnswerFromError(error).words);
+                YTKACEVideoAnswer *answer = YTKACEAnswerFromError(error);
+                YTKACEDownloadLog(post.identifier, @"metadata_update %@", answer.words);
+                // Anything else may have come after YouTube had done it.
+                const BOOL turnedDown = answer.status >= 400 && answer.status < 500 && answer.status != 408;
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    ended(refusal);
+                    ended(refusal, turnedDown);
                 });
             }];
         } @catch (NSException *exception) {
-            ended(exception.reason ?: @"metadata_update");
+            ended(exception.reason ?: @"metadata_update", YES);
             return;
         }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(YTKACEPartLimit * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            ended(YTKACENoAnswer().localizedDescription);
+            ended(YTKACENoAnswer().localizedDescription, NO);
         });
     });
 }
@@ -1177,6 +1192,23 @@ static void YTKACESendPost(YTKACEClipPost *post) {
     [starting resume];
 }
 
+// Signs a post in as the channel in use, or says what is in the way: nobody is
+// signed in, or it was asked for with another channel, whose name was on the
+// screen then.
+static NSString *YTKACESignInPost(YTKACEClipPost *post) {
+    NSDictionary<NSString *, id> *account = YTKACEAccountCredentials();
+    if (account == nil) return YTKACELocalized(@"Sign in to YouTube and play any video first.");
+    NSString *wanted = post.info[@"accountKey"];
+    NSString *used = account[@"key"];
+    if (wanted.length != 0 && used.length != 0 && ![used isEqualToString:wanted]) {
+        return [NSString stringWithFormat:YTKACELocalized(
+            @"This was to be posted to %@. Switch YouTube back to that channel, then try again."),
+            post.info[@"accountName"]];
+    }
+    post.account = account;
+    return nil;
+}
+
 static void YTKACEStartPost(YTKACEClipPost *post) {
     NSString *identifier = [@"upload-" stringByAppendingString:NSUUID.UUID.UUIDString];
     post.identifier = identifier;
@@ -1189,9 +1221,10 @@ static void YTKACEStartPost(YTKACEClipPost *post) {
         progress:0.0 downloadedBytes:0 totalBytes:0];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         // Before the file is made ready, which would be for nothing.
-        post.account = YTKACEAccountCredentials();
-        if (post.account == nil) {
-            YTKACEFinishPost(post, nil, YTKACELocalized(@"Sign in to YouTube and play any video first."));
+        NSString *refusal = YTKACESignInPost(post);
+        // That can take a while too, with a card that can be cancelled.
+        if (refusal != nil || !YTKACEPostGoesOn(identifier, nil)) {
+            YTKACEFinishPost(post, nil, refusal);
             return;
         }
         // There is a video already; only its title and privacy are missing.
@@ -1209,8 +1242,9 @@ static void YTKACEStartPost(YTKACEClipPost *post) {
                 YTKACEFinishPost(post, nil, nil);
                 return;
             }
-            // Again: it may have taken longer than a sign-in lasts.
-            post.account = YTKACEAccountCredentials() ?: post.account;
+            // Again: it may have taken longer than a sign-in lasts. With
+            // YouTube on another channel by now, the one from before stays.
+            YTKACESignInPost(post);
             YTKACESendPost(post);
         });
     });

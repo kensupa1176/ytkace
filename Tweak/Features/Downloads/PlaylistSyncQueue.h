@@ -30,8 +30,18 @@ FOUNDATION_EXPORT void YTKACERunPlaylistAdditions(NSArray<NSDictionary *> *items
                                                   BOOL sharesFile);
 
 // Whether the playlist held in that folder (its name on disk) is being
-// downloaded, or waiting for its turn.
+// downloaded, or waiting for its turn, or one of its videos is.
 FOUNDATION_EXPORT BOOL YTKACEPlaylistIsDownloading(NSString *folder, NSString *category);
+// Ends that, and goes on to the next playlist. What it hasn't brought in is
+// found again by a check.
+FOUNDATION_EXPORT void YTKACECancelPlaylistDownload(NSString *folder, NSString *category);
+// The same for one that only waits, without a word; NO when there is none.
+FOUNDATION_EXPORT BOOL YTKACEDropWaitingPlaylist(NSString *folder, NSString *category);
+// Says `message`, which is about its being downloaded, and offers to stop it.
+FOUNDATION_EXPORT void YTKACEOfferToStopPlaylist(NSString *folder, NSString *category, NSString *message);
+// Its folder is gone from the library: what the last launch left of it isn't
+// asked about any more.
+FOUNDATION_EXPORT void YTKACEForgetInterruptedPlaylist(NSString *folder, NSString *category);
 
 // Tells the person what the once-a-day check found, as a dialog: for a single
 // playlist it opens what was found, for several the list of downloaded

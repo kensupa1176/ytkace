@@ -21,6 +21,10 @@ FOUNDATION_EXPORT BOOL YTKACECompatibleDownloads(void);
 @property(nonatomic, assign, getter=isAudioOnly) BOOL audioOnly;
 @property(nonatomic, assign, getter=isAdaptive) BOOL adaptive;
 @property(nonatomic, assign, getter=isDefaultAudio) BOOL defaultAudio;
+// YouTube's Stable volume: the same audio track with its loudness evened out.
+@property(nonatomic, assign, getter=isStableVolume) BOOL stableVolume;
+// How long its segments are, in seconds; 0 when the response doesn't say.
+@property(nonatomic, assign) NSTimeInterval segmentDuration;
 @property(nonatomic, strong) id rawFormat;
 @end
 

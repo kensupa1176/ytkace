@@ -29,6 +29,8 @@ static const double YTKACERateUseCustom = -2.0;
 static const double YTKACERateFloor = 0.25;
 static const double YTKACERateCeiling = 5.0;
 
+BOOL YTKACEHoldSpeedActive(void);
+
 static BOOL YTKACERateIsUsable(double rate) {
     return isfinite(rate) && rate >= YTKACERateFloor && rate <= YTKACERateCeiling;
 }
@@ -396,7 +398,13 @@ static void YTKACESetSpeedTitle(UIButton *button, NSString *title) {
 
 - (void)rateDidChangeTo:(double)rate onShorts:(BOOL)shorts {
     self.observedRate = rate;
-    if (!shorts) {
+    // Not the speed of a hold, which is over when the finger is lifted: at a
+    // video's end nothing would come after it, and the next one start with it.
+    // And a live stream that has caught up is put back to 1x by YouTube, which
+    // nobody picked.
+    id source = self.rateSource;
+    if (!shorts && !YTKACEHoldSpeedActive() &&
+        !YTKACEQueueVideoIsLive([self identifierForSource:source], source)) {
         [NSUserDefaults.standardUserDefaults setFloat:(float)rate
                                                forKey:YTKACELastRateKey];
     }
@@ -524,10 +532,6 @@ static void YTKACESetSpeedTitle(UIButton *button, NSString *title) {
 
 @end
 
-double YTKACECurrentPlaybackRate(void) {
-    return [YTKACESpeedCoordinator sharedCoordinator].currentRate;
-}
-
 BOOL YTKACESpeedStartsAtLast(void) {
     return YTKACEMasterEnabled() && YTKACEConfiguredStartRate() == YTKACERateReuseLast;
 }
@@ -551,6 +555,16 @@ double YTKACEActivePlaybackRate(void) {
     if (YTKACEPitchSkipsPlayer(YTKACESponsorActiveController())) return 1.0;
     const double rate = YTKACEPlayerRate();
     return YTKACERateIsUsable(rate) ? rate : 1.0;
+}
+
+// The same for a Short as well, and the speed so far while an ad plays or with
+// nothing open.
+double YTKACECurrentPlaybackRate(void) {
+    if (!YTKACESourceHasFixedRate(YTKACESponsorActiveController())) {
+        const double rate = YTKACEPlayerRate();
+        if (YTKACERateIsUsable(rate)) return rate;
+    }
+    return [YTKACESpeedCoordinator sharedCoordinator].currentRate;
 }
 
 // For controls outside the player, like the Live Activity.

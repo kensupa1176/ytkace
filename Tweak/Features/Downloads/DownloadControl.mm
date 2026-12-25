@@ -6,6 +6,8 @@
 #import "../../YTKACE.h"
 
 #import <CoreFoundation/CoreFoundation.h>
+#import <SystemConfiguration/SystemConfiguration.h>
+#import <netinet/in.h>
 
 // Pausing suspends every download request where it is and holds new ones;
 // resuming lets them all go on. The Live Activity's buttons reach here through
@@ -117,6 +119,27 @@ void YTKACEStopAllDownloads(void) {
     });
 }
 
+BOOL YTKACEConnected(void) {
+    // No name in it to look up, so this never has to wait for an answer.
+    struct sockaddr_in anywhere = {};
+    anywhere.sin_len = sizeof(anywhere);
+    anywhere.sin_family = AF_INET;
+    SCNetworkReachabilityRef reachability = SCNetworkReachabilityCreateWithAddress(
+        NULL, (const struct sockaddr *)&anywhere);
+    if (reachability == NULL) return YES;
+    SCNetworkReachabilityFlags flags = 0;
+    const BOOL known = SCNetworkReachabilityGetFlags(reachability, &flags);
+    CFRelease(reachability);
+    if (!known) return YES;
+    if ((flags & kSCNetworkReachabilityFlagsReachable) == 0) return NO;
+    // One that is made as soon as it's used, a VPN's or the phone's, is there.
+    return (flags & kSCNetworkReachabilityFlagsConnectionRequired) == 0 ||
+        (flags & kSCNetworkReachabilityFlagsIsWWAN) != 0 ||
+        ((flags & (kSCNetworkReachabilityFlagsConnectionOnDemand |
+                   kSCNetworkReachabilityFlagsConnectionOnTraffic)) != 0 &&
+         (flags & kSCNetworkReachabilityFlagsInterventionRequired) == 0);
+}
+
 static char YTKACEDownloadControlObserver;
 
 static void YTKACEDownloadControlReceived(__unused CFNotificationCenterRef center,
@@ -152,7 +175,7 @@ void YTKACEInstallDownloadControls(void) {
                                                      queue:NSOperationQueue.mainQueue
                                                 usingBlock:^(__unused NSNotification *note) {
         if (YTKACEDownloadsPaused() && !YTKACEPlaylistDownloadIsRunning() &&
-            !YTKACEClipUploadsActive() &&
+            !YTKACEResumingDownloads() && !YTKACEClipUploadsActive() &&
             YTKACEDownloadCoordinator.sharedCoordinator.activeJobCount == 0) {
             YTKACEResumeDownloads();
         }

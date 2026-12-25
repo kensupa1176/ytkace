@@ -16,6 +16,7 @@
 #import "../Features/Downloads/DownloadSponsor.h"
 #import "../Features/Downloads/DownloadProgressView.h"
 #import "../Features/Downloads/PlaylistSync.h"
+#import "../Features/Downloads/PlaylistSyncQueue.h"
 #import "../Features/Downloads/StemSeparator.h"
 #import "../Features/Playback/PitchShift.h"
 
@@ -392,6 +393,8 @@ static void YTKACESaveVideoToPhotos(NSURL *url) {
         [self.closeButton setImage:[UIImage systemImageNamed:@"xmark"] forState:UIControlStateNormal];
         [self.closeButton addTarget:self action:@selector(closeTapped) forControlEvents:UIControlEventTouchUpInside];
         [self.cardView addSubview:self.closeButton];
+        [self.cardView addGestureRecognizer:[[UITapGestureRecognizer alloc]
+            initWithTarget:self action:@selector(rowTapped)]];
     }
     return self;
 }
@@ -414,7 +417,7 @@ static void YTKACESaveVideoToPhotos(NSURL *url) {
     CGFloat textX = thumbWidth + 12.0;
     CGFloat textWidth = MAX(0.0, cardWidth - textX - buttons - 6.0);
     self.titleLabel.frame = CGRectMake(textX, 2.0, textWidth, 38.0);
-    self.statusLabel.frame = CGRectMake(textX, 42.0, textWidth, 18.0);
+    self.statusLabel.frame = CGRectMake(textX, 42.0, textWidth, self.statusLabel.numberOfLines > 1 ? 34.0 : 18.0);
 }
 
 - (void)applyJob:(NSDictionary *)job {
@@ -447,10 +450,12 @@ static void YTKACESaveVideoToPhotos(NSURL *url) {
         }
     }
     self.statusLabel.text = status;
+    self.statusLabel.numberOfLines = failed ? 2 : 1;
     self.statusLabel.textColor = failed ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
     self.retryButton.tintColor = UIColor.labelColor;
     self.closeButton.tintColor = UIColor.secondaryLabelColor;
     self.retryButton.hidden = !failed;
+    self.closeButton.hidden = !failed && YTKACEStageIsSettled(job[@"stage"]);
     [self setNeedsLayout];
 }
 
@@ -460,6 +465,11 @@ static void YTKACESaveVideoToPhotos(NSURL *url) {
 
 - (void)closeTapped {
     if (self.identifier.length != 0) [YTKACEDownloadProgressView.sharedView cancelOrDismissJob:self.identifier];
+}
+
+// As the card over YouTube does. A reason that is cut off here is there in full.
+- (void)rowTapped {
+    YTKACEPresentDownloadDetails();
 }
 @end
 
@@ -595,6 +605,26 @@ static void YTKACEReleaseDeletedMedia(NSURL *url) {
     } else {
         YTKACEForgetDownloadPosition(url);
     }
+}
+
+// Deletes a folder, and what was written down about the playlist in it. NO while
+// that is being downloaded: the videos still to come would bring it back.
+static BOOL YTKACEDeleteFolder(NSURL *folder) {
+    NSString *category = folder.URLByDeletingLastPathComponent.lastPathComponent;
+    // One that hasn't begun has nothing to stop.
+    YTKACEDropWaitingPlaylist(folder.lastPathComponent, category);
+    if (YTKACEPlaylistIsDownloading(folder.lastPathComponent, category)) {
+        YTKACEOfferToStopPlaylist(folder.lastPathComponent, category, YTKACELocalized(
+            @"This playlist is being downloaded or waiting its turn. Stop it before deleting its folder."));
+        return NO;
+    }
+    YTKACEReleaseDeletedMedia(folder);
+    [NSFileManager.defaultManager removeItemAtURL:folder error:nil];
+    if (![NSFileManager.defaultManager fileExistsAtPath:folder.path]) {
+        YTKACEForgetPlaylistFolder(folder.lastPathComponent, category);
+        YTKACEForgetInterruptedPlaylist(folder.lastPathComponent, category);
+    }
+    return YES;
 }
 
 static NSString *YTKACECategoryKey(NSInteger segment) {
@@ -1041,7 +1071,13 @@ referenceSizeForHeaderInSection:(NSInteger)section {
     // Only for a folder that came from a playlist download: an imported or
     // renamed folder has nothing written down to compare against.
     YTKACESyncedPlaylist *synced = YTKACESyncedPlaylistForFolderURL(folder);
-    if (synced != nil) {
+    NSString *category = folder.URLByDeletingLastPathComponent.lastPathComponent;
+    if (YTKACEPlaylistIsDownloading(folder.lastPathComponent, category)) {
+        [sheet addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Stop This Playlist")
+            style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+                YTKACECancelPlaylistDownload(folder.lastPathComponent, category);
+            }]];
+    } else if (synced != nil) {
         [sheet addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Check for Updates")
             style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
                 YTKACEPresentPlaylistUpdate(synced, self);
@@ -1058,9 +1094,7 @@ referenceSizeForHeaderInSection:(NSInteger)section {
                 style:UIAlertActionStyleCancel handler:nil]];
             [confirm addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Delete")
                 style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *inner) {
-                    YTKACEReleaseDeletedMedia(folder);
-                    [NSFileManager.defaultManager removeItemAtURL:folder error:nil];
-                    [self reloadFiles];
+                    if (YTKACEDeleteFolder(folder)) [self reloadFiles];
                 }]];
             [self presentViewController:confirm animated:YES completion:nil];
         }]];
@@ -1124,7 +1158,11 @@ referenceSizeForHeaderInSection:(NSInteger)section {
     if (self.openFolder == nil && tab == 1) filtered = @[];
     if (self.openFolder == nil && tab <= 1) {
         for (NSURL *url in contents) {
-            if (YTKACEURLIsFolder(url) && YTKACEFolderMedia(url).count != 0) [folders addObject:url];
+            // An empty one is still kept up to date while there's a record of it.
+            if (YTKACEURLIsFolder(url) && (YTKACEFolderMedia(url).count != 0 ||
+                                           YTKACESyncedPlaylistForFolderURL(url) != nil)) {
+                [folders addObject:url];
+            }
         }
         [folders sortUsingComparator:^NSComparisonResult(NSURL *left, NSURL *right) {
             return [left.lastPathComponent localizedStandardCompare:right.lastPathComponent];
@@ -2024,6 +2062,10 @@ didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
             __typeof__(self) strongSelf = weakSelf;
             if (strongSelf == nil) return;
             for (NSURL *url in strongSelf.files) {
+                if (YTKACEURLIsFolder(url)) {
+                    YTKACEDeleteFolder(url);
+                    continue;
+                }
                 YTKACEReleaseDeletedMedia(url);
                 [NSFileManager.defaultManager removeItemAtURL:url error:nil];
                 for (NSURL *sidecar in YTKACESidecarURLs(url)) {

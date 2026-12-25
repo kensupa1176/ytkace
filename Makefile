@@ -29,6 +29,7 @@ YTKACE_FILES = \
 	Tweak/Features/Downloads/DownloadControl.mm \
 	Tweak/Features/Downloads/ClipUploader.mm \
 	Tweak/Features/Downloads/ClipRangePicker.mm \
+	Tweak/Features/Downloads/ClipPlayerFit.mm \
 	Tweak/Features/Downloads/DownloadDetails.mm \
 	Tweak/Features/Downloads/FFmpegMuxer.mm \
 	Tweak/Features/Downloads/AudioEffectRenderer.mm \

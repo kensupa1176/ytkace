@@ -2888,7 +2888,7 @@ static NSString *YTKACESyncedPlaylistsSummary(void) {
     (void)tableView;
     (void)section;
     return _playlists.count == 0
-        ? YTKACELocalized(@"Turn on Playlist Download Button, open a playlist in YouTube, and tap the download button at the top right. A playlist you download into the library is listed here; tap it to look for new videos. One you downloaded before is listed once you pick Check for Updates in its download menu.")
+        ? YTKACELocalized(@"On the Downloads page, set Download Button to anything but Off and turn on Playlist Download Button. Then open a playlist in YouTube and tap the download button at the top right. A playlist you download into the library is listed here; tap it to look for new videos. One you downloaded before is listed once you pick Check for Updates in its download menu.")
         : YTKACELocalized(@"Tap a playlist to look for new videos. Swipe left to forget it; its files stay in the library.");
 }
 
@@ -2976,7 +2976,7 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
         if (!YTKACEStemSeparationAvailable()) {
             message = YTKACELocalized(@"Separating audio needs iOS 17 or later.");
         } else if (!YTKACEDownloadsEnabled()) {
-            message = YTKACELocalized(@"Turn on Download Button on this page first.");
+            message = YTKACELocalized(@"To make one from a video, first set Download Button on this page to anything but Off. A file you already have can be taken apart as it is: tap ⋮ beside it in the YTKACE tab and pick Separate Vocals and Backing.");
         }
         [(YTKACEOptionsController *)controller showResult:YTKACELocalized(@"Make a Backing Track")
                                                   message:message];
@@ -3035,7 +3035,7 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
                          @[@"YTKACE Library", @"Photos", @"Ask", @"Share Sheet"],
                          @[@0, @1, @2, @3], 0, @"", @""),
             YTKACEPickerDetail(@"Video Quality",
-                @"Skip the quality list and use the best at or below this.",
+                @"Skip the quality list and use the best at or below this. Playlists always ask.",
                 @"YTKACE.Preference.Downloads.DefaultQuality",
                 @[@"Ask", @"Best", @"2160p", @"1440p", @"1080p", @"720p", @"480p", @"360p"],
                 @[@0, @(-1), @2160, @1440, @1080, @720, @480, @360], 0),
@@ -3089,8 +3089,10 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
                 @"since, or ones that failed to download, tap it in Downloaded Playlists, or tap ⋮ "
                 @"beside its folder in the YTKACE tab and pick Check for Updates. Nothing is "
                 @"downloaded until you choose it, and what you choose goes into the same folder at "
-                @"the same quality. Videos you leave out in Select videos aren't offered again; "
-                @"with Later they are.")
+                @"the same quality, or at the best one for a playlist an earlier version "
+                @"downloaded. Videos you leave out in Select videos aren't offered again. With "
+                @"Later, they come up the next time you pick Check for Updates; the daily check "
+                @"tells you about a video only once.")
         ],
         @[
             YTKACEWithKeywords(YTKACEPickerDetail(@"Clip Privacy",
@@ -3112,12 +3114,13 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
                 YTKACEWithKeywords(YTKACEToggleDetail(@"Add #Shorts",
                     @"Adds #Shorts to the title that is filled in. YouTube makes a Short only from vertical or square clips up to 3 minutes.",
                     @"YTKACE.Preference.Clips.ShortsTag"), postWords),
-                @"To post part of a video to your channel, open its download menu, pick Download or "
-                @"Post a Range, set the range, and choose Post to YouTube at the bottom. Check the "
-                @"privacy and the title there, then tap the button; if it asks for a quality or an "
-                @"audio track, posting starts once you've picked. The title is filled in from here "
-                @"until you edit it. What you post is also saved where videos are saved. The "
-                @"download menu of Shorts doesn't have this.")
+                @"Part of a video or a Short can be posted to your channel. A video's download "
+                @"button needs Download Button above to be anything but Off; Shorts have a button "
+                @"of their own. In the download menu, pick Download or Post a Range, set the "
+                @"range, and choose Post to YouTube at the bottom. Check the privacy and the title "
+                @"there, then tap the button; if it asks for a quality or an audio track, posting "
+                @"starts once you've picked. The title is filled in from here until you edit it. "
+                @"What you post is also saved where videos are saved.")
         ],
         @[
             YTKACEToggleDetail(@"Download Live Activity",

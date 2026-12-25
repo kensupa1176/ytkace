@@ -21,6 +21,9 @@ static NSString *const YTKACESyncCheckedKey = @"YTKACE.Playlists.CheckedAt";
 // The switch for the once-a-day check itself (Settings, under Downloads).
 static NSString *const YTKACESyncCheckKey =
     @"YTKACE.Preference.Downloads.PlaylistSyncCheck";
+// Marks a record whose videoIDs are what was saved. Versions before it wrote
+// down all that was asked for, whether it came or not.
+static NSString *const YTKACESyncSavedOnly = @"savedOnly";
 
 static NSTimeInterval const YTKACESyncInterval = 24 * 60 * 60;
 // When none of them could be read (no connection), or YouTube was closed
@@ -41,6 +44,9 @@ static NSTimeInterval const YTKACESyncGap = 4.0;
 // How long a record is left alone before a missing folder counts against it;
 // a long playlist takes a while to put its first file on disk.
 static NSTimeInterval const YTKACESyncGrace = 60 * 60;
+// One that nothing was saved of yet never had a folder to lose. Its download may
+// have been cut off, or be waiting for the person to say whether to go on.
+static NSTimeInterval const YTKACESyncUnsavedGrace = 7 * 24 * 60 * 60;
 
 NSNotificationName const YTKACESyncedPlaylistsDidChangeNotification =
     @"YTKACESyncedPlaylistsDidChangeNotification";
@@ -207,6 +213,10 @@ static NSDate *YTKACESyncPlaylistDate(YTKACESyncedPlaylist *playlist) {
     return playlist.orderBase ?: (playlist.checkedAt ?: NSDate.distantPast);
 }
 
+static BOOL YTKACESyncNothingSaved(YTKACESyncedPlaylist *playlist) {
+    return playlist.videoIDs.count == 0 && playlist.pendingIDs.count != 0;
+}
+
 // A record is written down when the download starts, but the folder only
 // appears once the first file is moved into it, so a young record without
 // one is waiting rather than lost.
@@ -214,11 +224,10 @@ static BOOL YTKACESyncRecordIsFresh(YTKACESyncedPlaylist *playlist) {
     NSDate *base = playlist.orderBase;
     if (base == nil) return NO;
     NSTimeInterval age = [NSDate.date timeIntervalSinceDate:base];
-    return age < YTKACESyncGrace;
+    return age < (YTKACESyncNothingSaved(playlist) ? YTKACESyncUnsavedGrace : YTKACESyncGrace);
 }
 
-// The record as it is now, or nil when it has been forgotten.
-static YTKACESyncedPlaylist *YTKACECurrentSyncRecord(NSString *playlistID, NSString *category) {
+YTKACESyncedPlaylist *YTKACECurrentSyncedPlaylist(NSString *playlistID, NSString *category) {
     if (playlistID.length == 0) return nil;
     return YTKACESyncPlaylistFromRecord(YTKACESyncRecords()[YTKACESyncRecordKey(playlistID, category)]);
 }
@@ -347,6 +356,8 @@ void YTKACERestoreSyncedPlaylists(id backup) {
         NSMutableArray<NSString *> *pending = [current.pendingIDs ?: @[] mutableCopy];
         [skipped removeObjectsInArray:videoIDs];
         [pending removeObjectsInArray:videoIDs];
+        // Turned down when the backup was made, and picked since.
+        [skipped removeObjectsInArray:pending];
         NSMutableDictionary *record = [records[key] mutableCopy];
         record[@"videoIDs"] = videoIDs;
         record[@"skippedIDs"] = skipped;
@@ -420,6 +431,7 @@ void YTKACEKeepSyncedPlaylist(YTKACESyncedPlaylist *playlist) {
         @"folder": playlist.folder,
         @"title": playlist.title,
         @"videoIDs": playlist.videoIDs,
+        YTKACESyncSavedOnly: @YES,
         @"audioOnly": @(playlist.audioOnly),
         @"orderBase": playlist.orderBase ?: NSDate.date
     };
@@ -450,8 +462,36 @@ NSString *YTKACEPlaylistFolder(NSString *playlistID, NSString *category, NSStrin
     return name;
 }
 
-NSSet<NSString *> *YTKACEPlaylistFolderVideoIDs(NSString *folder, NSString *category) {
-    return YTKACEFolderVideoIDs(YTKACEPlaylistFolderURL(category, folder));
+NSSet<NSString *> *YTKACEPlaylistFolderVideoIDs(NSString *folder, NSString *category,
+                                                NSArray<NSDictionary *> *listing,
+                                                NSArray<NSString *> *recorded) {
+    NSMutableSet<NSString *> *ids = [NSMutableSet set];
+    // The files that don't say which video they are, by name.
+    NSCountedSet<NSString *> *unnamed = [NSCountedSet set];
+    for (NSURL *item in YTKACEFolderMediaFiles(YTKACEPlaylistFolderURL(category, folder))) {
+        NSString *videoID = YTKACEStoredVideoID(item);
+        if (videoID.length != 0) {
+            [ids addObject:videoID];
+            continue;
+        }
+        NSString *name = item.lastPathComponent.stringByDeletingPathExtension
+            .precomposedStringWithCanonicalMapping;
+        const NSRange number = [name rangeOfString:@"^[0-9]{3,} " options:NSRegularExpressionSearch];
+        [unnamed addObject:number.location == NSNotFound ? name
+            : [name substringFromIndex:NSMaxRange(number)]];
+    }
+    if (unnamed.count == 0) return ids;
+    for (NSDictionary *item in listing) {
+        NSString *videoID = YTKACESyncString(item[@"videoId"]);
+        NSString *title = YTKACESyncString(item[@"title"]).precomposedStringWithCanonicalMapping;
+        if (videoID == nil || title == nil || [ids containsObject:videoID] ||
+            [unnamed countForObject:title] == 0) continue;
+        // One file stands for one video.
+        [unnamed removeObject:title];
+        [ids addObject:videoID];
+    }
+    if (unnamed.count != 0 && recorded != nil) [ids addObjectsFromArray:recorded];
+    return ids;
 }
 
 NSArray<NSDictionary *> *YTKACENumberPlaylistItems(NSArray<NSDictionary *> *items, NSString *folder,
@@ -477,8 +517,8 @@ NSArray<NSDictionary *> *YTKACENumberPlaylistItems(NSArray<NSDictionary *> *item
 
 void YTKACERememberSyncedPlaylist(NSString *playlistID, NSString *title, NSString *category,
                                   NSString *folder, NSArray<NSString *> *videoIDs,
-                                  NSArray<NSString *> *skippedIDs, NSString *quality,
-                                  BOOL audioOnly, NSDate *orderBase) {
+                                  NSSet<NSString *> *heldIDs, NSArray<NSString *> *skippedIDs,
+                                  NSString *quality, BOOL audioOnly, NSDate *orderBase) {
     if (playlistID.length == 0 || folder.length == 0) return;
     NSString *kind = category.length != 0 ? category : (audioOnly ? @"Audio" : @"Video");
     NSString *key = YTKACESyncRecordKey(playlistID, kind);
@@ -494,20 +534,22 @@ void YTKACERememberSyncedPlaylist(NSString *playlistID, NSString *title, NSStrin
     // compare a playlist against.
     BOOL continues = YTKACESameFolderName(storedFolder, folder) &&
         YTKACEPlaylistFolderExists(YTKACEPlaylistFolderURL(kind, folder));
-    NSArray<NSString *> *previousIDs = continues ? YTKACESyncIDList(stored[@"videoIDs"]) : @[];
+    NSArray<NSString *> *previousIDs = continues && YTKACESyncFlag(stored[YTKACESyncSavedOnly])
+        ? YTKACESyncIDList(stored[@"videoIDs"]) : @[];
     NSArray<NSString *> *previousSkipped = continues ? YTKACESyncIDList(stored[@"skippedIDs"]) : @[];
     NSArray<NSString *> *previousPending = continues ? YTKACESyncIDList(stored[@"pendingIDs"]) : @[];
+    // In the folder, and there to stay if it's fetched again and that fails.
+    NSMutableArray<NSString *> *merged = [heldIDs.allObjects mutableCopy];
+    NSMutableSet<NSString *> *seen = [heldIDs mutableCopy];
     // On their way, and waiting until YTKACENoteSyncedVideo writes each one
     // down as saved: one that fails, or that a stopped download never got to,
     // stays waiting instead of passing for one the library holds.
     NSMutableArray<NSString *> *pending = [NSMutableArray array];
-    NSMutableSet<NSString *> *seen = [NSMutableSet set];
     for (NSString *videoID in YTKACESyncIDList(videoIDs)) {
         if ([seen containsObject:videoID]) continue;
         [seen addObject:videoID];
         [pending addObject:videoID];
     }
-    NSMutableArray<NSString *> *merged = [NSMutableArray array];
     for (NSString *videoID in previousIDs) {
         if ([seen containsObject:videoID]) continue;
         [seen addObject:videoID];
@@ -532,6 +574,7 @@ void YTKACERememberSyncedPlaylist(NSString *playlistID, NSString *title, NSStrin
     record[@"folder"] = folder;
     record[@"title"] = YTKACESyncString(title) ?: (YTKACESyncString(stored[@"title"]) ?: folder);
     record[@"videoIDs"] = merged;
+    record[YTKACESyncSavedOnly] = @YES;
     if (skipped.count != 0) record[@"skippedIDs"] = skipped;
     record[@"audioOnly"] = @(audioOnly);
     NSString *grade = YTKACESyncString(quality);
@@ -626,6 +669,20 @@ void YTKACEForgetSyncedPlaylist(NSString *playlistID, NSString *category) {
     YTKACEDownloadLog(@"sync", @"forgot %@", key);
 }
 
+void YTKACEForgetPlaylistFolder(NSString *folder, NSString *category) {
+    NSDictionary<NSString *, NSDictionary *> *records = YTKACESyncRecords();
+    NSMutableDictionary<NSString *, NSDictionary *> *kept = [records mutableCopy];
+    // Two playlists of the same name may share one.
+    for (NSString *key in records) {
+        YTKACESyncedPlaylist *playlist = YTKACESyncPlaylistFromRecord(records[key]);
+        if (YTKACESameFolderName(playlist.folder, folder) &&
+            [playlist.category isEqualToString:category]) [kept removeObjectForKey:key];
+    }
+    if (kept.count == records.count) return;
+    YTKACEWriteSyncRecords(kept);
+    YTKACEDownloadLog(@"sync", @"forgot %@/%@ with its folder", category, folder);
+}
+
 // Only a video that can still be played counts as an addition: a private or
 // deleted one can't be downloaded, so it would be offered again after every
 // check and never arrive. The list this reads is the one the download itself
@@ -675,7 +732,7 @@ static void YTKACENotePlaylistAdditions(YTKACESyncedPlaylist *playlist,
         // Waiting already as things are now: found before and left for later,
         // failed, stopped halfway, or on its way by this time. That isn't news,
         // unless the word of it never came.
-        YTKACESyncedPlaylist *current = YTKACECurrentSyncRecord(playlist.playlistID, playlist.category);
+        YTKACESyncedPlaylist *current = YTKACECurrentSyncedPlaylist(playlist.playlistID, playlist.category);
         NSMutableSet<NSString *> *known = [NSMutableSet setWithArray:current.pendingIDs ?: @[]];
         [known minusSet:[NSSet setWithArray:current.untoldIDs ?: @[]]];
         for (NSString *videoID in ids) {
@@ -687,6 +744,22 @@ static void YTKACENotePlaylistAdditions(YTKACESyncedPlaylist *playlist,
         YTKACEDownloadLog(@"sync", @"%lu waiting in %@, %lu of them news", (unsigned long)ids.count,
                           playlist.folder, (unsigned long)untold.count);
     }
+}
+
+// Takes out of a record from before YTKACESyncSavedOnly what never came, so that
+// it's found missing. What was deleted since can't be told from that and is found
+// as well, once.
+static void YTKACESettleSyncRecord(YTKACESyncedPlaylist *playlist, NSSet<NSString *> *inFolder) {
+    NSString *key = YTKACESyncRecordKey(playlist.playlistID, playlist.category);
+    NSMutableDictionary<NSString *, NSDictionary *> *records = [YTKACESyncRecords() mutableCopy];
+    YTKACESyncedPlaylist *old = YTKACESyncPlaylistFromRecord(records[key]);
+    if (old == nil || YTKACESyncFlag(records[key][YTKACESyncSavedOnly])) return;
+    NSMutableDictionary *record = [records[key] mutableCopy];
+    record[@"videoIDs"] = [old.videoIDs filteredArrayUsingPredicate:
+        [NSPredicate predicateWithFormat:@"SELF IN %@", inFolder]];
+    record[YTKACESyncSavedOnly] = @YES;
+    records[key] = record;
+    YTKACEWriteSyncRecords(records);
 }
 
 static void YTKACELookForAdditions(YTKACESyncedPlaylist *playlist, BOOL asked,
@@ -711,26 +784,36 @@ static void YTKACELookForAdditions(YTKACESyncedPlaylist *playlist, BOOL asked,
         // Reading an attribute off every file in the folder is disk work.
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSURL *directory = YTKACEPlaylistFolderURL(category, folder);
-            if (!YTKACEPlaylistFolderExists(directory)) {
+            const BOOL gone = !YTKACEPlaylistFolderExists(directory);
+            NSSet<NSString *> *inFolder = YTKACEFolderVideoIDs(directory);
+            // Whether every file says which video it is.
+            BOOL readable = inFolder.count != 0;
+            for (NSURL *file in YTKACEFolderMediaFiles(directory)) {
+                if (YTKACEStoredVideoID(file).length == 0) readable = NO;
+            }
+            const BOOL settles = asked && readable;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (settles && !YTKACEPlaylistIsDownloading(folder, category)) {
+                    YTKACESettleSyncRecord(playlist, inFolder);
+                }
                 // The folder went away: with nothing to compare against,
                 // every video would look new. Nothing is reported instead,
                 // and the record is dropped the next time they are listed.
-                YTKACEDownloadLog(@"sync", @"folder gone for %@ (%@)", playlistID, folder);
-                dispatch_async(dispatch_get_main_queue(), ^{
+                // Not one that never had a folder, as none of it was saved:
+                // there every video is still to come.
+                if (gone && !YTKACESyncNothingSaved(YTKACECurrentSyncedPlaylist(playlistID, category))) {
+                    YTKACEDownloadLog(@"sync", @"folder gone for %@ (%@)", playlistID, folder);
                     YTKACENotePlaylistAdditions(playlist, @[], nil, asked);
                     completion(@[], nil);
-                });
-                return;
-            }
-            NSSet<NSString *> *inFolder = YTKACEFolderVideoIDs(directory);
-            dispatch_async(dispatch_get_main_queue(), ^{
+                    return;
+                }
                 // The record as it is now: a video may have been saved, or
                 // turned down, since the check began. Both are needed: the
                 // attribute covers files the record doesn't know about, and
                 // the record covers files whose attribute was lost (a restored
                 // backup). What was left out when picking isn't in the
                 // library, but it isn't new either.
-                YTKACESyncedPlaylist *current = YTKACECurrentSyncRecord(playlistID, category) ?: playlist;
+                YTKACESyncedPlaylist *current = YTKACECurrentSyncedPlaylist(playlistID, category) ?: playlist;
                 NSMutableSet<NSString *> *held = [inFolder mutableCopy];
                 [held addObjectsFromArray:current.videoIDs ?: @[]];
                 [held addObjectsFromArray:current.skippedIDs ?: @[]];
@@ -789,7 +872,8 @@ void YTKACEDownloadPlaylistAdditions(YTKACESyncedPlaylist *playlist,
     // This very playlist is on its way: the videos it hasn't reached yet would
     // be fetched twice. Another one's download is waited for instead.
     if (YTKACEPlaylistIsDownloading(folder, playlist.category)) {
-        YTKACEShowNotice(YTKACELocalized(@"A playlist is already downloading."));
+        YTKACEOfferToStopPlaylist(folder, playlist.category,
+            YTKACELocalized(@"This playlist is already downloading or waiting its turn."));
         return;
     }
     NSArray<NSDictionary *> *queue = YTKACENumberPlaylistItems(additions, folder, playlist.category);

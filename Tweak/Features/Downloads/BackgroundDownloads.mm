@@ -2,6 +2,7 @@
 #import "../../Runtime/Preferences.h"
 #import "DownloadCoordinator.h"
 #import "DownloadLog.h"
+#import "DownloadProgressView.h"
 #import "ClipUploader.h"
 
 #import <AVFoundation/AVFoundation.h>
@@ -21,9 +22,42 @@ static AVAudioSessionCategory YTKACESavedCategory;
 static AVAudioSessionMode YTKACESavedMode;
 static AVAudioSessionCategoryOptions YTKACESavedOptions;
 static BOOL YTKACEPlaylistDownloading;
+// Since when the playlist has been without a connection; 0 with one. In the
+// background, YouTube is kept awake for that so long and no longer.
+static NSTimeInterval YTKACEPlaylistHeldSince;
+static const NSTimeInterval YTKACEPlaylistHeldLimit = 10.0 * 60.0;
+
+static void YTKACEBeginKeepAlive(void);
+
+void YTKACESetPlaylistDownloadHeld(BOOL held) {
+    if (held == YTKACEPlaylistDownloadIsHeld()) return;
+    YTKACEPlaylistHeldSince = held ? NSDate.timeIntervalSinceReferenceDate : 0.0;
+    // It had been let go, and something else kept YouTube awake until now.
+    if (!held && UIApplication.sharedApplication.applicationState == UIApplicationStateBackground) {
+        YTKACEBeginKeepAlive();
+    }
+    // For what shows how it's going: there may be no card to tell it.
+    [NSNotificationCenter.defaultCenter
+        postNotificationName:YTKACEDownloadJobsDidChangeNotification object:nil];
+}
+
+BOOL YTKACEPlaylistDownloadIsHeld(void) {
+    return YTKACEPlaylistHeldSince != 0.0;
+}
+
+BOOL YTKACEPlaylistDownloadIsLetGo(void) {
+    return YTKACEPlaylistHeldSince != 0.0 &&
+        NSDate.timeIntervalSinceReferenceDate - YTKACEPlaylistHeldSince >= YTKACEPlaylistHeldLimit;
+}
 
 void YTKACESetPlaylistDownloadRunning(BOOL running) {
     YTKACEPlaylistDownloading = running;
+    if (running) return;
+    YTKACESetPlaylistDownloadHeld(NO);
+    // For what waits for the downloads to be over: the last of it may not have
+    // had a card.
+    [NSNotificationCenter.defaultCenter
+        postNotificationName:YTKACEDownloadJobsDidChangeNotification object:nil];
 }
 
 BOOL YTKACEPlaylistDownloadIsRunning(void) {
@@ -31,7 +65,12 @@ BOOL YTKACEPlaylistDownloadIsRunning(void) {
 }
 
 static BOOL YTKACEDownloadsBusy(void) {
-    return YTKACEPlaylistDownloading || YTKACEClipUploadsActive() ||
+    const BOOL playlist = YTKACEPlaylistDownloading && !YTKACEPlaylistDownloadIsLetGo();
+    // Between two that are taken up again there is a moment with none running.
+    // Beside a playlist, it's the playlist that counts.
+    const BOOL resuming = !YTKACEPlaylistDownloading && YTKACEResumingDownloads() &&
+        !YTKACEResumedDownloadIsHeld();
+    return playlist || resuming || YTKACEClipUploadsActive() ||
         YTKACEDownloadCoordinator.sharedCoordinator.activeJobCount != 0;
 }
 
@@ -113,11 +152,22 @@ static void YTKACEEndKeepAlive(void) {
 }
 
 static void YTKACECheckKeepAlive(void) {
-    if (UIApplication.sharedApplication.applicationState != UIApplicationStateBackground ||
-        !YTKACEDownloadsBusy()) {
-        YTKACEEndKeepAlive();
+    static BOOL told;
+    const BOOL away = UIApplication.sharedApplication.applicationState == UIApplicationStateBackground;
+    if (!away || !YTKACEDownloadsBusy()) {
+        // The Live Activity stays as it is once YouTube sleeps, so it's told
+        // that the playlist has been let go, and gets until the next look.
+        const BOOL tells = away && !told && YTKACEPlaylistDownloadIsLetGo();
+        told = tells;
+        if (!tells) {
+            YTKACEEndKeepAlive();
+            return;
+        }
+        [NSNotificationCenter.defaultCenter
+            postNotificationName:YTKACEDownloadJobsDidChangeNotification object:nil];
         return;
     }
+    told = NO;
     if (YTKACEYouTubePlaying()) {
         YTKACEStopSilence();
     } else {

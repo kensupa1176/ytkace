@@ -2,6 +2,7 @@
 #import "../../Runtime/Localization.h"
 #import "../../Runtime/Hooking.h"
 #import "../../Runtime/Preferences.h"
+#import "../Downloads/ClipRangePicker.h"
 #import "../Downloads/DownloadCoordinator.h"
 #import "../Downloads/DownloadLog.h"
 #import "ShortsButtonLayout.h"
@@ -1440,7 +1441,7 @@ static void YTKACEShortsTimeChanged(NSNotification *notification) {
     YTKACELastShortsDuration = duration;
     YTKACEUpdateShortsProgress();
 
-    if (YTKACEShortsLimitReached()) {
+    if (YTKACEShortsLimitReached() || YTKACEClipRangeSheetHoldsVideo()) {
         return;
     }
     if (!YTKACEFeatureEnabled(@"autoSkipShorts") && YTKACEFeatureEnabled(@"YTKACE.Preference.Shorts.LoopDisabled") &&
@@ -1507,7 +1508,7 @@ static void YTKACEShortsTimeChanged(NSNotification *notification) {
         id nowID = [strongPlayer respondsToSelector:videoGetter]
             ? ((id (*)(id, SEL))objc_msgSend)(strongPlayer, videoGetter) : nil;
         if (videoID != nil && ![videoID isEqual:nowID]) return;
-        if (YTKACEShortsPanelOpen(strongShorts)) {
+        if (YTKACEShortsPanelOpen(strongShorts) || YTKACEClipRangeSheetHoldsVideo()) {
             objc_setAssociatedObject(strongShorts, YTKACEShortsSkipAssociation, nil,
                                      OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             return;

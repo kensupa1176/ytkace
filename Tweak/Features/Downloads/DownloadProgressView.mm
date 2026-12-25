@@ -30,6 +30,16 @@ BOOL YTKACEStageIsSeparating(NSString *stage) {
               YTKACELocalized(@"Getting ready (first time only)")] containsObject:stage ?: @""];
 }
 
+BOOL YTKACEStageIsSettled(NSString *stage) {
+    return [@[YTKACELocalized(@"Creating the video"), YTKACELocalized(@"Complete"),
+              YTKACELocalized(@"Cancelled")] containsObject:stage ?: @""];
+}
+
+BOOL YTKACEJobIsOver(NSDictionary *job) {
+    return [job[@"failed"] boolValue] || [@[YTKACELocalized(@"Complete"), YTKACELocalized(@"Cancelled")]
+        containsObject:job[@"stage"] ?: @""];
+}
+
 @implementation YTKACEDownloadProgressItem
 @end
 
@@ -45,6 +55,7 @@ BOOL YTKACEStageIsSeparating(NSString *stage) {
 @property(nonatomic, strong) UIButton *retryButton;
 @property(nonatomic, strong) UIButton *pauseButton;
 @property(nonatomic, assign) BOOL cancelOffersMenu;
+@property(nonatomic, assign) BOOL cancelOffersPlaylist;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, YTKACEDownloadProgressItem *> *items;
 @property(nonatomic, strong) NSMutableArray<NSString *> *activeIdentifiers;
 @property(nonatomic, copy, nullable) NSString *visibleIdentifier;
@@ -333,8 +344,7 @@ BOOL YTKACEStageIsSeparating(NSString *stage) {
     NSString *stageText = item.detail.length != 0
         ? [NSString stringWithFormat:@"%@ · %@", item.stage, item.detail] : item.stage;
     BOOL paused = YTKACEDownloadsPaused();
-    BOOL inProgress = !item.failed && ![item.stage isEqualToString:YTKACELocalized(@"Complete")] &&
-        ![item.stage isEqualToString:YTKACELocalized(@"Cancelled")];
+    const BOOL inProgress = !item.failed && !YTKACEStageIsSettled(item.stage);
     const BOOL pausable = inProgress && !YTKACEStageIsSeparating(item.stage);
     if (paused && pausable) stageText = YTKACELocalized(@"Paused");
     self.statusLabel.textColor = item.failed ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
@@ -349,11 +359,14 @@ BOOL YTKACEStageIsSeparating(NSString *stage) {
     self.pauseButton.hidden = !pausable;
     [self.pauseButton setImage:[UIImage systemImageNamed:paused ? @"play.circle.fill" : @"pause.circle.fill"]
                       forState:UIControlStateNormal];
-    // With more than this one download going, cancel asks: this one, or all.
-    BOOL offersMenu = inProgress &&
-        (YTKACEPlaylistDownloadIsRunning() || self.activeIdentifiers.count > 1);
-    if (offersMenu != self.cancelOffersMenu) {
+    // With more than this one download going, cancel asks: this one, the
+    // playlist it's from, or all.
+    const BOOL playlist = inProgress && YTKACEPlaylistDownloadIsRunning();
+    const BOOL offersMenu = playlist || (inProgress && self.activeIdentifiers.count > 1);
+    const BOOL offersPlaylist = playlist && YTKACEJobIsFromPlaylist(item.identifier);
+    if (offersMenu != self.cancelOffersMenu || offersPlaylist != self.cancelOffersPlaylist) {
         self.cancelOffersMenu = offersMenu;
+        self.cancelOffersPlaylist = offersPlaylist;
         self.cancelButton.menu = offersMenu ? [self cancelMenu] : nil;
         self.cancelButton.showsMenuAsPrimaryAction = offersMenu;
     }
@@ -377,11 +390,8 @@ BOOL YTKACEStageIsSeparating(NSString *stage) {
     }
     self.renderedIdentifier = [item.identifier copy];
     self.thumbnailView.image = item.thumbnail;
-    // Nothing to cancel by then: a post YouTube is making can't be taken back.
-    self.cancelButton.hidden = !item.failed && ([item.stage isEqualToString:YTKACELocalized(@"Merging")] ||
-        [item.stage isEqualToString:YTKACELocalized(@"Creating the video")] ||
-        [item.stage isEqualToString:YTKACELocalized(@"Complete")] ||
-        [item.stage isEqualToString:YTKACELocalized(@"Cancelled")]);
+    self.cancelButton.hidden = !item.failed &&
+        ([item.stage isEqualToString:YTKACELocalized(@"Merging")] || YTKACEStageIsSettled(item.stage));
     if ([item.stage isEqualToString:YTKACELocalized(@"Downloading audio")]) {
         self.progressView.progressTintColor = UIColor.systemPurpleColor;
     } else if ([item.stage isEqualToString:YTKACELocalized(@"Downloading video")]) {
@@ -402,6 +412,12 @@ BOOL YTKACEStageIsSeparating(NSString *stage) {
                                       handler:^(__unused UIAction *action) {
         [weakSelf cancelTapped];
     }];
+    UIAction *playlist = [UIAction actionWithTitle:YTKACELocalized(@"Stop This Playlist")
+                                             image:[UIImage systemImageNamed:@"stop"]
+                                        identifier:nil
+                                           handler:^(__unused UIAction *action) {
+        YTKACEStopCurrentPlaylist();
+    }];
     UIAction *all = [UIAction actionWithTitle:YTKACELocalized(@"Stop All")
                                         image:[UIImage systemImageNamed:@"stop.fill"]
                                    identifier:nil
@@ -410,7 +426,7 @@ BOOL YTKACEStageIsSeparating(NSString *stage) {
     }];
     all.subtitle = YTKACELocalized(@"Stop every download and the playlist. They won't be offered for resume.");
     all.attributes = UIMenuElementAttributesDestructive;
-    return [UIMenu menuWithChildren:@[one, all]];
+    return [UIMenu menuWithChildren:self.cancelOffersPlaylist ? @[one, playlist, all] : @[one, all]];
 }
 
 - (void)downloadsPauseChanged {

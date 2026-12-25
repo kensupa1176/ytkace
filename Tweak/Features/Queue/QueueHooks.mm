@@ -3,6 +3,7 @@
 #import "../../Runtime/Localization.h"
 #import "../../Runtime/Preferences.h"
 #import "../../UI/Notice.h"
+#import "../Downloads/ClipRangePicker.h"
 #import "../Downloads/DownloadCoordinator.h"
 #import "../Downloads/DownloadLog.h"
 #import "../Downloads/SABRDownloader.h"
@@ -2110,7 +2111,8 @@ static void YTKACEQueueHandlePlaybackTime(NSNotification *notification) {
             return;
         }
     }
-    if (YTKACEFeatureEnabled(@"YTKACE.Preference.Playback.AutoplayDisabled")) {
+    if (YTKACEFeatureEnabled(@"YTKACE.Preference.Playback.AutoplayDisabled") ||
+        YTKACEClipRangeSheetHoldsVideo()) {
         return;
     }
     YTKACEQueueAdvancedFromVideoID = finishing;

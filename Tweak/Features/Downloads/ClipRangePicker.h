@@ -50,15 +50,25 @@ typedef void (^YTKACEClipRangeHandler)(NSTimeInterval start, NSTimeInterval end,
 @property(nonatomic, copy, nullable) NSDictionary *postInfo;
 // A pitch or an effect is set for the download; a post goes up without it.
 @property(nonatomic, assign) BOOL postDropsEffects;
-// Set only when the video is the one playing.
+// A stream that's still going on: the end it has now is just where it has got
+// to, and it plays on past that.
+@property(nonatomic, assign) BOOL stillGoing;
+// Set only when the video is the one playing. The time isn't a number while the
+// player has another one, which the other two then leave alone.
 @property(nonatomic, copy, nullable) NSTimeInterval (^currentTime)(void);
 @property(nonatomic, copy, nullable) void (^seek)(NSTimeInterval time);
 @property(nonatomic, copy, nullable) void (^playback)(BOOL play);
+// Told where the sheet begins in the window, for the whole picture to stay in
+// sight above it; zero once the sheet is gone.
+@property(nonatomic, copy, nullable) void (^fitPlayer)(CGFloat top);
 - (void)presentFromViewController:(UIViewController *)presenter;
 @end
 
 // The sheet is on the screen. What floats over YouTube makes way for it.
 FOUNDATION_EXPORT BOOL YTKACEClipRangeSheetVisible(void);
+// And is for the video that's playing: nothing else moves that one, or goes on to
+// the next, while the sheet is looked at.
+FOUNDATION_EXPORT BOOL YTKACEClipRangeSheetHoldsVideo(void);
 // 1:23, or 1:23.4 when the time isn't on a whole second.
 FOUNDATION_EXPORT NSString *YTKACEClipPreciseText(NSTimeInterval seconds);
 

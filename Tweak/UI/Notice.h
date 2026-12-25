@@ -12,8 +12,14 @@ FOUNDATION_EXPORT UIWindow *_Nullable YTKACEMainWindow(void);
 // in front, nothing is playing full size, no Short is on the screen, nothing is
 // being typed and no other sheet or dialog is open. Until then it waits.
 FOUNDATION_EXPORT void YTKACEWhenOutOfTheWay(dispatch_block_t block);
+// Now, or once YouTube is on the screen again when it isn't.
+FOUNDATION_EXPORT void YTKACEWhenOnScreen(dispatch_block_t block);
 
 FOUNDATION_EXPORT void YTKACEShowNotice(NSString *message);
+// Says how something that takes a while came out. When YouTube has been left in
+// the meantime that is once it's back, with what `title` it's about, and for
+// `trouble` in a dialog, which stays until it has been read.
+FOUNDATION_EXPORT void YTKACETellOutcome(NSString *_Nullable title, NSString *message, BOOL trouble);
 FOUNDATION_EXPORT BOOL YTKACEApplyGlassBackground(UIView *view, BOOL dark);
 FOUNDATION_EXPORT BOOL YTKACEShowYouTubeDialog(NSString *title,
                                                 NSString *message);

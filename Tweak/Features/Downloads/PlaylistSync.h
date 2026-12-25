@@ -48,6 +48,9 @@ FOUNDATION_EXPORT NSNotificationName const YTKACESyncedPlaylistsDidChangeNotific
 FOUNDATION_EXPORT NSArray<YTKACESyncedPlaylist *> *YTKACESyncedPlaylists(void);
 FOUNDATION_EXPORT YTKACESyncedPlaylist *_Nullable YTKACESyncedPlaylistForFolder(NSString *folder,
                                                                                 NSString *category);
+// The same by its playlist: the record as it is now, or nil when it's forgotten.
+FOUNDATION_EXPORT YTKACESyncedPlaylist *_Nullable YTKACECurrentSyncedPlaylist(NSString *_Nullable playlistID,
+                                                                              NSString *category);
 // The same playlist can be held as video and as audio: both, video first. One
 // downloaded before playlists were written down is told by its folder: it has
 // one of `folders` as its name on disk, and holds some of `videoIDs`, the
@@ -61,8 +64,13 @@ FOUNDATION_EXPORT void YTKACEKeepSyncedPlaylist(YTKACESyncedPlaylist *playlist);
 // folder of that name, a number is put after it.
 FOUNDATION_EXPORT NSString *YTKACEPlaylistFolder(NSString *playlistID, NSString *category,
                                                  NSString *folder);
-// The videos a playlist's folder holds now. Reads every file in it.
-FOUNDATION_EXPORT NSSet<NSString *> *YTKACEPlaylistFolderVideoIDs(NSString *folder, NSString *category);
+// The videos a playlist's folder holds now. Reads every file in it. A file that
+// came back from a backup doesn't say which video it is, and is told by its name:
+// `listing` is the playlist ({videoId, title}, the title as a file has it). Where
+// that doesn't tell, the ids written down for the folder (`recorded`) count too.
+FOUNDATION_EXPORT NSSet<NSString *> *YTKACEPlaylistFolderVideoIDs(NSString *folder, NSString *category,
+                                                                  NSArray<NSDictionary *> *listing,
+                                                                  NSArray<NSString *> *_Nullable recorded);
 // The same items ({videoId, position, …}), numbered for a folder that has
 // files already: a playlist that gains videos at its top gives them the
 // numbers of older ones, so those go on after the last file instead.
@@ -72,13 +80,15 @@ FOUNDATION_EXPORT NSArray<NSDictionary *> *YTKACENumberPlaylistItems(NSArray<NSD
 // Writes down a playlist whose download is starting (or adds to one that was
 // downloaded before). Saving to Photos leaves nothing in the library, so those
 // aren't written down. `videoIDs` are the ones about to be fetched, and are
-// written down one by one as they're saved; `skippedIDs` are the playlist's
-// videos that weren't picked.
+// written down one by one as they're saved; `heldIDs` are in the folder already,
+// fetched again or not; `skippedIDs` are the playlist's videos that weren't
+// picked.
 FOUNDATION_EXPORT void YTKACERememberSyncedPlaylist(NSString *playlistID,
                                                     NSString *title,
                                                     NSString *category,
                                                     NSString *folder,
                                                     NSArray<NSString *> *videoIDs,
+                                                    NSSet<NSString *> *heldIDs,
                                                     NSArray<NSString *> *skippedIDs,
                                                     NSString *_Nullable quality,
                                                     BOOL audioOnly,
@@ -87,6 +97,8 @@ FOUNDATION_EXPORT void YTKACERememberSyncedPlaylist(NSString *playlistID,
 // and `category` "Video" or "Audio".
 FOUNDATION_EXPORT void YTKACENoteSyncedVideo(NSString *folder, NSString *category, NSString *videoID);
 FOUNDATION_EXPORT void YTKACEForgetSyncedPlaylist(NSString *playlistID, NSString *category);
+// The same for whatever a folder in the library held, once it's deleted there.
+FOUNDATION_EXPORT void YTKACEForgetPlaylistFolder(NSString *folder, NSString *category);
 // How many videos or songs its folder holds now, additions included.
 FOUNDATION_EXPORT NSUInteger YTKACESyncedPlaylistFileCount(YTKACESyncedPlaylist *playlist);
 // Videos that were offered and turned down: they aren't offered again.

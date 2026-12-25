@@ -1,6 +1,7 @@
 #import "../Interface/AiSList.h"
 #import "../Playback/PitchControls.h"
 #import "../Playback/PitchShift.h"
+#import "ClipPlayerFit.h"
 #import "DownloadCoordinator.h"
 #import "DownloadLog.h"
 #import "SABRDownloader.h"
@@ -349,7 +350,8 @@ static BOOL YTKACESetValue(id object, NSString *key, id value) {
     NSString *setterName = [NSString stringWithFormat:@"set%@%@:", first,
         [key substringFromIndex:1]];
     SEL setter = NSSelectorFromString(setterName);
-    if ([object respondsToSelector:setter]) {
+    // What takes a number takes it bare, and only setValue: unwraps it.
+    if (![value isKindOfClass:NSNumber.class] && [object respondsToSelector:setter]) {
         ((void (*)(id, SEL, id))objc_msgSend)(object, setter, value);
         return YES;
     }
@@ -371,6 +373,55 @@ static id YTKACECopyObject(id object) {
 static NSString *YTKACERequestVideoID(id request) {
     id value = YTKACEGetValue(request, @[@"videoId", @"videoID", @"videoIdString"]);
     return [value isKindOfClass:NSString.class] ? value : nil;
+}
+
+// What YTKACE asks itself is marked, to tell it from what the app asks: it says
+// nothing about what is playing, and is no newer than what it was made from.
+static char YTKACEOwnRequestKey;
+
+static id YTKACEMarkedAsOwn(id request) {
+    if (request != nil) {
+        objc_setAssociatedObject(request, &YTKACEOwnRequestKey, @YES,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return request;
+}
+
+static BOOL YTKACEIsOwnRequest(id request) {
+    return request != nil && objc_getAssociatedObject(request, &YTKACEOwnRequestKey) != nil;
+}
+
+// YouTube asks for the next Short, or the next video, ahead of time, and what it
+// asked with last is what YTKACE asks with. Its makePlayerRequest: drops one that
+// is marked as asked ahead, without calling either block. What is asked for here
+// is wanted now.
+static void YTKACEClearPrefetch(id request) {
+    id info = YTKACEGetValue(YTKACEGetValue(request, @[@"context"]), @[@"request"]);
+    SEL marked = NSSelectorFromString(@"isPrefetch");
+    SEL mark = NSSelectorFromString(@"setIsPrefetch:");
+    if (![info respondsToSelector:marked] || ![info respondsToSelector:mark] ||
+        !((BOOL (*)(id, SEL))objc_msgSend)(info, marked)) return;
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(info, mark, NO);
+    YTKACESetValue(YTKACEGetValue(request, @[@"playbackContext"]), @"prefetchPlaybackContext", nil);
+}
+
+// Whatever becomes of a request there is an answer to it, and only one: what
+// waits for it has nothing else to go by.
+static YTKACEPlayerReloadCompletion YTKACEAnsweredOnce(YTKACEPlayerReloadCompletion completion) {
+    __block YTKACEPlayerReloadCompletion waiting = completion;
+    YTKACEPlayerReloadCompletion answer = ^(id response, NSError *error) {
+        YTKACEPlayerReloadCompletion told = nil;
+        @synchronized (YTKACESABRDownloader.class) {
+            told = waiting;
+            waiting = nil;
+        }
+        if (told != nil) told(response, error);
+    };
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(90.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        answer(nil, [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorTimedOut userInfo:nil]);
+    });
+    return answer;
 }
 
 static void YTKACECaptureService(id receiver, id request) {
@@ -548,25 +599,33 @@ static void YTKACEMakePrefetchPlayerRequest(id receiver,
 
 static void YTKACECaptureFactory(id receiver, id request, id properties, id result) {
     NSString *videoID = YTKACERequestVideoID(request);
-    if (videoID.length != 0) YTKACELastCapturedVideoID = videoID;
+    const BOOL own = YTKACEIsOwnRequest(request);
+    if (videoID.length != 0 && !own) YTKACELastCapturedVideoID = videoID;
     YTKACESABRSetCurrentVideoID(videoID);
     @synchronized (YTKACESABRDownloader.class) {
         YTKACELastPlayerFactory = receiver;
-        YTKACELastPlayerRequest = YTKACECopyObject(request);
-        YTKACEUsingRestoredRequest = NO;
-        id persistCopy = YTKACELastPlayerRequest;
-        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-            YTKACEPersistPlayerRequest(persistCopy);
-        });
+        if (!own) {
+            YTKACELastPlayerRequest = YTKACECopyObject(request);
+            YTKACEUsingRestoredRequest = NO;
+            id persistCopy = YTKACELastPlayerRequest;
+            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+                YTKACEPersistPlayerRequest(persistCopy);
+            });
+        }
         YTKACELastRequestProperties = properties;
         if (videoID.length != 0 && YTKACELastPlayerService != nil) {
             if (YTKACEPlayerRequests == nil) {
                 YTKACEPlayerRequests = [NSMutableDictionary dictionary];
             }
+            id kept = YTKACECopyObject(request);
             YTKACEPlayerRequests[videoID] = @[
-                YTKACELastPlayerService, YTKACECopyObject(request)
+                YTKACELastPlayerService, own ? YTKACEMarkedAsOwn(kept) : kept
             ];
-            if (YTKACELastPlaybackRequest != nil) {
+            // The last playback isn't always this video's: another one may be asked
+            // about while it plays.
+            NSString *playbackVideoID = YTKACERequestVideoID(
+                YTKACEGetValue(YTKACELastPlaybackRequest, @[@"protoRequest"]));
+            if ([playbackVideoID isEqualToString:videoID]) {
                 if (YTKACEPlaybackRequests == nil) {
                     YTKACEPlaybackRequests = [NSMutableDictionary dictionary];
                 }
@@ -807,28 +866,35 @@ void YTKACEPreparePlayerWithRoute(NSString *videoID,
     YTKACEDownloadLog(@"prepare", @"native request video=%@ route=%@", videoID,
         playbackRequest != nil && OriginalMakePlaybackRequest != NULL
             ? @"playback" : @"player");
+    YTKACEPlayerReloadCompletion answer = YTKACEAnsweredOnce(completion);
     dispatch_async(dispatch_get_main_queue(), ^{
         void (^response)(id, id) = ^(id playerResponse, __unused id cacheContext) {
-            completion(YTKACEHLSOriginalResponse(videoID) ?: playerResponse, nil);
+            answer(YTKACEHLSOriginalResponse(videoID) ?: playerResponse, nil);
         };
         void (^failure)(NSError *) = ^(NSError *error) {
-            completion(nil, error);
+            answer(nil, error);
         };
         if (playbackRequest != nil && OriginalMakePlaybackRequest != NULL) {
+            // It can't be copied, so this is the one YouTube has, which it may ask
+            // with again: it's marked only while the request is made from it.
+            id asked = YTKACEMarkedAsOwn(YTKACEGetValue(playbackRequest, @[@"protoRequest"]));
             ((id (*)(id, SEL, id, id, id))OriginalMakePlaybackRequest)(
                 service,
                 NSSelectorFromString(@"makePlaybackRequest:responseBlock:errorBlock:"),
-                YTKACECopyObject(playbackRequest), response, failure);
+                playbackRequest, response, failure);
+            objc_setAssociatedObject(asked, &YTKACEOwnRequestKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         } else if (OriginalMakePlayerRequest != NULL) {
+            id asked = YTKACEMarkedAsOwn(YTKACECopyObject(request));
+            YTKACEClearPrefetch(asked);
             ((void (*)(id, SEL, id, id, id))OriginalMakePlayerRequest)(
                 service,
                 NSSelectorFromString(@"makePlayerRequest:responseBlock:errorBlock:"),
-                YTKACECopyObject(request), response, failure);
+                asked, response, failure);
         } else {
             NSError *error = [NSError errorWithDomain:@"YTKACEPlayerPrepare" code:2
                 userInfo:@{NSLocalizedDescriptionKey:
                     @"YouTube's player service is unavailable."}];
-            completion(nil, error);
+            answer(nil, error);
         }
     });
 }
@@ -868,6 +934,12 @@ NSString *YTKACEPlayerOnBehalfOfUser(void) {
         return [value isKindOfClass:NSString.class] && [value length] != 0 ? value : nil;
     } @catch (__unused NSException *exception) {
         return nil;
+    }
+}
+
+BOOL YTKACERestoredRequestIsUnproven(void) {
+    @synchronized (YTKACESABRDownloader.class) {
+        return YTKACEUsingRestoredRequest;
     }
 }
 
@@ -1210,7 +1282,7 @@ void YTKACEResolvePlayerResponse(NSString *videoID,
         return;
     }
     id cached = YTKACECachedPlayerResponse(videoID);
-    if (cached != nil) {
+    if ([YTKACEStreamResolver optionsFromPlayerResponse:cached].count != 0) {
         YTKACEDownloadLog(@"resolve", @"cached video=%@", videoID);
         completion(cached, nil);
         return;
@@ -1219,7 +1291,9 @@ void YTKACEResolvePlayerResponse(NSString *videoID,
     id sourceRequest = nil;
     @synchronized (YTKACESABRDownloader.class) {
         NSArray *pair = YTKACEPlayerRequests[videoID];
-        if (pair.count > 1) {
+        // One of its own was made from what there was back then, which may have been
+        // out of date.
+        if (pair.count > 1 && !YTKACEIsOwnRequest(pair[1])) {
             service = pair[0];
             sourceRequest = pair[1];
         } else {
@@ -1275,7 +1349,10 @@ void YTKACEResolvePlayerResponse(NSString *videoID,
     id contentPlayback = YTKACEGetValue(playback, @[@"contentPlaybackContext"]);
     YTKACESetValue(contentPlayback, @"currentUrl", @"");
     YTKACESetValue(contentPlayback, @"referer", @"");
+    YTKACEClearPrefetch(request);
+    YTKACEMarkedAsOwn(request);
     YTKACEDownloadLog(@"resolve", @"request video=%@", videoID);
+    YTKACEPlayerReloadCompletion answer = YTKACEAnsweredOnce(completion);
     dispatch_async(dispatch_get_main_queue(), ^{
         ((void (*)(id, SEL, id, id, id))OriginalMakePlayerRequest)(
             service,
@@ -1300,15 +1377,24 @@ void YTKACEResolvePlayerResponse(NSString *videoID,
                     @"response video=%@ resolved=%@ streaming=%d ustreamer=%d config=%d",
                     videoID, resolved ?: @"none", streaming != nil,
                     ustreamer != nil, config != nil);
-                if (playerResponse != nil) {
+                // One with nothing to download in it isn't kept: the next try has to
+                // ask again. Any other shows that what it was asked with still works.
+                if ([YTKACEStreamResolver optionsFromPlayerResponse:playerResponse].count != 0) {
+                    @synchronized (YTKACESABRDownloader.class) {
+                        YTKACEUsingRestoredRequest = NO;
+                        // Made from nothing but the context, and it works.
+                        if (YTKACELastPlayerRequest == nil) {
+                            YTKACELastPlayerRequest = YTKACECopyObject(request);
+                        }
+                    }
                     YTKACEStorePlayerResponse(videoID, playerResponse);
                 }
-                completion(playerResponse, nil);
+                answer(playerResponse, nil);
             },
             ^(NSError *error) {
                 YTKACEDownloadLog(@"resolve", @"error video=%@ error=%@",
                     videoID, error.localizedDescription ?: @"unknown");
-                completion(nil, error);
+                answer(nil, error);
             });
     });
 }
@@ -1332,7 +1418,8 @@ void YTKACEReloadPlayer(NSString * _Nullable videoID,
         completion(nil, error);
         return;
     }
-    id mutableRequest = YTKACECopyObject(request);
+    id mutableRequest = YTKACEMarkedAsOwn(YTKACECopyObject(request));
+    YTKACEClearPrefetch(mutableRequest);
     id playback = YTKACECopyObject(YTKACEGetValue(mutableRequest, @[@"playbackContext"]));
     if (playback == nil) playback = [NSClassFromString(@"YTIPlaybackContext") new];
     id params = [NSClassFromString(@"YTIReloadPlaybackParams") new];
@@ -1376,16 +1463,17 @@ void YTKACEReloadPlayer(NSString * _Nullable videoID,
     YTKACEDownloadLog(@"reload", @"native request video=%@ token=%lu route=%@",
         videoID ?: @"unknown", (unsigned long)token.length,
         routedRequest != nil ? @"playback" : @"player");
+    YTKACEPlayerReloadCompletion answer = YTKACEAnsweredOnce(completion);
     dispatch_async(dispatch_get_main_queue(), ^{
         void (^response)(id, id) = ^(id playerResponse, __unused id cacheContext) {
             YTKACEDownloadLog(@"reload", @"native response video=%@ class=%@",
                 videoID ?: @"unknown", NSStringFromClass([playerResponse class]));
-            completion(playerResponse, nil);
+            answer(playerResponse, nil);
         };
         void (^failure)(NSError *) = ^(NSError *error) {
             YTKACEDownloadLog(@"reload", @"native error video=%@ error=%@",
                 videoID ?: @"unknown", error.localizedDescription ?: @"unknown");
-            completion(nil, error);
+            answer(nil, error);
         };
         if (routedRequest != nil && OriginalMakePlaybackRequest != NULL) {
             ((id (*)(id, SEL, id, id, id))OriginalMakePlaybackRequest)(
@@ -1448,6 +1536,7 @@ static void YTKACESetPoToken(id receiver, SEL selector, NSData *token) {
 }
 
 void YTKACEInstallDownloadHooks(void) {
+    YTKACEInstallClipPlayerFitHooks();
     YTKACEInstallInstanceHook(@"YTProofOfOriginTokenManager",
                               @"mintWithVideoID:",
                               (IMP)YTKACEMintWithVideoID,

@@ -9,6 +9,11 @@ FOUNDATION_EXPORT NSNotificationName const YTKACEDownloadJobsDidChangeNotificati
 // Whether a card's stage is about taking a song apart, which has nothing coming
 // down to pause.
 FOUNDATION_EXPORT BOOL YTKACEStageIsSeparating(NSString *stage);
+// Whether it's past being cancelled: over, or a post YouTube is making, which
+// can't be taken back.
+FOUNDATION_EXPORT BOOL YTKACEStageIsSettled(NSString *stage);
+// Whether one of `jobSnapshot` has ended: complete, cancelled or failed.
+FOUNDATION_EXPORT BOOL YTKACEJobIsOver(NSDictionary *job);
 
 @interface YTKACEDownloadProgressView : NSObject
 + (instancetype)sharedView;

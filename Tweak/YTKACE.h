@@ -45,9 +45,23 @@ void YTKACEInstallPlayerActionButtons(void);
 void YTKACEInstallBackgroundDownloads(void);
 // A playlist download keeps going between videos; downloads stay awake.
 void YTKACESetPlaylistDownloadRunning(BOOL running);
+// It waits for a connection. For a while it's kept going in the background
+// even so; after that it goes on when YouTube is opened.
+void YTKACESetPlaylistDownloadHeld(BOOL held);
+BOOL YTKACEPlaylistDownloadIsHeld(void);
+// That while is over.
+BOOL YTKACEPlaylistDownloadIsLetGo(void);
 BOOL YTKACEPlaylistDownloadIsRunning(void);
+// Single downloads left from an earlier launch are being started one by one,
+// and whether they wait for a connection.
+BOOL YTKACEResumingDownloads(void);
+BOOL YTKACEResumedDownloadIsHeld(void);
 // Ends the playlist queue for good: no next video, nothing left to resume.
 void YTKACEStopPlaylistDownload(void);
+// Only the playlist that is downloading; the ones waiting come next.
+void YTKACEStopCurrentPlaylist(void);
+// Whether a card is for one of its videos.
+BOOL YTKACEJobIsFromPlaylist(NSString *identifier);
 // Pause, resume and stop, from the Live Activity's buttons.
 void YTKACEInstallDownloadControls(void);
 void YTKACEInstallClassicMiniplayer(void);
@@ -62,6 +76,8 @@ NSDictionary<NSString *, id> *_Nullable YTKACEAccountCredentials(void);
 void YTKACESignRequest(NSMutableURLRequest *request, NSDictionary<NSString *, id> *_Nullable account);
 // What that channel is called, when it's known.
 NSString *_Nullable YTKACEAccountName(void);
+// What tells it from any other; the credentials have it as "key".
+NSString *_Nullable YTKACEAccountKey(void);
 // YouTube is being used signed out, or in incognito.
 BOOL YTKACEAccountSignedOut(void);
 // The download in progress and the queue: current (job), batch, done, total,

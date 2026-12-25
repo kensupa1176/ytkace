@@ -561,23 +561,27 @@ static NSData *YTKACESABRClientInfo(void) {
 @property(nonatomic, strong) YTKACEStreamOption *option;
 @property(nonatomic, strong) NSURL *URL;
 @property(nonatomic, strong) NSFileHandle *handle;
-@property(nonatomic, strong) NSMutableSet<NSString *> *segments;
 @property(nonatomic, assign) BOOL initialized;
 @property(nonatomic, assign) BOOL initializationWritten;
 @property(nonatomic, assign) NSInteger endSequence;
-@property(nonatomic, assign) NSInteger lastSequence;
 @property(nonatomic, assign) int64_t endTime;
 @property(nonatomic, assign) int64_t downloadedDuration;
 @property(nonatomic, assign) int64_t downloadedBytes;
-@property(nonatomic, assign) BOOL hasRound;
-@property(nonatomic, assign) int64_t roundStart;
-@property(nonatomic, assign) int64_t roundDuration;
-@property(nonatomic, assign) NSInteger roundStartSequence;
-@property(nonatomic, assign) NSInteger roundEndSequence;
-// Where the media received so far ends, in milliseconds; a range download
-// asks from here and stops once it passes the range's end.
+// The media received so far, by number and in milliseconds. Segments are only
+// taken in order, so nothing is missing in between; the next request asks from
+// where it ends.
 @property(nonatomic, assign) BOOL hasMedia;
+@property(nonatomic, assign) NSInteger firstSequence;
+@property(nonatomic, assign) NSInteger lastSequence;
+@property(nonatomic, assign) int64_t mediaStart;
 @property(nonatomic, assign) int64_t mediaEnd;
+// Whether this response went past the segment that comes next, and how many
+// responses in a row did.
+@property(nonatomic, assign) BOOL skipped;
+@property(nonatomic, assign) NSInteger skips;
+// Responses in a row with nothing after the end of the media so far, when
+// that's where they were asked from.
+@property(nonatomic, assign) NSInteger dryResponses;
 @end
 
 @implementation YTKACESABRTrack
@@ -619,6 +623,7 @@ static NSData *YTKACESABRClientInfo(void) {
 // Download a Range, in milliseconds; an end of 0 means the whole video.
 @property(nonatomic, assign) int64_t rangeStart;
 @property(nonatomic, assign) int64_t rangeEnd;
+@property(nonatomic, assign) int64_t activePlayerTime;
 @property(nonatomic, strong) NSMutableData *activeResponseData;
 @property(nonatomic, strong, nullable) NSHTTPURLResponse *activeResponse;
 @property(nonatomic, assign) NSInteger activeRequestNumber;
@@ -675,10 +680,8 @@ static NSData *YTKACESABRClientInfo(void) {
                          error:(NSError **)error {
     YTKACESABRTrack *track = [YTKACESABRTrack new];
     track.option = option;
-    track.segments = [NSMutableSet set];
     track.endSequence = NSIntegerMax;
     track.lastSequence = -1;
-    track.roundStartSequence = NSIntegerMax;
     NSString *extension = [option.mimeType containsString:@"webm"] ? @"webm" :
         ([option.mimeType hasPrefix:@"audio/"] ? @"m4a" : @"mp4");
     track.URL = [directory URLByAppendingPathComponent:
@@ -686,6 +689,20 @@ static NSData *YTKACESABRClientInfo(void) {
     [NSFileManager.defaultManager createFileAtPath:track.URL.path contents:nil attributes:nil];
     track.handle = [NSFileHandle fileHandleForWritingToURL:track.URL error:error];
     return track;
+}
+
+// The wanted format in a new response. Several can have the same number: an audio
+// track in other languages, or with its loudness evened out.
+static YTKACEStreamOption *YTKACESABRSameFormat(YTKACEStreamOption *wanted,
+                                                NSArray<YTKACEStreamOption *> *options) {
+    YTKACEStreamOption *close = nil;
+    for (YTKACEStreamOption *option in options) {
+        if (option.itag != wanted.itag) continue;
+        if ([option.xtags isEqualToString:wanted.xtags]) return option;
+        if (close == nil && option.isStableVolume == wanted.isStableVolume &&
+            (option.xtags.length == 0 || wanted.xtags.length == 0)) close = option;
+    }
+    return close;
 }
 
 - (BOOL)applyPlayerResponse:(id)response error:(NSError **)error {
@@ -708,9 +725,9 @@ static NSData *YTKACESABRClientInfo(void) {
     self.serverURL = serverURL;
     NSArray<YTKACEStreamOption *> *options =
         [YTKACEStreamResolver optionsFromPlayerResponse:playerData];
-    for (YTKACEStreamOption *option in options) {
-        YTKACESABRTrack *track = [self trackForItag:option.itag xtags:option.xtags];
-        if (track == nil) continue;
+    for (YTKACESABRTrack *track in @[self.video, self.audio]) {
+        YTKACEStreamOption *option = YTKACESABRSameFormat(track.option, options);
+        if (option == nil) continue;
         YTKACEDownloadLog(self.identifier,
             @"refreshed itag=%ld lmt=%ld->%ld xtags=%@->%@",
             (long)option.itag, (long)track.option.lastModified,
@@ -785,40 +802,40 @@ NSUInteger YTKACEPurgeDownloadScratch(BOOL includeActive) {
 }
 
 - (NSData *)bufferedRangeForTrack:(YTKACESABRTrack *)track {
-    if (!track.hasRound || track.roundDuration <= 0) {
+    const int64_t start = MAX(track.mediaStart, 0);
+    const int64_t duration = track.mediaEnd - start;
+    if (!track.hasMedia || duration <= 0) {
         return nil;
     }
     NSMutableData *timeRange = [NSMutableData data];
-    YTKACEPBInteger(timeRange, 1, (uint64_t)MAX(track.roundStart, 0));
-    YTKACEPBInteger(timeRange, 2, (uint64_t)track.roundDuration);
+    YTKACEPBInteger(timeRange, 1, (uint64_t)start);
+    YTKACEPBInteger(timeRange, 2, (uint64_t)duration);
     YTKACEPBInteger(timeRange, 3, 1000);
     NSMutableData *range = [NSMutableData data];
     YTKACEPBBytes(range, 1, YTKACESABRFormatID(track.option));
-    YTKACEPBInteger(range, 2, (uint64_t)MAX(track.roundStart, 0));
-    YTKACEPBInteger(range, 3, (uint64_t)track.roundDuration);
-    YTKACEPBInteger(range, 4, (uint64_t)MAX(track.roundStartSequence, 0));
-    YTKACEPBInteger(range, 5, (uint64_t)MAX(track.roundEndSequence, 0));
+    YTKACEPBInteger(range, 2, (uint64_t)start);
+    YTKACEPBInteger(range, 3, (uint64_t)duration);
+    YTKACEPBInteger(range, 4, (uint64_t)MAX(track.firstSequence, 0));
+    YTKACEPBInteger(range, 5, (uint64_t)MAX(track.lastSequence, 0));
     YTKACEPBBytes(range, 6, timeRange);
     return range;
-}
-
-- (void)clearRound:(YTKACESABRTrack *)track {
-    track.hasRound = NO;
-    track.roundStart = 0;
-    track.roundDuration = 0;
-    track.roundStartSequence = NSIntegerMax;
-    track.roundEndSequence = 0;
 }
 
 - (BOOL)ranged {
     return self.rangeEnd > self.rangeStart;
 }
 
-// The playback position the server is asked to send from: how much has come
-// in, or for a range, where the media so far ends.
-- (int64_t)playerTimeForTrack:(YTKACESABRTrack *)track {
-    if (![self ranged]) return track.downloadedDuration;
+- (int64_t)endOfTrack:(YTKACESABRTrack *)track {
     return track.hasMedia ? track.mediaEnd : self.rangeStart;
+}
+
+// The playback position the server is asked to send from. Asked for both tracks,
+// it's where the one that's behind ends: the server leaves out what's before it.
+- (int64_t)playerTime {
+    if (!self.combinedMode) return [self endOfTrack:[self activeTrack]];
+    if ([self trackComplete:self.audio]) return [self endOfTrack:self.video];
+    if ([self trackComplete:self.video]) return [self endOfTrack:self.audio];
+    return MIN([self endOfTrack:self.audio], [self endOfTrack:self.video]);
 }
 
 - (NSData *)requestBody {
@@ -828,8 +845,8 @@ NSUInteger YTKACEPurgeDownloadScratch(BOOL includeActive) {
     }
     NSInteger trackMode = self.combinedMode ? 0 : (self.mediaPhase == 2 ? 2 :
         ((self.mediaPhase == 1 || self.audioOnly) ? 1 : 0));
-    int64_t playerTime = [self playerTimeForTrack:(self.mediaPhase == 2 || self.combinedMode)
-        ? self.video : self.audio];
+    const int64_t playerTime = [self playerTime];
+    self.activePlayerTime = playerTime;
     NSInteger resolution = MAX(self.video.option.height, 360);
     NSDictionary *standalone = YTKACESABRStandaloneFor(self.identifier);
     NSData *nativeBody = standalone ? nil
@@ -882,14 +899,11 @@ NSUInteger YTKACEPurgeDownloadScratch(BOOL includeActive) {
     YTKACEPBBytes(request, 1, state);
     NSData *videoID = YTKACESABRFormatID(self.video.option);
     NSData *audioID = YTKACESABRFormatID(self.audio.option);
-    if (formatsInitialized) {
-        if (self.combinedMode) {
-            YTKACEPBBytes(request, 2, videoID);
-            YTKACEPBBytes(request, 2, audioID);
-        } else if (self.mediaPhase == 1) {
-            YTKACEPBBytes(request, 2, audioID);
-        } else {
-            YTKACEPBBytes(request, 2, videoID);
+    // Only the formats whose beginning is in: it isn't sent again for one named
+    // here, and a response can be cut short before it comes.
+    for (YTKACESABRTrack *track in self.combinedMode ? @[self.video, self.audio] : @[[self activeTrack]]) {
+        if (track.initialized && track.initializationWritten) {
+            YTKACEPBBytes(request, 2, YTKACESABRFormatID(track.option));
         }
     }
     NSData *videoRange = [self bufferedRangeForTrack:self.video];
@@ -900,8 +914,6 @@ NSUInteger YTKACEPurgeDownloadScratch(BOOL includeActive) {
     YTKACEPBBytes(request, 16, audioID);
     YTKACEPBBytes(request, 17, videoID);
     YTKACEPBBytes(request, 19, context);
-    [self clearRound:self.video];
-    [self clearRound:self.audio];
     if (self.requestNumber == 0) {
         NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"ytkace-outgoing.pb"];
         [request writeToFile:path atomically:YES];
@@ -1388,6 +1400,11 @@ NSUInteger YTKACEPurgeDownloadScratch(BOOL includeActive) {
     if (track == nil) return;
     track.initialized = YES;
     track.endTime = (int64_t)YTKACEPBIntegerField(data, 3, 0);
+    // It isn't given for a stream that has just ended.
+    if (track.endTime == 0) {
+        track.endTime = (int64_t)llround([YTKACEStreamResolver
+            durationFromPlayerResponse:self.playerResponse] * 1000.0);
+    }
     track.endSequence = (NSInteger)YTKACEPBIntegerField(data, 4, NSIntegerMax);
     YTKACEDownloadLog(self.identifier, @"init itag=%ld end=%lld sequence=%ld",
         (long)itag, track.endTime, (long)track.endSequence);
@@ -1460,6 +1477,36 @@ NSUInteger YTKACEPurgeDownloadScratch(BOOL includeActive) {
     return NO;
 }
 
+// Segments go into the file one after another, so one that comes after a gap is
+// left, and the next request asks from where the gap begins. If the server goes
+// past the gap even then, it has nothing to fill it with.
+- (BOOL)track:(YTKACESABRTrack *)track takesSegment:(YTKACESABRHeader *)header {
+    if (track.hasMedia && header.sequence <= track.lastSequence) return NO;
+    const BOOL next = track.hasMedia ? header.sequence == track.lastSequence + 1
+        : header.startTime <= self.rangeStart + 1000;
+    if (!next && track.skips < 2) {
+        track.skipped = YES;
+        return NO;
+    }
+    if (!next) {
+        YTKACEDownloadLog(self.identifier, @"gap left itag=%ld from=%ld to=%ld",
+            (long)header.itag, (long)track.lastSequence, (long)header.sequence);
+    }
+    track.skipped = NO;
+    track.skips = 0;
+    return YES;
+}
+
+// Once a response is through; before is the track's last number until then.
+- (void)settleTrack:(YTKACESABRTrack *)track before:(NSInteger)before {
+    if (track.skipped) track.skips += 1;
+    track.skipped = NO;
+    const BOOL asked = track.hasMedia && self.activePlayerTime >= track.mediaEnd &&
+        (self.combinedMode || track == [self activeTrack]);
+    if (track.lastSequence != before) track.dryResponses = 0;
+    else if (asked) track.dryResponses += 1;
+}
+
 - (void)finishHeader:(NSData *)data {
     if (data.length < 1 || self.finished) return;
     const uint8_t *bytes = (const uint8_t *)data.bytes;
@@ -1473,9 +1520,6 @@ NSUInteger YTKACEPurgeDownloadScratch(BOOL includeActive) {
             (unsigned long)header.data.length);
         return;
     }
-    NSString *segmentKey = [NSString stringWithFormat:@"%ld:%@:%ld:%d",
-        (long)header.itag, header.xtags, (long)header.sequence, header.initialization];
-    if ([track.segments containsObject:segmentKey]) return;
     if (header.contentLength > 0 && header.data.length != (NSUInteger)header.contentLength) {
         YTKACEDownloadLog(self.identifier,
             @"segment size mismatch itag=%ld got=%lu expected=%lld",
@@ -1483,7 +1527,6 @@ NSUInteger YTKACEPurgeDownloadScratch(BOOL includeActive) {
             header.contentLength);
         return;
     }
-    [track.segments addObject:segmentKey];
     if (header.initialization) {
         if (!track.initializationWritten) {
             if (![self writeData:header.data toTrack:track]) return;
@@ -1491,28 +1534,28 @@ NSUInteger YTKACEPurgeDownloadScratch(BOOL includeActive) {
         }
         return;
     }
+    if (![self track:track takesSegment:header]) return;
+    // A stream that has just ended doesn't give the length of each segment.
+    const int64_t duration = header.duration > 0 ? header.duration
+        : (int64_t)llround(track.option.segmentDuration * 1000.0);
     // A segment without its own start follows the one before it.
     int64_t segmentStart = header.startTime == 0 && track.hasMedia
         ? track.mediaEnd : header.startTime;
-    int64_t segmentEnd = segmentStart + MAX(header.duration, 0);
+    int64_t segmentEnd = segmentStart + duration;
     // Range downloads keep only the segments that reach into the range.
-    BOOL beforeRange = [self ranged] && header.duration > 0 && segmentEnd <= self.rangeStart;
+    BOOL beforeRange = [self ranged] && duration > 0 && segmentEnd <= self.rangeStart;
+    if (!track.hasMedia) {
+        track.firstSequence = header.sequence;
+        track.mediaStart = segmentStart;
+    }
     track.hasMedia = YES;
     track.mediaEnd = MAX(track.mediaEnd, segmentEnd);
     if (!beforeRange) {
         if (![self writeData:header.data toTrack:track]) return;
         track.downloadedBytes += (int64_t)header.data.length;
     }
-    track.lastSequence = MAX(track.lastSequence, header.sequence);
-    track.downloadedDuration += MAX(header.duration, 0);
-    if (!track.hasRound) {
-        track.hasRound = YES;
-        track.roundStart = header.startTime;
-        track.roundStartSequence = header.sequence;
-    }
-    track.roundDuration += MAX(header.duration, 0);
-    track.roundStartSequence = MIN(track.roundStartSequence, header.sequence);
-    track.roundEndSequence = MAX(track.roundEndSequence, header.sequence);
+    track.lastSequence = header.sequence;
+    track.downloadedDuration += duration;
 }
 
 - (void)handleRedirect:(NSData *)data {
@@ -1525,15 +1568,15 @@ NSUInteger YTKACEPurgeDownloadScratch(BOOL includeActive) {
 }
 
 - (BOOL)trackComplete:(YTKACESABRTrack *)track {
+    if (!track.hasMedia) return NO;
     if (track.endSequence != NSIntegerMax && track.lastSequence >= track.endSequence) {
         return YES;
     }
-    if ([self ranged]) {
-        if (!track.hasMedia) return NO;
-        return track.mediaEnd >= self.rangeEnd ||
-            (track.endTime > 0 && track.mediaEnd + 1000 >= track.endTime);
-    }
-    return track.endTime > 0 && track.downloadedDuration + 1000 >= track.endTime;
+    if ([self ranged] && track.mediaEnd >= self.rangeEnd) return YES;
+    // Under a second is left. If that should be one more segment, it has been
+    // asked for.
+    return track.endTime > 0 && track.mediaEnd + 1000 >= track.endTime &&
+        (track.endSequence == NSIntegerMax || track.dryResponses > 0);
 }
 
 // How far along the track is: through the video, or through the range.
@@ -1587,6 +1630,8 @@ NSUInteger YTKACEPurgeDownloadScratch(BOOL includeActive) {
     int64_t beforeAudio = self.audio.downloadedDuration;
     int64_t beforeVideo = self.video.downloadedDuration;
     int64_t before = beforeVideo + beforeAudio;
+    const NSInteger beforeAudioSequence = self.audio.lastSequence;
+    const NSInteger beforeVideoSequence = self.video.lastSequence;
     BOOL rejected = NO;
     BOOL attestation = NO;
     NSString *rejectionType = nil;
@@ -1646,6 +1691,8 @@ NSUInteger YTKACEPurgeDownloadScratch(BOOL includeActive) {
         // A media write that failed has ended the download.
         if (self.finished) return;
     }
+    [self settleTrack:self.audio before:beforeAudioSequence];
+    [self settleTrack:self.video before:beforeVideoSequence];
     NSMutableArray<NSString *> *partSummary = [NSMutableArray array];
     NSArray<NSNumber *> *sortedTypes = [partCounts.allKeys
         sortedArrayUsingSelector:@selector(compare:)];

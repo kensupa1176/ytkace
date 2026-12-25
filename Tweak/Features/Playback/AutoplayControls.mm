@@ -1,6 +1,7 @@
 #import "../../YTKACE.h"
 #import "../../Runtime/Hooking.h"
 #import "../../Runtime/Preferences.h"
+#import "../Downloads/ClipRangePicker.h"
 #import "../Downloads/DownloadLog.h"
 
 #import <Foundation/Foundation.h>
@@ -68,7 +69,7 @@ void YTKACEOpenPausedVideoActivated(id player) {
 }
 
 static BOOL YTKACEAutoplaySuppressed(void) {
-    return YTKACEFeatureEnabled(YTKACEAutoplayOffKey);
+    return YTKACEFeatureEnabled(YTKACEAutoplayOffKey) || YTKACEClipRangeSheetHoldsVideo();
 }
 
 static void YTKACEPlayAutoplay(id receiver, SEL selector) {
@@ -157,7 +158,8 @@ static BOOL YTKACEShouldDropTransition(id transition) {
 
     const BOOL userAsked =
         (sinceUserNext >= 0 && sinceUserNext <= YTKACEUserNextWindow) ||
-        (sinceTouch >= 0 && sinceTouch <= YTKACETouchGraceWindow);
+        (sinceTouch >= 0 && sinceTouch <= YTKACETouchGraceWindow &&
+         !YTKACEClipRangeSheetHoldsVideo());
     return YTKACEAutoplaySuppressed() &&
         source == YTKACEAutoAdvanceSource && !userAsked;
 }

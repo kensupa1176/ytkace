@@ -1,5 +1,6 @@
 #import "Notice.h"
 #import "../YTKACE.h"
+#import "../Features/Downloads/ClipRangePicker.h"
 #import "../Runtime/Localization.h"
 #import "../Runtime/Preferences.h"
 
@@ -61,6 +62,70 @@ void YTKACEWhenOutOfTheWay(dispatch_block_t block) {
         if (YTKACEHeldDialogs == nil) YTKACEHeldDialogs = [NSMutableArray array];
         [YTKACEHeldDialogs addObject:[block copy]];
         if (YTKACEHeldDialogs.count == 1) YTKACELookForAMoment(0);
+    });
+}
+
+void YTKACEWhenOnScreen(dispatch_block_t block) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
+            block();
+            return;
+        }
+        __block id observer = [NSNotificationCenter.defaultCenter
+            addObserverForName:UIApplicationDidBecomeActiveNotification object:nil
+                         queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) {
+            [NSNotificationCenter.defaultCenter removeObserver:observer];
+            observer = nil;
+            // A moment for what was on the screen to be back on it.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), block);
+        }];
+    });
+}
+
+// What came out while YouTube was away, each its title and what there is to say.
+static NSMutableArray<NSArray<NSString *> *> *YTKACEUntoldOutcomes;
+static BOOL YTKACEUntoldTrouble;
+
+static void YTKACETellOutcomes(void) {
+    NSArray<NSArray<NSString *> *> *outcomes = [YTKACEUntoldOutcomes copy];
+    const BOOL trouble = YTKACEUntoldTrouble;
+    [YTKACEUntoldOutcomes removeAllObjects];
+    YTKACEUntoldTrouble = NO;
+    if (outcomes.count == 0) return;
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    for (NSArray<NSString *> *outcome in outcomes) {
+        [lines addObject:outcome.firstObject.length != 0
+            ? [outcome componentsJoinedByString:@"\n"] : outcome.lastObject];
+    }
+    if (!trouble) {
+        YTKACEShowNotice([lines componentsJoinedByString:@"\n"]);
+        return;
+    }
+    const BOOL single = outcomes.count == 1 && outcomes.firstObject.firstObject.length != 0;
+    NSString *title = single ? outcomes.firstObject.firstObject : YTKACELocalized(@"Downloads");
+    NSString *message = single ? outcomes.firstObject.lastObject : [lines componentsJoinedByString:@"\n\n"];
+    if (!YTKACEShowYouTubeDialog(title, message)) {
+        YTKACEShowNotice([NSString stringWithFormat:@"%@\n%@", title, message]);
+    }
+}
+
+void YTKACETellOutcome(NSString *title, NSString *message, BOOL trouble) {
+    if (message.length == 0) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive &&
+            YTKACEUntoldOutcomes.count == 0) {
+            YTKACEShowNotice(message);
+            return;
+        }
+        if (YTKACEUntoldOutcomes == nil) YTKACEUntoldOutcomes = [NSMutableArray array];
+        [YTKACEUntoldOutcomes addObject:@[title ?: @"", message]];
+        if (trouble) YTKACEUntoldTrouble = YES;
+        if (YTKACEUntoldOutcomes.count != 1) return;
+        YTKACEWhenOnScreen(^{
+            if (YTKACEUntoldTrouble) YTKACEWhenOutOfTheWay(^{ YTKACETellOutcomes(); });
+            else YTKACETellOutcomes();
+        });
     });
 }
 
@@ -209,6 +274,8 @@ void YTKACEShowNotice(NSString *message) {
         [old removeFromSuperview];
         UIView *banner = [UIView new];
         banner.tag = 0x594B4E54;
+        // What's under it can still be tapped.
+        banner.userInteractionEnabled = NO;
         banner.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.94];
         banner.layer.cornerRadius = 12.0;
         banner.layer.masksToBounds = YES;
@@ -226,7 +293,10 @@ void YTKACEShowNotice(NSString *message) {
         UILayoutGuide *safe = host.safeAreaLayoutGuide;
         [NSLayoutConstraint activateConstraints:@[
             [banner.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
-            [banner.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-54.0],
+            // The range sheet has its choices at the bottom.
+            YTKACEClipRangeSheetVisible()
+                ? [banner.topAnchor constraintEqualToAnchor:safe.topAnchor constant:14.0]
+                : [banner.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-54.0],
             [banner.widthAnchor constraintGreaterThanOrEqualToConstant:160.0],
             [banner.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-28.0],
             [label.topAnchor constraintEqualToAnchor:banner.topAnchor constant:12.0],
@@ -234,7 +304,9 @@ void YTKACEShowNotice(NSString *message) {
             [label.leadingAnchor constraintEqualToAnchor:banner.leadingAnchor constant:16.0],
             [label.trailingAnchor constraintEqualToAnchor:banner.trailingAnchor constant:-16.0]
         ]];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+        // Longer with more to read.
+        const NSTimeInterval seconds = MIN(MAX(3.0, 1.5 + (double)message.length * 0.08), 8.0);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)),
             dispatch_get_main_queue(), ^{
                 if (banner.superview != nil) {
                     [UIView animateWithDuration:0.2 animations:^{ banner.alpha = 0.0; }

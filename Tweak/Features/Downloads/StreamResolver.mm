@@ -5,6 +5,7 @@
 
 #import <UIKit/UIKit.h>
 #import <VideoToolbox/VideoToolbox.h>
+#import <math.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <stdlib.h>
@@ -160,6 +161,16 @@ static id YTKACEStreamingData(id playerResponse) {
 }
 
 
+static BOOL YTKACEXtagsNameStableVolume(NSString *xtags) {
+    NSString *padded = [xtags stringByReplacingOccurrencesOfString:@"-" withString:@"+"];
+    padded = [padded stringByReplacingOccurrencesOfString:@"_" withString:@"/"];
+    while (padded.length % 4 != 0) padded = [padded stringByAppendingString:@"="];
+    NSData *data = [[NSData alloc] initWithBase64EncodedString:padded options:0];
+    NSData *mark = [@"drc" dataUsingEncoding:NSASCIIStringEncoding];
+    return data != nil && [data rangeOfData:mark options:0
+        range:NSMakeRange(0, data.length)].location != NSNotFound;
+}
+
 static YTKACEStreamOption *YTKACEOptionFromFormat(id format, BOOL adaptive) {
     NSURL *url = YTKACEURLValue(YTKACEStreamObject(format, @[@"URL", @"url"]));
     if (url != nil && ![url.scheme.lowercaseString hasPrefix:@"http"]) {
@@ -176,6 +187,12 @@ static YTKACEStreamOption *YTKACEOptionFromFormat(id format, BOOL adaptive) {
     option.mimeType = mime;
     option.qualityLabel = YTKACEStreamObject(format, @[@"qualityLabel", @"audioQuality"]) ?: @"";
     option.xtags = YTKACEStreamObject(format, @[@"xtags"]) ?: @"";
+    option.stableVolume = YTKACEXtagsNameStableVolume(option.xtags);
+    SEL segmentSelector = NSSelectorFromString(@"targetDurationSec");
+    if ([format respondsToSelector:segmentSelector]) {
+        const double seconds = ((double (*)(id, SEL))objc_msgSend)(format, segmentSelector);
+        if (isfinite(seconds) && seconds > 0.0) option.segmentDuration = seconds;
+    }
     option.bitrate = YTKACEStreamInteger(format, @[@"bitrate"]);
     option.itag = YTKACEStreamInteger(format, @[@"itag"]);
     option.contentLength = YTKACEStreamInteger(format, @[@"contentLength"]);
@@ -314,9 +331,16 @@ static YTKACEStreamOption *YTKACEOptionFromFormat(id format, BOOL adaptive) {
         NSString *key = option.languageLabel.length != 0
             ? option.languageLabel : YTKACELocalized(@"Original audio");
         YTKACEStreamOption *current = byLanguage[key];
-        if (current == nil || option.isDefaultAudio || option.bitrate > current.bitrate) {
-            byLanguage[key] = option;
+        BOOL better = current == nil || option.bitrate > current.bitrate;
+        if (current != nil && option.isDefaultAudio != current.isDefaultAudio) {
+            better = option.isDefaultAudio;
         }
+        // The one with its loudness evened out is about as big, and not what the
+        // video was posted with.
+        if (current != nil && option.isStableVolume != current.isStableVolume) {
+            better = current.isStableVolume;
+        }
+        if (better) byLanguage[key] = option;
     }
     return [byLanguage.allValues sortedArrayUsingComparator:
         ^NSComparisonResult(YTKACEStreamOption *left, YTKACEStreamOption *right) {

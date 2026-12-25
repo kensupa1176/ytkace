@@ -15,5 +15,7 @@ FOUNDATION_EXPORT void YTKACEPauseDownloads(void);
 FOUNDATION_EXPORT void YTKACEResumeDownloads(void);
 // Cancels every download and the playlist queue, and forgets them for resume.
 FOUNDATION_EXPORT void YTKACEStopAllDownloads(void);
+// Whether there is a connection at all, over Wi-Fi or cellular.
+FOUNDATION_EXPORT BOOL YTKACEConnected(void);
 
 NS_ASSUME_NONNULL_END

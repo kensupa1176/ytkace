@@ -26,6 +26,8 @@ FOUNDATION_EXPORT NSString * _Nullable YTKACEStoredChannelName(NSURL *fileURL);
 // playlist's folder and the playlist itself apart. nil for a file saved
 // before YTKACE wrote the attribute, or imported by hand.
 FOUNDATION_EXPORT NSString * _Nullable YTKACEStoredVideoID(NSURL *fileURL);
+// How fast the file was saved to play: 1 at the video's own speed.
+FOUNDATION_EXPORT double YTKACEStoredFileSpeed(NSURL *fileURL);
 FOUNDATION_EXPORT NSArray<NSDictionary<NSString *, id> *> *YTKACEStoredSponsorSegments(NSURL *fileURL);
 FOUNDATION_EXPORT void YTKACERefreshSponsorSegments(
     NSURL *fileURL, void (^completion)(NSArray<NSDictionary<NSString *, id> *> *segments));

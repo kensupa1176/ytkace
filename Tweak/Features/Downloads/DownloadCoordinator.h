@@ -47,6 +47,17 @@ typedef void (^YTKACEDownloadResultHandler)(YTKACEDownloadOutcome outcome);
 - (NSUInteger)activeJobCount;
 // The same as tapping cancel on each download.
 - (void)cancelAllJobs;
+// The ones that go in a playlist's folder (its name on disk; `category` is
+// "Video" or "Audio").
+- (BOOL)isDownloadingIntoFolder:(NSString *)folder category:(NSString *)category;
+- (void)cancelJobsInFolder:(NSString *)folder category:(NSString *)category;
+// Closes the cards of those of its downloads of `videoIDs` that failed.
+- (void)dropFailedJobsInFolder:(NSString *)folder category:(NSString *)category
+                      videoIDs:(NSSet<NSString *> *)videoIDs;
+// What a playlist's download was started with, which tells it from the others;
+// nil for a single one.
+- (nullable NSDate *)orderBaseOfJob:(NSString *)identifier;
+- (void)cancelJobsWithOrderBase:(NSDate *)orderBase;
 - (BOOL)enqueueDownloadForResponse:(id)response
                            quality:(NSInteger)quality
                          audioOnly:(BOOL)audioOnly
@@ -88,7 +99,8 @@ typedef void (^YTKACEDownloadResultHandler)(YTKACEDownloadOutcome outcome);
 // download menu sets it, nil for none. `clipPost` posts the range to YouTube
 // once it's saved, with the title and privacy the range sheet picked (its
 // "postTitle" and "privacy"), nil to only save it. `stemKind` keeps one part of
-// the sound (a YTKACEStemKind), nil for all of it.
+// the sound (a YTKACEStemKind), nil for all of it. `category` is where a video
+// is kept, "Shorts" for a Short, nil for Video; sound goes to Audio.
 - (BOOL)enqueueDownloadForResponse:(id)response
                            quality:(NSInteger)quality
                          audioOnly:(BOOL)audioOnly
@@ -102,7 +114,8 @@ typedef void (^YTKACEDownloadResultHandler)(YTKACEDownloadOutcome outcome);
                             result:(nullable YTKACEDownloadResultHandler)result
                        audioEffect:(nullable NSDictionary *)audioEffect
                           stemKind:(nullable NSNumber *)stemKind
-                          clipPost:(nullable NSDictionary *)clipPost;
+                          clipPost:(nullable NSDictionary *)clipPost
+                          category:(nullable NSString *)category;
 // Writes one part of a file that is already in the library — the drums, the
 // bass, what is left of the band, the voice, or everything but the voice —
 // next to it as "<name> [Backing].m4a", or in Audio for a video that isn't in
@@ -113,6 +126,8 @@ typedef void (^YTKACEDownloadResultHandler)(YTKACEDownloadOutcome outcome);
 - (BOOL)separateStemForURL:(NSURL *)url kind:(YTKACEStemKind)kind;
 - (void)beginBatchSharing;
 - (void)flushBatchSharingFromView:(nullable UIView *)sourceView;
+// The same without the sheet, for a playlist that was stopped.
+- (void)endBatchSharing;
 - (void)resolvePlaylistDestinationFromView:(nullable UIView *)sourceView
                                  audioOnly:(BOOL)audioOnly
                                       then:(void (^)(BOOL savesToPhotos,

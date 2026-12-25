@@ -241,7 +241,7 @@ static YTKACEStreamOption *YTKACEDirectMatch(NSArray<YTKACEStreamOption *> *opti
     if (wanted == nil) return pool.firstObject;
     BOOL wantsTrack = audio && wanted.audioTrackID.length != 0;
     for (YTKACEStreamOption *option in pool) {
-        if (option.itag == wanted.itag &&
+        if (option.itag == wanted.itag && option.isStableVolume == wanted.isStableVolume &&
             (!wantsTrack || [option.audioTrackID isEqualToString:wanted.audioTrackID])) {
             return option;
         }

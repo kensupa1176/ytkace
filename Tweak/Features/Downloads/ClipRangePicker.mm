@@ -6,6 +6,8 @@
 #import "../../UI/Assets.h"
 #import "../../UI/Notice.h"
 
+double YTKACECurrentPlaybackRate(void);
+
 // Download a Range. The sheet is no taller than leaves the video above it
 // showing: dragging a handle moves the player to that frame, and Preview plays
 // the range once. What becomes of the range (a video, audio, or a post) is
@@ -21,6 +23,8 @@ static const NSInteger YTKACEClipKindAudio = 1;
 static const NSInteger YTKACEClipKindPost = 2;
 static const NSInteger YTKACEClipPrivacyPublic = 2;
 static const NSTimeInterval YTKACEClipMinimumLength = 0.5;
+// A video put at its very end counts as finished, even when paused.
+static const NSTimeInterval YTKACEClipEndMargin = 0.5;
 static const CGFloat YTKACEClipHandleWidth = 16.0;
 
 NSString *YTKACEClipPreciseText(NSTimeInterval seconds) {
@@ -35,9 +39,15 @@ NSString *YTKACEClipPreciseText(NSTimeInterval seconds) {
 }
 
 static BOOL YTKACEClipSheetVisible;
+static BOOL YTKACEClipSheetLive;
 
 BOOL YTKACEClipRangeSheetVisible(void) {
     return YTKACEClipSheetVisible;
+}
+
+BOOL YTKACEClipRangeSheetHoldsVideo(void) {
+    return YTKACEClipSheetVisible && YTKACEClipSheetLive &&
+        UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
 }
 
 static NSTimeInterval YTKACEClipRound(NSTimeInterval value) {
@@ -629,6 +639,7 @@ static UIView *YTKACEClipPlainView(void) {
 @property(nonatomic, assign) BOOL previewReachedRange;
 @property(nonatomic, assign) CFTimeInterval previewStartedAt;
 @property(nonatomic, assign) CFTimeInterval lastSeek;
+@property(nonatomic, assign) NSTimeInterval lastTime;
 @end
 
 @implementation YTKACEClipRangeController
@@ -1079,13 +1090,19 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     YTKACEClipSheetVisible = YES;
+    YTKACEClipSheetLive = [self live];
     YTKACEDownloadProgressView.sharedView.suppressed = YES;
+    if (self.fitPlayer != nil) {
+        self.fitPlayer(CGRectGetMinY(self.presentationController.frameOfPresentedViewInContainerView));
+    }
 }
 
 - (void)viewDidDisappear:(BOOL)animated {
     [super viewDidDisappear:animated];
     YTKACEClipSheetVisible = NO;
+    YTKACEClipSheetLive = NO;
     YTKACEDownloadProgressView.sharedView.suppressed = NO;
+    if (self.fitPlayer != nil) self.fitPlayer(0.0);
 }
 
 // The three privacies are equally wide, unless a language has one that needs
@@ -1111,7 +1128,7 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     [super viewDidAppear:animated];
     if (![self live] || self.timer != nil) return;
     __weak YTKACEClipRangeController *weakSelf = self;
-    self.timer = [NSTimer timerWithTimeInterval:0.2 repeats:YES block:^(__unused NSTimer *timer) {
+    self.timer = [NSTimer timerWithTimeInterval:0.1 repeats:YES block:^(__unused NSTimer *timer) {
         [weakSelf tick];
     }];
     [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSRunLoopCommonModes];
@@ -1131,19 +1148,42 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
 - (void)tick {
     if (self.currentTime == nil) return;
     NSTimeInterval now = self.currentTime();
-    if (!isfinite(now)) return;
+    const BOOL here = isfinite(now);
+    if (self.previewButton.enabled != here) self.previewButton.enabled = self.nowButton.enabled = here;
+    if (!here) {
+        // The player has gone on to another video, or an ad is on.
+        self.timeline.position = -1.0;
+        if (!self.previewing) return;
+        self.previewing = NO;
+        [self refresh];
+        return;
+    }
+    // The sheet's height follows what's chosen in it, and a finger.
+    if (self.fitPlayer != nil) self.fitPlayer([self.view convertPoint:CGPointZero toView:nil].y);
     self.timeline.position = now;
-    if (self.previewing) {
-        // YouTube's player reports the old time for a moment after a seek
-        // (the end handle's), so the end only counts once the player is seen
-        // inside the range, or after a moment for very short ranges.
-        if (now < self.end - 0.3) self.previewReachedRange = YES;
-        BOOL settled = self.previewReachedRange || CACurrentMediaTime() - self.previewStartedAt > 1.0;
-        if (settled && now >= self.end - 0.05) {
-            self.previewing = NO;
-            if (self.playback != nil) self.playback(NO);
-            [self refresh];
-        }
+    const BOOL moved = now > self.lastTime;
+    self.lastTime = now;
+    // It isn't played to its very end, where the next video would take over; and
+    // this only looks ten times a second.
+    NSTimeInterval limit = INFINITY;
+    if (self.duration > 0.0 && !self.stillGoing && YTKACEClipRangeSheetHoldsVideo()) {
+        limit = self.duration - YTKACEClipEndMargin - 0.3 * (MAX(YTKACECurrentPlaybackRate(), 1.0) - 1.0);
+    }
+    if (!self.previewing) {
+        if (moved && now > limit && self.playback != nil) self.playback(NO);
+        return;
+    }
+    // YouTube's player reports the old time for a moment after a seek
+    // (the end handle's), so the end only counts once the player is seen
+    // inside the range, or after a moment for very short ranges.
+    const NSTimeInterval end = MIN(self.end, limit);
+    if (now < end - 0.3) self.previewReachedRange = YES;
+    BOOL settled = self.previewReachedRange || CACurrentMediaTime() - self.previewStartedAt > 1.0;
+    const BOOL atEnd = isfinite(limit) && now > self.duration - YTKACEClipEndMargin + 0.2;
+    if ((settled && now >= end - 0.05) || atEnd) {
+        self.previewing = NO;
+        if (self.playback != nil) self.playback(NO);
+        [self refresh];
     }
 }
 
@@ -1291,6 +1331,11 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     [self.timeline reveal:handle == 1 ? end : start];
 }
 
+- (void)seekPlayer:(NSTimeInterval)time {
+    if (self.duration > 0.0) time = MIN(time, MAX(self.duration - YTKACEClipEndMargin, 0.0));
+    self.seek(time);
+}
+
 - (void)seekToHandle:(NSInteger)handle force:(BOOL)force {
     if (self.seek == nil) return;
     if (self.previewing) {
@@ -1301,7 +1346,7 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     CFTimeInterval now = CACurrentMediaTime();
     if (!force && now - self.lastSeek < 0.12) return;
     self.lastSeek = now;
-    self.seek(handle == 1 ? self.end : self.start);
+    [self seekPlayer:handle == 1 ? self.end : self.start];
 }
 
 - (void)timelineChangedHandle:(NSInteger)handle finished:(BOOL)finished {
@@ -1422,11 +1467,15 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
 }
 
 - (void)lengthTapped:(UIButton *)button {
-    [self setStart:self.start end:self.start + (NSTimeInterval)button.tag moving:0];
-    self.activeHandle = 1;
+    const NSTimeInterval length = (NSTimeInterval)button.tag;
+    // Too near the end of the video for it, the start moves back.
+    const NSTimeInterval start = MIN(self.start, MAX([self maximumTime] - length, 0.0));
+    const NSInteger handle = start < self.start ? 0 : 1;
+    [self setStart:start end:start + length moving:0];
+    self.activeHandle = handle;
     [self refresh];
-    [self.timeline reveal:self.end];
-    [self seekToHandle:1 force:YES];
+    [self.timeline reveal:handle == 1 ? self.end : self.start];
+    [self seekToHandle:handle force:YES];
 }
 
 - (void)chapterTapped:(UIButton *)button {
@@ -1514,7 +1563,7 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
         self.previewing = YES;
         self.previewReachedRange = NO;
         self.previewStartedAt = CACurrentMediaTime();
-        self.seek(self.start);
+        [self seekPlayer:self.start];
         self.playback(YES);
     }
     [self refresh];
@@ -1552,12 +1601,19 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     // Once: a second tap while the sheet leaves would post it twice.
     self.downloadButton.enabled = NO;
     BOOL audio = self.kindControl.selectedSegmentIndex == YTKACEClipKindAudio;
-    NSDictionary *post = nil;
+    NSMutableDictionary *post = nil;
     if ([self posting]) {
-        post = @{
+        post = [@{
             @"postTitle": (self.titleEdited ? self.titleField.text : nil) ?: [self automaticTitle],
             @"privacy": @(MAX(self.privacyControl.selectedSegmentIndex, 0))
-        };
+        } mutableCopy];
+        // The channel it says it posts to: YouTube may be on another one by the
+        // time the video is ready to go.
+        NSString *channel = YTKACEAccountName();
+        if (channel != nil) {
+            post[@"accountName"] = channel;
+            post[@"accountKey"] = YTKACEAccountKey();
+        }
     }
     NSTimeInterval start = self.start;
     NSTimeInterval end = self.end;

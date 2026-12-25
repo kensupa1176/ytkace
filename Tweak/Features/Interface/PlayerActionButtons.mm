@@ -10,6 +10,8 @@
 // Comments, Save and Share as player buttons, placed like YTKACE's own.
 // Share uses the iOS share sheet; Save and Comments press YouTube's buttons.
 
+NSString *YTKACESponsorActiveVideoID(void);
+
 static NSString *const YTKACECommentsButtonKey = @"YTKACE.Preference.Player.CommentsButton";
 static NSString *const YTKACESaveButtonKey = @"YTKACE.Preference.Player.SaveButton";
 static NSString *const YTKACEShareButtonKey = @"YTKACE.Preference.Player.ShareButton";
@@ -142,7 +144,8 @@ static void YTKACELogCandidates(NSString *what, UIView *root) {
 }
 
 - (void)shareVideo:(UIButton *)sender {
-    NSString *videoID = YTKACELastVideoID();
+    // The last one YouTube asked about may be the next video, ahead of time.
+    NSString *videoID = YTKACESponsorActiveVideoID() ?: YTKACELastVideoID();
     if (videoID.length == 0) {
         YTKACEShowNotice(YTKACELocalized(@"Couldn't open that here. Try the button under the video."));
         return;

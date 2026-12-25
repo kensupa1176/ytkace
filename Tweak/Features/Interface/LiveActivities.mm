@@ -2,6 +2,7 @@
 #import "../../Runtime/Preferences.h"
 #import "../../Runtime/Localization.h"
 #import "../Downloads/DownloadProgressView.h"
+#import "../Downloads/DownloadCoordinator.h"
 #import "../Downloads/DownloadLog.h"
 #import "../Downloads/DownloadControl.h"
 #import "../Downloads/YTKACEDownloadPlayerController.h"
@@ -386,25 +387,77 @@ static UIImage *YTKACELiveArtworkImage(MPMediaItemArtwork *artwork) {
     return [image isKindOfClass:UIImage.class] ? image : nil;
 }
 
+// A playlist's pace, from when it started, was resumed or was first looked at,
+// and where it was then.
 static NSTimeInterval YTKACELiveEtaStart;
 static NSUInteger YTKACELiveEtaStartDone;
-static NSString *YTKACELiveEtaJob;
+static double YTKACELiveEtaStartProgress;
 
-// Time left from the pace so far: a playlist from when it started (or
-// resumed), a single download from when it began. Held back until there's
-// enough to go on.
+// Each card's own: when it began to move and from where, and where it is.
+@interface YTKACELivePace : NSObject
+@property(nonatomic, assign) NSTimeInterval start;
+@property(nonatomic, assign) double from;
+@property(nonatomic, assign) double last;
+// Goes on while downloads are paused.
+@property(nonatomic, assign) BOOL separating;
+@end
+
+@implementation YTKACELivePace
+@end
+
+static NSMutableDictionary<NSString *, YTKACELivePace *> *YTKACELivePaces;
+
+// As the cards change. One that waits for its turn is timed from when it moves,
+// and one that goes back from there: a song is taken apart once it has been
+// downloaded.
+static void YTKACELiveNotePaces(void) {
+    if (YTKACELivePaces == nil) YTKACELivePaces = [NSMutableDictionary dictionary];
+    NSMutableSet<NSString *> *present = [NSMutableSet set];
+    for (NSDictionary *job in YTKACEDownloadProgressView.sharedView.jobSnapshot) {
+        NSString *identifier = job[@"identifier"];
+        const double progress = [job[@"progress"] doubleValue];
+        [present addObject:identifier];
+        YTKACELivePace *pace = YTKACELivePaces[identifier];
+        if (pace == nil || pace.last <= 0.0 || progress < pace.last - 0.05) {
+            pace = [YTKACELivePace new];
+            pace.start = NSDate.timeIntervalSinceReferenceDate;
+            pace.from = progress;
+            YTKACELivePaces[identifier] = pace;
+        }
+        pace.last = progress;
+        pace.separating = YTKACEStageIsSeparating(job[@"stage"]);
+    }
+    for (NSString *identifier in YTKACELivePaces.allKeys) {
+        if (![present containsObject:identifier]) [YTKACELivePaces removeObjectForKey:identifier];
+    }
+}
+
+// Time left from the pace so far, held back until there's enough to go on.
 static NSTimeInterval YTKACELiveSecondsLeft(BOOL batch, NSString *job, NSUInteger done,
                                             NSUInteger total, double progress) {
-    NSTimeInterval now = NSDate.timeIntervalSinceReferenceDate;
-    if (batch ? YTKACELiveEtaStart == 0.0 : ![job isEqual:YTKACELiveEtaJob]) {
-        YTKACELiveEtaStart = now;
-        YTKACELiveEtaStartDone = done;
-        YTKACELiveEtaJob = batch ? nil : [job copy];
+    const NSTimeInterval now = NSDate.timeIntervalSinceReferenceDate;
+    NSTimeInterval start = 0.0;
+    double moved = 0.0;
+    double span = 0.0;
+    if (batch) {
+        if (YTKACELiveEtaStart == 0.0) {
+            YTKACELiveEtaStart = now;
+            YTKACELiveEtaStartDone = done;
+            YTKACELiveEtaStartProgress = progress;
+        }
+        start = YTKACELiveEtaStart;
+        moved = (double)(done - MIN(YTKACELiveEtaStartDone, done)) + progress - YTKACELiveEtaStartProgress;
+        span = (double)(total - MIN(YTKACELiveEtaStartDone, total)) - YTKACELiveEtaStartProgress;
+    } else {
+        YTKACELivePace *pace = YTKACELivePaces[job];
+        // Sent, and YouTube makes the video of it: there's no telling how long.
+        if (pace == nil || progress >= 1.0) return -1.0;
+        start = pace.start;
+        moved = progress - pace.from;
+        span = 1.0 - pace.from;
     }
-    double span = batch ? (double)(total - MIN(YTKACELiveEtaStartDone, total)) : 1.0;
-    double fraction = span > 0.0
-        ? ((batch ? (double)(done - MIN(YTKACELiveEtaStartDone, done)) : 0.0) + progress) / span : 0.0;
-    NSTimeInterval elapsed = now - YTKACELiveEtaStart;
+    const double fraction = span > 0.0 ? moved / span : 0.0;
+    const NSTimeInterval elapsed = now - start;
     if (fraction < 0.03 || elapsed < 5.0) return -1.0;
     return MAX(0.0, elapsed / fraction - elapsed);
 }
@@ -437,6 +490,8 @@ static NSMutableDictionary<NSString *, NSString *> *YTKACELiveJobStates;
 static NSMutableSet<NSString *> *YTKACELiveFailedJobs;
 static NSUInteger YTKACELiveCompletedCount;
 static NSUInteger YTKACELiveCancelledCount;
+// Posts that went up. What they post was counted as it came down.
+static NSUInteger YTKACELivePostedCount;
 
 // A file of the library being taken apart isn't a download, and stands still
 // while YouTube is away, which is when these are looked at.
@@ -454,8 +509,7 @@ static void YTKACELiveRecordOutcomes(void) {
         NSString *identifier = job[@"identifier"];
         if (![identifier isKindOfClass:NSString.class]) continue;
         [present addObject:identifier];
-        // A post of a saved clip isn't a download of its own.
-        if ([identifier hasPrefix:@"upload-"] || !YTKACELiveIsDownload(job)) continue;
+        if (!YTKACELiveIsDownload(job)) continue;
         NSString *state = [job[@"failed"] boolValue] ? @"failed"
             : ([job[@"stage"] isEqual:YTKACELocalized(@"Cancelled")] ? @"cancelled"
             : ([job[@"stage"] isEqual:YTKACELocalized(@"Complete")] ? @"complete" : @"running"));
@@ -464,7 +518,8 @@ static void YTKACELiveRecordOutcomes(void) {
         if ([state isEqualToString:@"failed"]) {
             [YTKACELiveFailedJobs addObject:identifier];
         } else if ([state isEqualToString:@"complete"]) {
-            YTKACELiveCompletedCount += 1;
+            if ([identifier hasPrefix:@"upload-"]) YTKACELivePostedCount += 1;
+            else YTKACELiveCompletedCount += 1;
         } else if ([state isEqualToString:@"cancelled"]) {
             YTKACELiveCancelledCount += 1;
         }
@@ -480,6 +535,7 @@ static void YTKACELiveRecordOutcomes(void) {
 static void YTKACELiveResetOutcomes(void) {
     YTKACELiveCompletedCount = 0;
     YTKACELiveCancelledCount = 0;
+    YTKACELivePostedCount = 0;
     [YTKACELiveFailedJobs removeAllObjects];
 }
 
@@ -500,6 +556,34 @@ static NSString *YTKACELiveOutcomeTitle(NSUInteger completed, NSUInteger failed,
         : YTKACELocalized(@"Download complete");
 }
 
+// The first card that is still going, which the numbers are taken from; with
+// `songs`, a file of the library being taken apart is one too. A playlist's
+// numbers are its own: what is beside it is no part of it. A song that has come
+// down and is being taken apart is for when there's nothing else.
+static NSDictionary *YTKACELiveCurrentJob(BOOL batch, BOOL songs) {
+    NSDictionary *apart = nil;
+    for (NSDictionary *job in YTKACEDownloadProgressView.sharedView.jobSnapshot) {
+        if (YTKACEJobIsOver(job)) continue;
+        if (batch ? !YTKACEJobIsFromPlaylist(job[@"identifier"]) : !songs && !YTKACELiveIsDownload(job)) continue;
+        if (!YTKACEStageIsSeparating(job[@"stage"])) return job;
+        if (apart == nil) apart = job;
+    }
+    return apart;
+}
+
+// The same as it's to be shown. A playlist lets a download beside it end before
+// it goes on: for that long, `batch` becomes NO and it's that one.
+static NSDictionary *YTKACELiveShownJob(BOOL *batch, BOOL songs) {
+    NSDictionary *job = YTKACELiveCurrentJob(*batch, songs);
+    if (job != nil || !*batch || YTKACEPlaylistDownloadIsHeld() ||
+        YTKACEDownloadCoordinator.sharedCoordinator.activeJobCount == 0) return job;
+    NSDictionary *beside = YTKACELiveCurrentJob(NO, NO);
+    if (beside == nil || [beside[@"identifier"] hasPrefix:@"upload-"] ||
+        YTKACEStageIsSeparating(beside[@"stage"])) return nil;
+    *batch = NO;
+    return beside;
+}
+
 static void YTKACEScheduleDownloadActivity(void);
 
 static void YTKACEPushDownloadActivity(void) {
@@ -507,28 +591,44 @@ static void YTKACEPushDownloadActivity(void) {
     YTKACELiveLastDownloadPush = CACurrentMediaTime();
     YTKACELiveRecordOutcomes();
     if (!YTKACEFeatureEnabled(YTKACELiveDownloadsKey)) {
+        // Turned off with one up.
+        if (YTKACELiveDownloadShown) YTKACELiveEnd(@"download", 0.0);
+        YTKACELiveDownloadShown = NO;
         YTKACELiveResetOutcomes();
         return;
     }
-    NSDictionary *current = nil;
-    for (NSDictionary *job in YTKACEDownloadProgressView.sharedView.jobSnapshot) {
-        if (![job[@"failed"] boolValue] && [job[@"progress"] doubleValue] < 1.0 &&
-            ![job[@"stage"] isEqual:YTKACELocalized(@"Cancelled")] && YTKACELiveIsDownload(job)) {
-            current = job;
-            break;
-        }
-    }
+    const BOOL away = UIApplication.sharedApplication.applicationState == UIApplicationStateBackground;
     BOOL batch = YTKACELiveBatchActive && YTKACELiveBatchTotal > 1;
+    NSDictionary *current = YTKACELiveShownJob(&batch, NO);
+    const NSUInteger completed = YTKACELiveCompletedCount;
+    const NSUInteger posted = YTKACELivePostedCount;
+    const NSUInteger failed = YTKACELiveFailedJobs.count;
+    const NSUInteger cancelled = YTKACELiveCancelledCount;
+    const NSUInteger ended = completed + failed + cancelled;
+    // A song stands still until YouTube is opened. How the rest came out isn't
+    // kept back for that.
+    if (away && ended + posted != 0 && YTKACEStageIsSeparating(current[@"stage"])) current = nil;
     NSString *name = YTKACELiveClip(YTKACELiveBatchName.length != 0 ? YTKACELiveBatchName : YTKACEBrandName, 40);
     YTKACELiveArtwork *art = YTKACELiveArtFor(@"download");
     if (current == nil && !YTKACELiveBatchActive) {
-        NSUInteger completed = YTKACELiveCompletedCount;
-        NSUInteger failed = YTKACELiveFailedJobs.count;
-        NSUInteger cancelled = YTKACELiveCancelledCount;
         NSString *failedID = failed == 1 ? YTKACELiveFailedJobs.anyObject : nil;
         YTKACELiveResetOutcomes();
         if (!YTKACELiveDownloadShown) return;
         YTKACELiveDownloadShown = NO;
+        YTKACELiveBatchTotal = 0;
+        YTKACELiveEtaStart = 0.0;
+        // Failed, and its card was closed before this came to say so.
+        if (ended + posted == 0) {
+            YTKACELiveEnd(@"download", 0.0);
+            return;
+        }
+        // All there was to it is a post, and the clip it was made of.
+        const BOOL post = failed == 0 ? posted != 0 && completed <= posted && cancelled == 0
+            : completed <= 1 && [failedID hasPrefix:@"upload-"];
+        NSString *title = !post ? YTKACELiveOutcomeTitle(completed, failed, cancelled)
+            : failed != 0 ? YTKACELocalized(@"Couldn't post to YouTube.")
+            : [NSString stringWithFormat:@"%@ · %@", YTKACELocalized(@"Post to YouTube"),
+               YTKACELocalized(@"Complete")];
         // One failure's reason goes under the title, as on its card (that
         // card's, not an older failed card's still on screen).
         NSString *reason = @"";
@@ -540,64 +640,74 @@ static void YTKACEPushDownloadActivity(void) {
                 break;
             }
         }
-        NSUInteger ended = MAX(completed + failed + cancelled, (NSUInteger)1);
+        const NSUInteger done = post ? posted : completed;
+        const NSUInteger total = MAX(post ? posted + failed : ended, (NSUInteger)1);
         // A single video keeps its thumbnail to the end, if the last one
         // shown was its own.
         NSString *artState = art.key != nil ? YTKACELiveJobStates[art.key] : nil;
-        BOOL keepArt = completed + failed + cancelled == 1 && artState != nil &&
+        BOOL keepArt = total == 1 && artState != nil &&
             ![artState isEqualToString:@"running"] && (failedID == nil || [failedID isEqualToString:art.key]);
-        YTKACELiveUpdate(@"download", name, YTKACELiveOutcomeTitle(completed, failed, cancelled),
-                         YTKACELiveClip(reason, 120), 1.0, -1.0, NO, 0, 0.0, (NSInteger)completed,
-                         (NSInteger)ended, YES, NO, nil, nil, keepArt ? art.data : nil,
+        YTKACELiveUpdate(@"download", name, title,
+                         YTKACELiveClip(reason, 120), 1.0, -1.0, NO, 0, 0.0, (NSInteger)done,
+                         (NSInteger)total, YES, NO, nil, nil, keepArt ? art.data : nil,
                          keepArt ? art.tint : nil, nil);
         YTKACELiveEnd(@"download", 8.0);
-        YTKACELiveBatchTotal = 0;
-        YTKACELiveEtaStart = 0.0;
-        YTKACELiveEtaJob = nil;
         return;
     }
-    if (current == nil) return;
+    const BOOL held = current == nil && YTKACEPlaylistDownloadIsHeld();
+    if (current == nil && !held) return;
     double progress = MAX(0.0, MIN(1.0, [current[@"progress"] doubleValue]));
     NSUInteger total = batch ? YTKACELiveBatchTotal : 1;
     NSUInteger done = batch ? MIN(YTKACELiveBatchDone, total) : 0;
     double overall = batch ? ((double)done + progress) / (double)total : progress;
+    const BOOL post = [current[@"identifier"] hasPrefix:@"upload-"];
     NSString *header = batch
         ? [NSString stringWithFormat:@"%@ · %@", YTKACELocalized(@"Downloading"), name]
-        : YTKACELocalized(@"Downloading");
+        : post ? YTKACELocalized(@"Uploading to YouTube") : YTKACELocalized(@"Downloading");
     NSString *stage = current[@"stage"];
-    BOOL paused = YTKACEDownloadsPaused();
-    NSString *eta = paused ? nil : YTKACELiveEstimate(batch, current[@"identifier"], done, total, progress);
-    NSString *detail = paused ? YTKACELocalized(@"Paused") : (eta ?: ([stage length] != 0 ? stage : nil));
+    if (held) {
+        // The video it waits with.
+        NSUInteger place = 0;
+        NSArray<NSDictionary *> *queue = YTKACECurrentPlaylistQueue(&place);
+        if (place < queue.count) stage = YTKACELiveClip(queue[place][@"title"], 60);
+    }
+    // iOS lets neither of these go on behind other apps, nor is a playlist
+    // waited with for ever.
+    const BOOL separating = YTKACEStageIsSeparating(stage);
+    const BOOL stands = away && (separating || (post && [stage isEqual:YTKACELocalized(@"Converting")]));
+    const BOOL letGo = away && held && YTKACEPlaylistDownloadIsLetGo();
+    NSString *reopen = stands || letGo ? YTKACELocalized(@"Continues once you open YouTube") : nil;
+    const BOOL paused = YTKACEDownloadsPaused() && !separating && !YTKACEStageIsSettled(stage);
+    NSString *eta = paused || held || separating || stands ? nil
+        : YTKACELiveEstimate(batch, current[@"identifier"], done, total, progress);
+    NSString *detail = paused ? YTKACELocalized(@"Paused") : stands ? reopen
+        : (eta ?: ([stage length] != 0 ? stage : nil));
     NSString *subtitle = detail != nil
         ? [NSString stringWithFormat:@"%ld%% · %@", (long)(overall * 100.0), detail]
         : [NSString stringWithFormat:@"%ld%%", (long)(overall * 100.0)];
     // Only a thumbnail the card already has, never a new request. It's made
     // in the background and goes up with the next update.
     UIImage *thumbnail = [current[@"thumbnail"] isKindOfClass:UIImage.class] ? current[@"thumbnail"] : nil;
-    if (YTKACELiveTakesArt()) {
+    if (!held && YTKACELiveTakesArt()) {
         YTKACELiveArtReady(art, thumbnail, current[@"identifier"], ^UIImage *(void) {
             return thumbnail;
         }, ^{
             YTKACEScheduleDownloadActivity();
         });
     }
-    if (YTKACELiveUpdate(@"download", header, YTKACELiveClip(current[@"title"], 90), subtitle, overall,
+    NSString *title = letGo ? reopen : held ? YTKACELocalized(@"Waiting for a connection")
+        : YTKACELiveClip(current[@"title"], 90);
+    if (YTKACELiveUpdate(@"download", header, title, subtitle, overall,
                          batch ? progress : -1.0, paused, 0, 0.0, (NSInteger)done,
-                         (NSInteger)total, NO, NO, nil, nil, art.data, art.tint, nil)) {
+                         (NSInteger)total, NO, NO, nil, nil, held ? nil : art.data,
+                         held ? nil : art.tint, nil)) {
         YTKACELiveDownloadShown = YES;
     }
 }
 
 NSDictionary *YTKACEDownloadOverview(void) {
-    NSDictionary *current = nil;
-    for (NSDictionary *job in YTKACEDownloadProgressView.sharedView.jobSnapshot) {
-        if (![job[@"failed"] boolValue] && [job[@"progress"] doubleValue] < 1.0 &&
-            ![job[@"stage"] isEqual:YTKACELocalized(@"Cancelled")]) {
-            current = job;
-            break;
-        }
-    }
     BOOL batch = YTKACELiveBatchActive && YTKACELiveBatchTotal > 1;
+    NSDictionary *current = YTKACELiveShownJob(&batch, YES);
     double progress = current != nil ? MAX(0.0, MIN(1.0, [current[@"progress"] doubleValue])) : 0.0;
     NSUInteger total = batch ? YTKACELiveBatchTotal : (current != nil ? 1 : 0);
     NSUInteger done = batch ? MIN(YTKACELiveBatchDone, total) : 0;
@@ -846,11 +956,42 @@ void YTKACELiveActivityDownloadsStopped(void) {
     YTKACELiveBatchActive = NO;
     YTKACELiveBatchTotal = 0;
     YTKACELiveEtaStart = 0.0;
-    YTKACELiveEtaJob = nil;
 }
 
-// Time spent paused doesn't count toward the estimate.
-static NSTimeInterval YTKACELivePauseStart;
+// How long something stood still, told once it goes on; 0 until then. `since`
+// keeps when that began.
+static NSTimeInterval YTKACELiveStood(BOOL still, NSTimeInterval *since) {
+    const NSTimeInterval now = NSDate.timeIntervalSinceReferenceDate;
+    if (still) {
+        if (*since == 0.0) *since = now;
+        return 0.0;
+    }
+    const NSTimeInterval stood = *since != 0.0 ? now - *since : 0.0;
+    *since = 0.0;
+    return stood;
+}
+
+// While downloads are paused, or a playlist waits for a connection, the time
+// that goes by is no part of any pace. While it waits for a download beside it,
+// it's no part of its own.
+static void YTKACELiveNoteStandstill(void) {
+    static NSTimeInterval stillSince;
+    static NSTimeInterval besideSince;
+    const BOOL still = YTKACEDownloadsPaused() || YTKACEPlaylistDownloadIsHeld();
+    BOOL batch = YTKACELiveBatchActive && YTKACELiveBatchTotal > 1;
+    const BOOL beside = batch && YTKACELiveShownJob(&batch, NO) != nil && !batch;
+    const NSTimeInterval stood = YTKACELiveStood(still, &stillSince);
+    const NSTimeInterval stoodBeside = YTKACELiveStood(beside && !still, &besideSince);
+    if (stood + stoodBeside <= 0.0) return;
+    // What began while it stood still begins now.
+    const NSTimeInterval now = NSDate.timeIntervalSinceReferenceDate;
+    if (YTKACELiveEtaStart > 0.0) {
+        YTKACELiveEtaStart = MIN(now, YTKACELiveEtaStart + stood + stoodBeside);
+    }
+    for (YTKACELivePace *pace in YTKACELivePaces.allValues) {
+        if (!pace.separating) pace.start = MIN(now, pace.start + stood);
+    }
+}
 
 void YTKACEInstallLiveActivities(void) {
     // iOS runs the Live Activity's buttons in this process and looks their
@@ -881,13 +1022,7 @@ void YTKACEInstallLiveActivities(void) {
                                                     object:nil
                                                      queue:NSOperationQueue.mainQueue
                                                 usingBlock:^(__unused NSNotification *note) {
-        NSTimeInterval now = NSDate.timeIntervalSinceReferenceDate;
-        if (YTKACEDownloadsPaused()) {
-            YTKACELivePauseStart = now;
-        } else if (YTKACELivePauseStart > 0.0) {
-            if (YTKACELiveEtaStart > 0.0) YTKACELiveEtaStart += now - YTKACELivePauseStart;
-            YTKACELivePauseStart = 0.0;
-        }
+        YTKACELiveNoteStandstill();
         YTKACEScheduleDownloadActivity();
     }];
     [NSNotificationCenter.defaultCenter addObserverForName:YTKACEDownloadJobsDidChangeNotification
@@ -897,8 +1032,23 @@ void YTKACEInstallLiveActivities(void) {
         // Outcomes are taken as the cards change; a held-back update may come
         // after a finished card has gone.
         YTKACELiveRecordOutcomes();
+        YTKACELiveNotePaces();
+        YTKACELiveNoteStandstill();
         YTKACEScheduleDownloadActivity();
     }];
+    // Some of it goes on only while YouTube is open, which the activity says.
+    for (NSNotificationName name in @[UIApplicationDidEnterBackgroundNotification,
+                                      UIApplicationDidBecomeActiveNotification]) {
+        [NSNotificationCenter.defaultCenter addObserverForName:name object:nil
+                                                         queue:NSOperationQueue.mainQueue
+                                                    usingBlock:^(__unused NSNotification *note) {
+            if (!YTKACELiveDownloadShown) return;
+            BOOL batch = YTKACELiveBatchActive && YTKACELiveBatchTotal > 1;
+            // With only a song left, how the rest came out was seen in YouTube.
+            if (YTKACEStageIsSeparating(YTKACELiveShownJob(&batch, NO)[@"stage"])) YTKACELiveResetOutcomes();
+            YTKACEPushDownloadActivity();
+        }];
+    }
     [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(__unused NSTimer *timer) {
         YTKACEPollNowPlaying();
     }];

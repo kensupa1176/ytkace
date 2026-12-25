@@ -29,5 +29,9 @@ FOUNDATION_EXPORT BOOL YTKACERetryClipUpload(NSString *identifier);
 // post goes through. NO when identifier isn't a post's.
 FOUNDATION_EXPORT BOOL YTKACECancelClipUpload(NSString *identifier);
 FOUNDATION_EXPORT void YTKACECancelClipUploads(void);
+// Says why there is no post, in a dialog that stays until it's closed, once
+// YouTube is on the screen. For what comes before a post too: the download of
+// its range.
+FOUNDATION_EXPORT void YTKACESayAboutPost(NSString *title, NSString *_Nullable message);
 
 NS_ASSUME_NONNULL_END

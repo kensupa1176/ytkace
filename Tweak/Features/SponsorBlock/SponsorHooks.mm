@@ -5,6 +5,7 @@
 #import "../../Runtime/Preferences.h"
 #import "../../UI/Notice.h"
 #import "../../Runtime/Localization.h"
+#import "../Downloads/ClipRangePicker.h"
 #import "../Downloads/DownloadLog.h"
 #import "../../UI/Assets.h"
 #import "../Interface/AiSList.h"
@@ -275,7 +276,8 @@ static void YTKACEShowSponsorSkippedHUD(id controller, double start, NSString *c
     }
     dispatch_async(dispatch_get_main_queue(), ^{
         UIViewController *presenter = YTKACETopController();
-        if (presenter.view.window == nil) {
+        // The range sheet has its choices where the banner goes.
+        if (presenter.view.window == nil || YTKACEClipRangeSheetVisible()) {
             return;
         }
         YTKACESponsorUndoTarget *target = YTKACESponsorUndoTarget.sharedTarget;
@@ -375,7 +377,7 @@ static void YTKACEAskToSkipSponsor(id controller, double start, double end,
                                    NSString *category) {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIViewController *presenter = YTKACETopController();
-        if (presenter.view.window == nil) {
+        if (presenter.view.window == nil || YTKACEClipRangeSheetVisible()) {
             return;
         }
         YTKACESponsorSkipTarget *target = YTKACESponsorSkipTarget.sharedTarget;
@@ -385,8 +387,9 @@ static void YTKACEAskToSkipSponsor(id controller, double start, double end,
         banner.layer.cornerRadius = 12.0;
         banner.translatesAutoresizingMaskIntoConstraints = NO;
         UILabel *label = [UILabel new];
-        label.text = [NSString stringWithFormat:@"%@ segment detected",
-                      YTKACESponsorCategoryTitle(category)];
+        label.text = [NSString stringWithFormat:@"%@ %@",
+                      YTKACESponsorCategoryTitle(category),
+                      YTKACELocalized(@"segment detected")];
         label.textColor = UIColor.whiteColor;
         label.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
         UIButton *skip = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -436,6 +439,9 @@ static void YTKACEEvaluateSponsorTime(id controller, double time) {
     if (!YTKACESponsorBlockEnabled()) {
         return;
     }
+    // A handle in the range sheet shows the frame it's on, and the range is played
+    // as it will be saved.
+    if (YTKACEClipRangeSheetHoldsVideo()) return;
     if ([objc_getAssociatedObject(controller, YTKACESponsorWhitelistedAssociation) boolValue]) {
         return;
     }

@@ -159,6 +159,10 @@ NSString *YTKACEStoredVideoID(NSURL *fileURL) {
     return [videoID isKindOfClass:NSString.class] && [videoID length] != 0 ? videoID : nil;
 }
 
+double YTKACEStoredFileSpeed(NSURL *fileURL) {
+    return fileURL == nil ? 1.0 : YTKACESponsorRecordSpeed(YTKACEReadSponsorRecord(fileURL));
+}
+
 NSArray<NSDictionary<NSString *, id> *> *YTKACEStoredSponsorSegments(NSURL *fileURL) {
     if (fileURL == nil) return @[];
     NSDictionary *record = YTKACEReadSponsorRecord(fileURL);

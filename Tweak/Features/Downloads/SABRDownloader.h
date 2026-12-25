@@ -41,6 +41,9 @@ FOUNDATION_EXPORT BOOL YTKACEPlaybackTemplateReady(void);
 FOUNDATION_EXPORT void YTKACESABRRestoreSeed(void);
 FOUNDATION_EXPORT void YTKACERestorePlayerRequest(void);
 FOUNDATION_EXPORT void YTKACEInstallFeedDownloadHooks(void);
+// Whether all there is to ask with is the request kept from the last launch, and
+// nothing has come of it so far.
+FOUNDATION_EXPORT BOOL YTKACERestoredRequestIsUnproven(void);
 FOUNDATION_EXPORT void YTKACEDiscardRestoredRequest(void);
 FOUNDATION_EXPORT void YTKACEResolvePlayerResponse(
     NSString *videoID,

@@ -21,6 +21,12 @@ static NSString *YTKACEBytesText(double bytes) {
                                           countStyle:NSByteCountFormatterCountStyleFile];
 }
 
+// What a card is at and, for one that failed, why.
+static NSString *YTKACEStageText(NSDictionary *job) {
+    return [job[@"detail"] length] != 0
+        ? [NSString stringWithFormat:@"%@ · %@", job[@"stage"], job[@"detail"]] : job[@"stage"];
+}
+
 static NSString *YTKACESpeedText(double bytesPerSecond) {
     return [YTKACEBytesText(bytesPerSecond) stringByAppendingString:@"/s"];
 }
@@ -86,7 +92,8 @@ static NSString *YTKACESpeedText(double bytesPerSecond) {
     [self.history addObject:@(rate)];
     if (self.history.count > YTKACESpeedHistoryLength) [self.history removeObjectAtIndex:0];
     // Stops once nothing has downloaded for a minute; the history stays.
-    self.idleTicks = jobs.count == 0 && !YTKACEPlaylistDownloadIsRunning() ? self.idleTicks + 1 : 0;
+    const BOOL idle = jobs.count == 0 && !YTKACEPlaylistDownloadIsRunning() && !YTKACEResumingDownloads();
+    self.idleTicks = idle ? self.idleTicks + 1 : 0;
     if (self.idleTicks > 60) {
         [self.timer invalidate];
         self.timer = nil;
@@ -220,6 +227,8 @@ static double YTKACEGraphCeiling(double peak) {
 @property(nonatomic, strong) UILabel *remainingValue;
 @property(nonatomic, strong) UILabel *finishValue;
 @property(nonatomic, strong) UIProgressView *overallBar;
+@property(nonatomic, strong) UILabel *failedHeader;
+@property(nonatomic, strong) UILabel *failedLabel;
 @property(nonatomic, strong) UILabel *queueHeader;
 @property(nonatomic, strong) UILabel *queueLabel;
 @property(nonatomic, strong) UIButton *pauseButton;
@@ -366,11 +375,15 @@ static double YTKACEGraphCeiling(double peak) {
     counts.distribution = UIStackViewDistributionFillEqually;
     counts.spacing = 8.0;
     self.overallBar = [self bar];
+    self.failedHeader = [self label:11.0 weight:UIFontWeightSemibold color:0x8F98A0];
+    self.failedHeader.textColor = UIColor.systemRedColor;
+    self.failedLabel = [self label:13.0 weight:UIFontWeightMedium color:0xC7D5E0];
     self.queueHeader = [self label:11.0 weight:UIFontWeightSemibold color:0x8F98A0];
     self.queueHeader.text = YTKACELocalized(@"UP NEXT");
     self.queueLabel = [self label:13.0 weight:UIFontWeightMedium color:0xC7D5E0];
     UIView *queue = [self panel];
-    [self fill:queue with:[self column:@[counts, self.overallBar, self.queueHeader, self.queueLabel] spacing:10.0]];
+    [self fill:queue with:[self column:@[counts, self.overallBar, self.failedHeader, self.failedLabel,
+                                         self.queueHeader, self.queueLabel] spacing:10.0]];
 
     self.pauseButton = [self button:YTKACELocalized(@"Pause") color:0x2A475E action:@selector(pauseTapped)];
     self.stopButton = [self button:YTKACELocalized(@"Stop All") color:0x8B2E2E action:@selector(stopTapped)];
@@ -413,32 +426,60 @@ static double YTKACEGraphCeiling(double peak) {
     self.timer = nil;
 }
 
+// A list under its header, or neither with nothing in it. `more` is how many
+// it leaves out.
+- (void)show:(NSArray<NSString *> *)lines more:(NSUInteger)more in:(UILabel *)label under:(UILabel *)header {
+    if (more != 0) {
+        lines = [lines arrayByAddingObject:[NSString stringWithFormat:YTKACELocalized(@"and %lu more"),
+                                            (unsigned long)more]];
+    }
+    header.hidden = lines.count == 0;
+    label.hidden = lines.count == 0;
+    label.text = [lines componentsJoinedByString:@"\n"];
+}
+
 - (void)refresh {
     YTKACEDownloadSpeedSampler *sampler = YTKACEDownloadSpeedSampler.shared;
     NSDictionary *overview = YTKACEDownloadOverview();
     NSDictionary *job = overview[@"current"];
     BOOL paused = [overview[@"paused"] boolValue];
-    BOOL active = job != nil || YTKACEPlaylistDownloadIsRunning();
+    BOOL active = job != nil || YTKACEPlaylistDownloadIsRunning() || YTKACEResumingDownloads();
+    const BOOL held = YTKACEPlaylistDownloadIsHeld() || (job == nil && YTKACEResumedDownloadIsHeld());
+    NSUInteger index = 0;
+    NSArray<NSDictionary *> *queue = YTKACECurrentPlaylistQueue(&index);
     self.statusLabel.text = !active ? YTKACELocalized(@"Nothing is downloading")
-        : (paused ? YTKACELocalized(@"Paused") : YTKACELocalized(@"Downloading"));
-    self.statusLabel.textColor = YTKACEDetailsColor(paused ? 0xE5B143 : 0x66C0F4);
+        : (paused ? YTKACELocalized(@"Paused")
+        : (held ? YTKACELocalized(@"Waiting for a connection") : YTKACELocalized(@"Downloading")));
+    self.statusLabel.textColor = YTKACEDetailsColor(paused || held ? 0xE5B143 : 0x66C0F4);
     self.speedLabel.text = YTKACESpeedText(paused ? 0.0 : sampler.current);
     self.peakLabel.text = YTKACESpeedText(sampler.peak);
     ((UILabel *)[self.view viewWithTag:7]).text = YTKACEBytesText(sampler.total);
     self.graph.samples = sampler.history;
 
-    UIImage *image = [job[@"thumbnail"] isKindOfClass:UIImage.class] ? job[@"thumbnail"] : nil;
+    // With nothing going, the last one that failed: its card, which opens this,
+    // has room for the first few words of why.
+    NSDictionary *failed = nil;
+    if (!active) {
+        for (NSDictionary *entry in YTKACEDownloadProgressView.sharedView.jobSnapshot) {
+            if ([entry[@"failed"] boolValue]) failed = entry;
+        }
+    }
+    NSDictionary *shown = job ?: failed;
+    UIImage *image = [shown[@"thumbnail"] isKindOfClass:UIImage.class] ? shown[@"thumbnail"] : nil;
     self.thumbnail.image = image;
-    self.titleLabel.text = job != nil ? job[@"title"] : YTKACELocalized(@"Nothing is downloading");
-    self.stageLabel.text = job != nil ? job[@"stage"] : @"";
+    // Between two of a playlist's videos, the one it's about to start.
+    self.titleLabel.text = shown[@"title"] ?: (index < queue.count ? queue[index][@"title"]
+        : active ? @"" : YTKACELocalized(@"Nothing is downloading"));
+    self.stageLabel.text = shown != nil ? YTKACEStageText(shown) : @"";
+    self.stageLabel.textColor = failed != nil ? UIColor.systemRedColor : YTKACEDetailsColor(0x8F98A0);
     double progress = [overview[@"progress"] doubleValue];
     [self.itemBar setProgress:(float)progress animated:YES];
     double bytes = [job[@"downloadedBytes"] doubleValue];
     double totalBytes = [job[@"totalBytes"] doubleValue];
-    self.itemLabel.text = job == nil ? @"" : (totalBytes > 0.0
-        ? [NSString stringWithFormat:@"%ld%%  ·  %@ / %@", (long)(progress * 100.0), YTKACEBytesText(bytes),
-              YTKACEBytesText(totalBytes)]
-        : [NSString stringWithFormat:@"%ld%%  ·  %@", (long)(progress * 100.0), YTKACEBytesText(bytes)]);
+    NSString *percent = [NSString stringWithFormat:@"%ld%%", (long)(progress * 100.0)];
+    self.itemLabel.text = job == nil ? @"" : totalBytes > 0.0
+        ? [NSString stringWithFormat:@"%@  ·  %@ / %@", percent, YTKACEBytesText(bytes), YTKACEBytesText(totalBytes)]
+        : bytes > 0.0 ? [NSString stringWithFormat:@"%@  ·  %@", percent, YTKACEBytesText(bytes)] : percent;
 
     NSUInteger total = [overview[@"total"] unsignedIntegerValue];
     NSUInteger done = [overview[@"done"] unsignedIntegerValue];
@@ -446,9 +487,9 @@ static double YTKACEGraphCeiling(double peak) {
     // Nothing to pause when all that's left is taking songs apart.
     BOOL pausable = YTKACEPlaylistDownloadIsRunning();
     for (NSDictionary *entry in YTKACEDownloadProgressView.sharedView.jobSnapshot) {
-        if ([entry[@"failed"] boolValue] || [entry[@"progress"] doubleValue] >= 1.0) continue;
+        if (YTKACEJobIsOver(entry)) continue;
         running++;
-        if (!YTKACEStageIsSeparating(entry[@"stage"])) pausable = YES;
+        if (!YTKACEStageIsSeparating(entry[@"stage"]) && !YTKACEStageIsSettled(entry[@"stage"])) pausable = YES;
     }
     if (![overview[@"batch"] boolValue]) {
         total = running;
@@ -474,35 +515,45 @@ static double YTKACEGraphCeiling(double peak) {
     }
     [self.overallBar setProgress:(float)[overview[@"overall"] doubleValue] animated:YES];
 
-    NSUInteger index = 0;
-    NSArray<NSDictionary *> *queue = YTKACECurrentPlaylistQueue(&index);
+    // The rest of the cards: what else is going, and what failed, the last of
+    // it first.
+    static const NSUInteger most = 30;
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
-    if (queue.count != 0) {
-        for (NSUInteger i = index + 1; i < queue.count && lines.count < 30; i++) {
-            NSDictionary *entry = queue[i];
-            [lines addObject:[NSString stringWithFormat:@"%ld.  %@", (long)[entry[@"position"] integerValue],
-                              entry[@"title"] ?: entry[@"videoId"] ?: @""]];
-        }
-        if (queue.count > index + 31) {
-            [lines addObject:[NSString stringWithFormat:YTKACELocalized(@"and %lu more"),
-                              (unsigned long)(queue.count - index - 31)]];
-        }
-        // The playlists waiting for this one to end.
-        for (NSDictionary *batch in YTKACEWaitingPlaylists()) {
-            [lines addObject:[NSString stringWithFormat:@"%@  ·  %@", batch[@"folder"],
-                [NSString stringWithFormat:YTKACELocalized(@"%lu videos"),
-                    (unsigned long)[batch[@"items"] count]]]];
-        }
-    } else {
-        for (NSDictionary *entry in YTKACEDownloadProgressView.sharedView.jobSnapshot) {
-            if ([entry[@"identifier"] isEqual:job[@"identifier"]] || [entry[@"progress"] doubleValue] >= 1.0) continue;
-            [lines addObject:[NSString stringWithFormat:@"%@  ·  %ld%%", entry[@"title"],
-                              (long)([entry[@"progress"] doubleValue] * 100.0)]];
+    NSMutableArray<NSString *> *failures = [NSMutableArray array];
+    NSUInteger failedCount = 0;
+    for (NSDictionary *entry in YTKACEDownloadProgressView.sharedView.jobSnapshot.reverseObjectEnumerator) {
+        if ([entry[@"identifier"] isEqual:shown[@"identifier"]]) continue;
+        if ([entry[@"failed"] boolValue]) {
+            failedCount += 1;
+            if (failures.count < most) {
+                [failures addObject:[NSString stringWithFormat:@"%@  ·  %@", entry[@"title"],
+                    [entry[@"detail"] length] != 0 ? entry[@"detail"] : entry[@"stage"]]];
+            }
+        } else if (!YTKACEJobIsOver(entry)) {
+            [lines insertObject:[NSString stringWithFormat:@"%@  ·  %ld%%", entry[@"title"],
+                                 (long)([entry[@"progress"] doubleValue] * 100.0)] atIndex:0];
         }
     }
-    self.queueHeader.hidden = lines.count == 0;
-    self.queueLabel.hidden = lines.count == 0;
-    self.queueLabel.text = [lines componentsJoinedByString:@"\n"];
+    self.failedHeader.text = [NSString stringWithFormat:YTKACELocalized(@"%lu failed"), (unsigned long)failedCount];
+    [self show:failures more:failedCount - failures.count in:self.failedLabel under:self.failedHeader];
+    const NSUInteger next = MIN(index + 1, queue.count);
+    const NSUInteger listed = MIN(queue.count - next, most);
+    for (NSDictionary *entry in [queue subarrayWithRange:NSMakeRange(next, listed)]) {
+        [lines addObject:[NSString stringWithFormat:@"%ld.  %@", (long)[entry[@"position"] integerValue],
+                          entry[@"title"] ?: entry[@"videoId"] ?: @""]];
+    }
+    // The playlists waiting for this one to end.
+    NSMutableArray<NSString *> *waiting = [NSMutableArray array];
+    for (NSDictionary *batch in YTKACEWaitingPlaylists()) {
+        [waiting addObject:[NSString stringWithFormat:@"%@  ·  %@", batch[@"folder"],
+            [NSString stringWithFormat:YTKACELocalized(@"%lu videos"), (unsigned long)[batch[@"items"] count]]]];
+    }
+    if (queue.count - next > listed) {
+        [waiting insertObject:[NSString stringWithFormat:YTKACELocalized(@"and %lu more"),
+                               (unsigned long)(queue.count - next - listed)] atIndex:0];
+    }
+    [lines addObjectsFromArray:waiting];
+    [self show:lines more:0 in:self.queueLabel under:self.queueHeader];
     [self.pauseButton setTitle:paused ? YTKACELocalized(@"Resume") : YTKACELocalized(@"Pause")
                       forState:UIControlStateNormal];
     self.pauseButton.enabled = pausable;
