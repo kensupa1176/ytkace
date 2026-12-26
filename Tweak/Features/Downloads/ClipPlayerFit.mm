@@ -3,6 +3,7 @@
 #import "../../YTKACE.h"
 #import "../../Runtime/Hooking.h"
 
+#import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <string.h>
@@ -53,6 +54,7 @@ static void YTKACESetPictureFrame(UIView *player, CGRect frame) {
 
 @interface YTKACEClipPlayerFit ()
 @property(nonatomic, weak) id tallPlayer;
+@property(nonatomic, assign) CFTimeInterval shrunkAt;
 @property(nonatomic, weak) UIView *shortPlayer;
 @property(nonatomic, assign) CGRect frameBefore;
 @property(nonatomic, assign) CGRect fittedFrame;
@@ -64,7 +66,14 @@ static void YTKACESetPictureFrame(UIView *player, CGRect frame) {
     UIViewController *controller = YTKACESponsorActiveController();
     if (![controller isKindOfClass:UIViewController.class]) return;
     if (![YTKACEPlayerPurpose(controller) containsString:@".reel."]) {
-        if (self.tallPlayer == nil) self.tallPlayer = YTKACEShrinkTallPlayer(controller);
+        // Once more when YouTube has made it tall itself, as it does after
+        // fullscreen; not while it's still on its way.
+        const CFTimeInterval now = CACurrentMediaTime();
+        if (now - self.shrunkAt < 1.0) return;
+        id tall = YTKACEShrinkTallPlayer(controller);
+        if (tall == nil) return;
+        self.tallPlayer = tall;
+        self.shrunkAt = now;
         return;
     }
     UIView *player = controller.viewIfLoaded;

@@ -611,13 +611,13 @@ static void YTKACEReleaseDeletedMedia(NSURL *url) {
 // that is being downloaded: the videos still to come would bring it back.
 static BOOL YTKACEDeleteFolder(NSURL *folder) {
     NSString *category = folder.URLByDeletingLastPathComponent.lastPathComponent;
-    // One that hasn't begun has nothing to stop.
-    YTKACEDropWaitingPlaylist(folder.lastPathComponent, category);
-    if (YTKACEPlaylistIsDownloading(folder.lastPathComponent, category)) {
+    if (YTKACEPlaylistHasBegun(folder.lastPathComponent, category)) {
         YTKACEOfferToStopPlaylist(folder.lastPathComponent, category, YTKACELocalized(
             @"This playlist is being downloaded or waiting its turn. Stop it before deleting its folder."));
         return NO;
     }
+    // One that only waits has nothing to stop.
+    YTKACEDropWaitingPlaylist(folder.lastPathComponent, category);
     YTKACEReleaseDeletedMedia(folder);
     [NSFileManager.defaultManager removeItemAtURL:folder error:nil];
     if (![NSFileManager.defaultManager fileExistsAtPath:folder.path]) {

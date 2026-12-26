@@ -536,7 +536,10 @@ static double YTKACEGraphCeiling(double peak) {
     }
     self.failedHeader.text = [NSString stringWithFormat:YTKACELocalized(@"%lu failed"), (unsigned long)failedCount];
     [self show:failures more:failedCount - failures.count in:self.failedLabel under:self.failedHeader];
-    const NSUInteger next = MIN(index + 1, queue.count);
+    // A playlist that waits for a download from before it still has its first one
+    // ahead.
+    const BOOL ahead = job != nil && ![overview[@"begun"] boolValue];
+    const NSUInteger next = MIN(index + (ahead ? 0 : 1), queue.count);
     const NSUInteger listed = MIN(queue.count - next, most);
     for (NSDictionary *entry in [queue subarrayWithRange:NSMakeRange(next, listed)]) {
         [lines addObject:[NSString stringWithFormat:@"%ld.  %@", (long)[entry[@"position"] integerValue],

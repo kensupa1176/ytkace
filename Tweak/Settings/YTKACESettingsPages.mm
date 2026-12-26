@@ -3019,7 +3019,7 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
     return YTKACEPageDefinition(@"downloads", @"Downloads", @[
         @[
             YTKACEPickerDetail(@"Download Button",
-                         @"Where it goes. Off turns off downloads, playlists too. The button on Shorts has its own switch, on the Shorts page.",
+                         @"Where it goes. Off takes it off videos and playlists and stops the daily playlist check. The button on Shorts has its own switch, on the Shorts page.",
                          @"YTKACE.Preference.Downloads.Placement",
                          @[@"Off", @"Player overlay", @"YouTube's button", @"Both"],
                          @[@0, @1, @2, @3], 0),
@@ -3028,14 +3028,14 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
                          @[@"YTKACE Library", @"Photos", @"Ask", @"Share Sheet"],
                          @[@0, @1, @2, @3], 0, @"", @""),
             YTKACEInput(@"Photos Album",
-                        @"Videos saved to Photos go into this album. Leave it empty to skip the album.",
+                        @"Videos saved to Photos go into this album. It needs full access to Photos in the iPhone's settings. Leave it empty to skip the album.",
                         @"YTKACE.Preference.Downloads.PhotosAlbum", @"None"),
             YTKACEPicker(@"Save Audio To",
                          @"YTKACE.Preference.Downloads.AudioSaveLocation",
                          @[@"YTKACE Library", @"Photos", @"Ask", @"Share Sheet"],
                          @[@0, @1, @2, @3], 0, @"", @""),
             YTKACEPickerDetail(@"Video Quality",
-                @"Skip the quality list and use the best at or below this. Playlists always ask.",
+                @"Skip the quality list and use the best at or below this. For 1440p and up, turn off Compatible MP4 below. Playlists always ask.",
                 @"YTKACE.Preference.Downloads.DefaultQuality",
                 @[@"Ask", @"Best", @"2160p", @"1440p", @"1080p", @"720p", @"480p", @"360p"],
                 @[@0, @(-1), @2160, @1440, @1080, @720, @480, @360], 0),
@@ -3077,7 +3077,7 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
                 @"Show a button on a playlist's page that downloads all of it.",
                 @"YTKACE.Preference.Downloads.PlaylistEnabled"), syncWords),
             YTKACEWithKeywords(YTKACEToggleDetail(@"Check Playlists for Updates",
-                @"Once a day while YouTube is open, looks for videos added to the playlists below, and tells you once you aren't watching anything.",
+                @"Once a day while YouTube is open, looks for videos added to the playlists below, and tells you once you aren't watching anything. It doesn't look while Download Button above is Off.",
                 @"YTKACE.Preference.Downloads.PlaylistSyncCheck"), syncWords),
             YTKACEWithFooter(
                 YTKACEWithKeywords(YTKACEActionDetail(@"Downloaded Playlists",
@@ -3092,7 +3092,9 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
                 @"the same quality, or at the best one for a playlist an earlier version "
                 @"downloaded. Videos you leave out in Select videos aren't offered again. With "
                 @"Later, they come up the next time you pick Check for Updates; the daily check "
-                @"tells you about a video only once.")
+                @"tells you about a video only once. If a playlist an earlier version downloaded "
+                @"isn't in the list, tap the download button on its page and pick Check for "
+                @"Updates, and it joins the list.")
         ],
         @[
             YTKACEWithKeywords(YTKACEPickerDetail(@"Clip Privacy",
@@ -3118,9 +3120,9 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
                 @"button needs Download Button above to be anything but Off; Shorts have a button "
                 @"of their own. In the download menu, pick Download or Post a Range, set the "
                 @"range, and choose Post to YouTube at the bottom. Check the privacy and the title "
-                @"there, then tap the button; if it asks for a quality or an audio track, posting "
-                @"starts once you've picked. The title is filled in from here until you edit it. "
-                @"What you post is also saved where videos are saved.")
+                @"there, then tap the button; if it asks where to save, or for a quality, an audio "
+                @"track or subtitles, posting starts once you've picked. The title is filled in "
+                @"from here until you edit it. What you post is also saved where videos are saved.")
         ],
         @[
             YTKACEToggleDetail(@"Download Live Activity",
@@ -3147,9 +3149,10 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
                     backingWords),
                 @"The download menu's Backing Track Only saves a video's sound without the voice. "
                 @"For a file you already have, tap ⋮ beside it in the YTKACE tab, pick Separate "
-                @"Vocals and Backing, and choose what to keep: the drums, the bass, the voice, "
-                @"Other — guitars, pianos, strings, whatever is left — or everything but the "
-                @"voice. Those four parts are all there is, so a way of playing, like an arpeggio "
+                @"Vocals and Backing, and choose what to keep: Backing Track Only, which is "
+                @"everything but the voice, or one of the four parts a song comes apart into: "
+                @"Vocals, Drums, Bass Line, and Other, which is guitars, pianos, strings, whatever "
+                @"is left. There are no more parts than that, so a way of playing, like an arpeggio "
                 @"or a solo, can't be asked for. It needs iOS 17 or later and takes from tens of "
                 @"seconds to a few minutes a song; ask for several and they're done one after "
                 @"another. Keep YouTube open until it's done; the screen stays on by itself. The "

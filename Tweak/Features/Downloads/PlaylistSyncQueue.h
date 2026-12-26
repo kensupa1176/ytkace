@@ -29,9 +29,14 @@ FOUNDATION_EXPORT void YTKACERunPlaylistAdditions(NSArray<NSDictionary *> *items
                                                   BOOL savesToPhotos,
                                                   BOOL sharesFile);
 
+// A playlist's or a video's title as its folder or file has it.
+FOUNDATION_EXPORT NSString *YTKACEPlaylistFolderOnDisk(NSString *_Nullable folder);
+
 // Whether the playlist held in that folder (its name on disk) is being
 // downloaded, or waiting for its turn, or one of its videos is.
 FOUNDATION_EXPORT BOOL YTKACEPlaylistIsDownloading(NSString *folder, NSString *category);
+// The same without those that only wait.
+FOUNDATION_EXPORT BOOL YTKACEPlaylistHasBegun(NSString *folder, NSString *category);
 // Ends that, and goes on to the next playlist. What it hasn't brought in is
 // found again by a check.
 FOUNDATION_EXPORT void YTKACECancelPlaylistDownload(NSString *folder, NSString *category);

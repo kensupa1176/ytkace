@@ -20,6 +20,8 @@ FOUNDATION_EXPORT void YTKACEShowNotice(NSString *message);
 // the meantime that is once it's back, with what `title` it's about, and for
 // `trouble` in a dialog, which stays until it has been read.
 FOUNDATION_EXPORT void YTKACETellOutcome(NSString *_Nullable title, NSString *message, BOOL trouble);
+// The same for what YouTube was closed before it could say. Once, at launch.
+FOUNDATION_EXPORT void YTKACETellOutcomesLeft(void);
 FOUNDATION_EXPORT BOOL YTKACEApplyGlassBackground(UIView *view, BOOL dark);
 FOUNDATION_EXPORT BOOL YTKACEShowYouTubeDialog(NSString *title,
                                                 NSString *message);

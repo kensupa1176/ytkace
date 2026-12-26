@@ -57,6 +57,9 @@ typedef void (^YTKACEDownloadResultHandler)(YTKACEDownloadOutcome outcome);
 // What a playlist's download was started with, which tells it from the others;
 // nil for a single one.
 - (nullable NSDate *)orderBaseOfJob:(NSString *)identifier;
+// Whether whatever queued it is still to hear how it ends: a playlist's
+// download, but not one that is tried again from its card.
+- (BOOL)jobReportsBack:(NSString *)identifier;
 - (void)cancelJobsWithOrderBase:(NSDate *)orderBase;
 - (BOOL)enqueueDownloadForResponse:(id)response
                            quality:(NSInteger)quality
@@ -101,6 +104,8 @@ typedef void (^YTKACEDownloadResultHandler)(YTKACEDownloadOutcome outcome);
 // "postTitle" and "privacy"), nil to only save it. `stemKind` keeps one part of
 // the sound (a YTKACEStemKind), nil for all of it. `category` is where a video
 // is kept, "Shorts" for a Short, nil for Video; sound goes to Audio.
+// `qualityLabel` is the very quality to take when the video has it, as two can
+// have the same number (1080p60 and 1080p60 HDR); nil goes by the number alone.
 - (BOOL)enqueueDownloadForResponse:(id)response
                            quality:(NSInteger)quality
                          audioOnly:(BOOL)audioOnly
@@ -115,7 +120,8 @@ typedef void (^YTKACEDownloadResultHandler)(YTKACEDownloadOutcome outcome);
                        audioEffect:(nullable NSDictionary *)audioEffect
                           stemKind:(nullable NSNumber *)stemKind
                           clipPost:(nullable NSDictionary *)clipPost
-                          category:(nullable NSString *)category;
+                          category:(nullable NSString *)category
+                      qualityLabel:(nullable NSString *)qualityLabel;
 // Writes one part of a file that is already in the library — the drums, the
 // bass, what is left of the band, the voice, or everything but the voice —
 // next to it as "<name> [Backing].m4a", or in Audio for a video that isn't in

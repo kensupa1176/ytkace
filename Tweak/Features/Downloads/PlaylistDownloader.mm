@@ -381,7 +381,10 @@ static void YTKACEKeepWaitingForIdle(NSUInteger still, NSString *state, dispatch
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
         (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             NSString *now = YTKACEDownloadsState();
-            YTKACEKeepWaitingForIdle(!paused && [now isEqualToString:state] ? still + 1 : 0, now, next);
+            // One that stands still for want of a connection isn't stuck: it goes
+            // on by itself once there is one.
+            const BOOL stuck = !paused && [now isEqualToString:state] && YTKACEConnected();
+            YTKACEKeepWaitingForIdle(stuck ? still + 1 : 0, now, next);
         });
 }
 
@@ -412,6 +415,12 @@ static BOOL YTKACEErrorIsConnection(NSError *error) {
                 case NSURLErrorDNSLookupFailed:
                 case NSURLErrorNotConnectedToInternet:
                 case NSURLErrorSecureConnectionFailed:
+                // Something on the way answered in YouTube's place, as a Wi-Fi
+                // does whose sign-in has run out.
+                case NSURLErrorServerCertificateHasBadDate:
+                case NSURLErrorServerCertificateUntrusted:
+                case NSURLErrorServerCertificateHasUnknownRoot:
+                case NSURLErrorServerCertificateNotYetValid:
                 case NSURLErrorInternationalRoamingOff:
                 case NSURLErrorCallIsActive:
                 case NSURLErrorDataNotAllowed:
@@ -449,6 +458,8 @@ static NSString *const YTKACEInterruptedKey = @"YTKACE.Pending.Interrupted";
 // What it was started with, and the video it's on.
 @property(nonatomic, copy) NSDictionary *batch;
 @property(nonatomic, assign) NSUInteger index;
+// What was downloading before it is over, and its own first video asked for.
+@property(nonatomic, assign) BOOL begun;
 // Requests in a row that got lost, and whether it stands still for that.
 @property(nonatomic, assign) NSUInteger lost;
 @property(nonatomic, assign) BOOL waiting;
@@ -499,24 +510,44 @@ static BOOL YTKACEAskAgainLater(YTKACEPlaylistTally *tally, id playerResponse, N
     return YES;
 }
 
+// How many came out one way, `kind` being the name of the count, with those from
+// before YouTube was closed.
+static NSUInteger YTKACEPlaylistCount(YTKACEPlaylistTally *tally, NSString *kind) {
+    return [[tally valueForKey:kind] unsignedIntegerValue] +
+        [tally.batch[@"before"][kind] unsignedIntegerValue];
+}
+
+// All of them, to be written down with the place it has got to.
+static NSDictionary *YTKACEPlaylistCounts(YTKACEPlaylistTally *tally) {
+    // It's asked for from the top once more, and counts once.
+    if (tally.doubtful && tally.queued == 0) return tally.batch[@"before"] ?: @{};
+    NSMutableDictionary *counts = [NSMutableDictionary dictionary];
+    for (NSString *kind in @[@"saved", @"failed", @"unavailable"]) {
+        counts[kind] = @(YTKACEPlaylistCount(tally, kind));
+    }
+    return counts;
+}
+
 static NSString *YTKACEPlaylistSummary(YTKACEPlaylistTally *tally) {
+    const NSUInteger saved = YTKACEPlaylistCount(tally, @"saved");
+    const NSUInteger failed = YTKACEPlaylistCount(tally, @"failed");
+    const NSUInteger unavailable = YTKACEPlaylistCount(tally, @"unavailable");
     NSString *message;
-    if (tally.failed != 0 && tally.unavailable != 0) {
+    if (failed != 0 && unavailable != 0) {
         message = [NSString stringWithFormat:
             YTKACELocalized(@"Downloaded %lu videos, %lu failed, %lu unavailable"),
-            (unsigned long)tally.saved, (unsigned long)tally.failed,
-            (unsigned long)tally.unavailable];
-    } else if (tally.failed != 0) {
+            (unsigned long)saved, (unsigned long)failed, (unsigned long)unavailable];
+    } else if (failed != 0) {
         message = [NSString stringWithFormat:
             YTKACELocalized(@"Downloaded %lu videos, %lu failed"),
-            (unsigned long)tally.saved, (unsigned long)tally.failed];
-    } else if (tally.unavailable != 0) {
+            (unsigned long)saved, (unsigned long)failed];
+    } else if (unavailable != 0) {
         message = [NSString stringWithFormat:
             YTKACELocalized(@"Downloaded %lu videos, %lu unavailable"),
-            (unsigned long)tally.saved, (unsigned long)tally.unavailable];
+            (unsigned long)saved, (unsigned long)unavailable];
     } else {
         message = [NSString stringWithFormat:
-            YTKACELocalized(@"Downloaded %lu videos"), (unsigned long)tally.saved];
+            YTKACELocalized(@"Downloaded %lu videos"), (unsigned long)saved];
     }
     if (!tally.outOfStorage) return message;
     return [NSString stringWithFormat:@"%@\n%@", message,
@@ -539,6 +570,10 @@ static NSArray<NSDictionary *> *YTKACEPlaylistBatchItems(NSDictionary *batch) {
 NSArray<NSDictionary *> *YTKACECurrentPlaylistQueue(NSUInteger *index) {
     if (index != NULL) *index = YTKACEActiveTally.index;
     return YTKACEActiveTally != nil ? YTKACEPlaylistBatchItems(YTKACEActiveTally.batch) : nil;
+}
+
+BOOL YTKACECurrentPlaylistHasBegun(void) {
+    return YTKACEActiveTally.begun;
 }
 
 NSArray<NSDictionary *> *YTKACEWaitingPlaylists(void) {
@@ -638,7 +673,10 @@ static void YTKACEBeginNextPlaylistBatch(void) {
     }
     [YTKACEWaitingBatches removeObjectAtIndex:0];
     YTKACESaveWaitingBatches();
+    // With no word from YouTube since, it isn't this one's first video either.
+    const BOOL gaveUp = YTKACEActiveTally.gaveUp;
     YTKACEBeginPlaylistBatch(next);
+    YTKACEActiveTally.gaveUp = gaveUp;
 }
 
 // Says how it came out, and goes on to the next playlist.
@@ -675,8 +713,10 @@ static void YTKACEEndPlaylistQueue(YTKACEPlaylistTally *tally) {
         }
         // From where it got to: what was saved isn't fetched again.
         if (!tally.outOfStorage) {
+            const BOOL none = tally.queued == 0;
             YTKACEResumeLater(YTKACEDictionaryAdding(batch, @{
-                @"index": @(tally.queued == 0 ? first : MIN(index, count))
+                @"index": @(none ? first : MIN(index, count)),
+                @"before": none ? batch[@"before"] ?: @{} : YTKACEPlaylistCounts(tally)
             }));
         }
         YTKACEDropWaitingBatches();
@@ -691,7 +731,8 @@ static void YTKACEEndPlaylistQueue(YTKACEPlaylistTally *tally) {
     YTKACELiveActivityBatch(batch[@"folder"], MIN(index, count), count, more);
     dispatch_async(dispatch_get_main_queue(), ^{
         YTKACETellOutcome(batch[@"folder"], message, outdated || tally.outOfStorage ||
-                          tally.failed + tally.unavailable != 0);
+                          YTKACEPlaylistCount(tally, @"failed") +
+                          YTKACEPlaylistCount(tally, @"unavailable") != 0);
         [YTKACEDownloadCoordinator.sharedCoordinator flushBatchSharingFromView:nil];
         // Unless it was stopped in between.
         if (more && tally == YTKACEActiveTally) YTKACEBeginNextPlaylistBatch();
@@ -726,10 +767,12 @@ static void YTKACERunPlaylistQueue(YTKACEPlaylistTally *tally) {
     void (^keepPlace)(NSUInteger) = ^(NSUInteger place) {
         // What is meant for the share sheet isn't taken up again after a launch.
         if ([batch[@"shares"] boolValue]) return;
-        [NSUserDefaults.standardUserDefaults
-            setObject:YTKACEDictionaryAdding(batch, @{@"index": @(place)}) forKey:YTKACEPendingBatchKey];
+        [NSUserDefaults.standardUserDefaults setObject:YTKACEDictionaryAdding(batch, @{
+            @"index": @(place), @"before": YTKACEPlaylistCounts(tally)
+        }) forKey:YTKACEPendingBatchKey];
     };
     keepPlace(tally.doubtful ? first : index);
+    tally.begun = YES;
     YTKACELiveActivityBatch(batch[@"folder"], index, queue.count, YES);
     NSDictionary *item = queue[index];
     NSString *videoID = item[@"videoId"];
@@ -759,11 +802,6 @@ static void YTKACERunPlaylistQueue(YTKACEPlaylistTally *tally) {
                                     result:^(YTKACEDownloadOutcome outcome) {
                 // The queue reads the tally on the main queue.
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    // Done with, even if YouTube is closed before the next one
-                    // starts, or while it's paused.
-                    if ((outcome == YTKACEDownloadOutcomeSaved ||
-                         outcome == YTKACEDownloadOutcomeCancelled) &&
-                        tally == YTKACEActiveTally && tally.index == index) keepPlace(index + 1);
                     if (outcome == YTKACEDownloadOutcomeSaved) {
                         tally.saved += 1;
                     } else if (outcome == YTKACEDownloadOutcomeFailed) {
@@ -771,6 +809,11 @@ static void YTKACERunPlaylistQueue(YTKACEPlaylistTally *tally) {
                     } else if (outcome == YTKACEDownloadOutcomeNoStorage) {
                         tally.outOfStorage = YES;
                     }
+                    // Done with, even if YouTube is closed before the next one
+                    // starts, or while it's paused.
+                    if ((outcome == YTKACEDownloadOutcomeSaved ||
+                         outcome == YTKACEDownloadOutcomeCancelled) &&
+                        tally == YTKACEActiveTally && tally.index == index) keepPlace(index + 1);
                 });
             }];
         }
@@ -790,7 +833,7 @@ static void YTKACERunPlaylistQueue(YTKACEPlaylistTally *tally) {
     });
 }
 
-static NSString *YTKACEPlaylistFolderOnDisk(NSString *folder) {
+NSString *YTKACEPlaylistFolderOnDisk(NSString *folder) {
     if (folder.length == 0) return @"";
     YTKACEDownloadCoordinator *coordinator = YTKACEDownloadCoordinator.sharedCoordinator;
     // The name is worked out inside the coordinator; if that ever moves, the
@@ -869,10 +912,14 @@ static void YTKACEAskForPlaylistBatch(NSDictionary *batch) {
         (unsigned long)YTKACEPlaylistBatchLeft(batch)]);
 }
 
-BOOL YTKACEPlaylistIsDownloading(NSString *folder, NSString *category) {
+BOOL YTKACEPlaylistHasBegun(NSString *folder, NSString *category) {
     // One of its videos may have been asked for again on its card.
     if ([YTKACEDownloadCoordinator.sharedCoordinator isDownloadingIntoFolder:folder category:category]) return YES;
-    if (YTKACEActiveTally != nil && YTKACEPlaylistBatchFills(YTKACEActiveTally.batch, folder, category)) return YES;
+    return YTKACEActiveTally != nil && YTKACEPlaylistBatchFills(YTKACEActiveTally.batch, folder, category);
+}
+
+BOOL YTKACEPlaylistIsDownloading(NSString *folder, NSString *category) {
+    if (YTKACEPlaylistHasBegun(folder, category)) return YES;
     for (NSDictionary *batch in YTKACEWaitingBatches) {
         if (YTKACEPlaylistBatchFills(batch, folder, category)) return YES;
     }
@@ -886,6 +933,23 @@ void YTKACEStopCurrentPlaylist(void) {
     YTKACEDownloadCoordinator *coordinator = YTKACEDownloadCoordinator.sharedCoordinator;
     [NSUserDefaults.standardUserDefaults removeObjectForKey:YTKACEPendingBatchKey];
     if ([batch[@"shares"] boolValue]) [coordinator endBatchSharing];
+    // More of it may be waiting: what the last launch left, or the same asked for
+    // twice.
+    NSSet *videoIDs = [NSSet setWithArray:[YTKACEPlaylistBatchItems(batch) valueForKey:@"videoId"]];
+    NSIndexSet *more = [YTKACEWaitingBatches indexesOfObjectsPassingTest:
+        ^BOOL(NSDictionary *each, __unused NSUInteger place, __unused BOOL *stop) {
+            if (!YTKACESamePlace(each, batch)) return NO;
+            const BOOL kept = ![each[@"photos"] boolValue] && ![each[@"shares"] boolValue];
+            if (kept || [batch[@"resumed"] boolValue] || [each[@"resumed"] boolValue]) return YES;
+            // Outside the library two can go by one name, as the queue does with
+            // other videos in it: one that has any of its own is another.
+            return [[NSSet setWithArray:[YTKACEPlaylistBatchItems(each) valueForKey:@"videoId"]]
+                isSubsetOfSet:videoIDs];
+        }];
+    if (more.count != 0) {
+        [YTKACEWaitingBatches removeObjectsAtIndexes:more];
+        YTKACESaveWaitingBatches();
+    }
     // The next one waits for the video this was on to be gone.
     YTKACEBeginNextPlaylistBatch();
     [coordinator cancelJobsWithOrderBase:batch[@"base"]];
@@ -1009,12 +1073,14 @@ static void YTKACEStartPlaylistDownload(NSArray<NSDictionary *> *items,
                 return;
             }
             // Downloaded before playlists were written down: its folder may go
-            // by another name than it would now.
+            // by another name than it would now. It's written down as it starts,
+            // so that nothing is when this is called off.
+            NSString *own = nil;
             for (YTKACESyncedPlaylist *held in YTKACEHeldPlaylists(playlistID, playlistTitle, items)) {
-                if ([held.category isEqualToString:category]) YTKACEKeepSyncedPlaylist(held);
+                if ([held.category isEqualToString:category]) own = held.folder;
             }
-            NSString *folder = YTKACEPlaylistFolder(playlistID ?: @"", category,
-                                                    YTKACEPlaylistFolderOnDisk(playlistTitle));
+            NSString *folder = own ?: YTKACEPlaylistFolder(playlistID ?: @"", category,
+                                                           YTKACEPlaylistFolderOnDisk(playlistTitle));
             // Asked for twice: what it hasn't reached yet would come twice.
             if (YTKACEPlaylistIsDownloading(folder, category)) {
                 YTKACEOfferToStopPlaylist(folder, category,
@@ -1124,7 +1190,7 @@ static NSArray<YTKACESyncedPlaylist *> *YTKACEHeldPlaylists(NSString *playlistID
 }
 
 static NSString *YTKACELeftOutNote(void) {
-    return YTKACELocalized(@"Videos you leave out won't be offered by Check for Updates. You can still download them with Select videos on the playlist's page.");
+    return YTKACELocalized(@"Videos you leave out won't be offered by Check for Updates. You can still download them: tap the download button on the playlist's page and pick Select videos.");
 }
 
 static void YTKACEPickPlaylistAdditions(YTKACESyncedPlaylist *playlist,
@@ -1150,7 +1216,7 @@ static void YTKACEPickPlaylistAdditions(YTKACESyncedPlaylist *playlist,
             YTKACEDownloadPlaylistAdditions(playlist, chosen, presenter);
         } else {
             YTKACEShowNotice(YTKACELocalized(
-                @"They won't be offered again. You can still download them with Select videos on the playlist's page."));
+                @"They won't be offered again. You can still download them: tap the download button on the playlist's page and pick Select videos."));
         }
     };
     UINavigationController *navigation = [[UINavigationController alloc]
@@ -1188,6 +1254,12 @@ void YTKACEPresentPlaylistUpdate(YTKACESyncedPlaylist *playlist, UIViewControlle
             YTKACEShowNotice(YTKACELocalized(@"No new videos"));
             return;
         }
+        // Begun while it was read: "Resume downloads?" may have been answered.
+        if (YTKACEPlaylistIsDownloading(playlist.folder, playlist.category)) {
+            YTKACEOfferToStopPlaylist(playlist.folder, playlist.category,
+                YTKACELocalized(@"This playlist is already downloading or waiting its turn."));
+            return;
+        }
         NSString *name = playlist.title.length != 0 ? playlist.title : playlist.folder;
         UIAlertController *sheet = [UIAlertController
             alertControllerWithTitle:name
@@ -1210,7 +1282,7 @@ void YTKACEPresentPlaylistUpdate(YTKACESyncedPlaylist *playlist, UIViewControlle
                 for (NSDictionary *item in additions) [ids addObject:item[@"videoId"]];
                 YTKACESkipPlaylistAdditions(playlist, ids);
                 YTKACEShowNotice(YTKACELocalized(
-                    @"They won't be offered again. You can still download them with Select videos on the playlist's page."));
+                    @"They won't be offered again. You can still download them: tap the download button on the playlist's page and pick Select videos."));
             }]];
         [sheet addAction:[UIAlertAction actionWithTitle:YTKACELocalized(@"Later")
             style:UIAlertActionStyleCancel handler:nil]];
@@ -1400,7 +1472,14 @@ static void YTKACEResumeSingles(NSSet<NSString *> *left, YTKACEPlaylistTally *ta
     const BOOL unproven = YTKACERequestIsDoubtful();
     YTKACEResolvePlayerResponse(entry[@"videoID"], ^(id playerResponse, NSError *error) {
         if (tally != YTKACEResumedTally) return;
-        if (YTKACEAskAgainLater(tally, playerResponse, error, ^{ YTKACEResumeSingles(left, tally); })) return;
+        if (YTKACEAskAgainLater(tally, playerResponse, error, ^{ YTKACEResumeSingles(left, tally); })) {
+            // For the Live Activity: there is no card to tell it.
+            if (tally.waiting) {
+                [NSNotificationCenter.defaultCenter
+                    postNotificationName:YTKACEDownloadJobsDidChangeNotification object:nil];
+            }
+            return;
+        }
         // The person was faster.
         if (YTKACEInterruptedSingles()[identifier] == nil) {
             YTKACEWaitForIdleDownloads(^{ YTKACEResumeSingles(left, tally); });
@@ -1414,6 +1493,7 @@ static void YTKACEResumeSingles(NSSet<NSString *> *left, YTKACEPlaylistTally *ta
             id stem = entry[@"stem"];
             id post = entry[@"post"];
             id category = entry[@"category"];
+            id qualityLabel = entry[@"qualityLabel"];
             started = [YTKACEDownloadCoordinator.sharedCoordinator
                 enqueueDownloadForResponse:playerResponse
                                    quality:[entry[@"height"] integerValue]
@@ -1432,7 +1512,13 @@ static void YTKACEResumeSingles(NSSet<NSString *> *left, YTKACEPlaylistTally *ta
                                audioEffect:[effect isKindOfClass:NSDictionary.class] ? effect : nil
                                   stemKind:[stem isKindOfClass:NSNumber.class] ? stem : nil
                                   clipPost:[post isKindOfClass:NSDictionary.class] ? post : nil
-                                  category:[category isKindOfClass:NSString.class] ? category : nil];
+                                  category:[category isKindOfClass:NSString.class] ? category : nil
+                              qualityLabel:[qualityLabel isKindOfClass:NSString.class] ? qualityLabel : nil];
+        }
+        if (full && UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+            // The notice about it only comes up in front.
+            YTKACETellOutcome(entry[@"title"], YTKACELocalized(
+                @"There isn't enough storage to finish this download. Free up some space, then try again."), YES);
         }
         if (started && !full) {
             YTKACENoteInterruptedSingle(identifier, nil);
@@ -1558,6 +1644,7 @@ static BOOL YTKACETakeInterruptedDownloads(void) {
 }
 
 void YTKACEInstallDownloadResume(void) {
+    YTKACETellOutcomesLeft();
     __block id observer = [NSNotificationCenter.defaultCenter
         addObserverForName:UIApplicationDidBecomeActiveNotification object:nil
                      queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) {

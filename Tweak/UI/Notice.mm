@@ -76,9 +76,10 @@ void YTKACEWhenOnScreen(dispatch_block_t block) {
                          queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) {
             [NSNotificationCenter.defaultCenter removeObserver:observer];
             observer = nil;
-            // A moment for what was on the screen to be back on it.
+            // A moment for what was on the screen to be back on it. Left again
+            // within that, it's the next time.
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), block);
+                           dispatch_get_main_queue(), ^{ YTKACEWhenOnScreen(block); });
         }];
     });
 }
@@ -86,12 +87,15 @@ void YTKACEWhenOnScreen(dispatch_block_t block) {
 // What came out while YouTube was away, each its title and what there is to say.
 static NSMutableArray<NSArray<NSString *> *> *YTKACEUntoldOutcomes;
 static BOOL YTKACEUntoldTrouble;
+// Both, for when YouTube is closed before it's back.
+static NSString *const YTKACEUntoldKey = @"YTKACE.Pending.Outcomes";
 
 static void YTKACETellOutcomes(void) {
     NSArray<NSArray<NSString *> *> *outcomes = [YTKACEUntoldOutcomes copy];
     const BOOL trouble = YTKACEUntoldTrouble;
     [YTKACEUntoldOutcomes removeAllObjects];
     YTKACEUntoldTrouble = NO;
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:YTKACEUntoldKey];
     if (outcomes.count == 0) return;
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     for (NSArray<NSString *> *outcome in outcomes) {
@@ -121,11 +125,26 @@ void YTKACETellOutcome(NSString *title, NSString *message, BOOL trouble) {
         if (YTKACEUntoldOutcomes == nil) YTKACEUntoldOutcomes = [NSMutableArray array];
         [YTKACEUntoldOutcomes addObject:@[title ?: @"", message]];
         if (trouble) YTKACEUntoldTrouble = YES;
+        [NSUserDefaults.standardUserDefaults
+            setObject:@{@"outcomes": YTKACEUntoldOutcomes, @"trouble": @(YTKACEUntoldTrouble)}
+               forKey:YTKACEUntoldKey];
         if (YTKACEUntoldOutcomes.count != 1) return;
         YTKACEWhenOnScreen(^{
             if (YTKACEUntoldTrouble) YTKACEWhenOutOfTheWay(^{ YTKACETellOutcomes(); });
             else YTKACETellOutcomes();
         });
+    });
+}
+
+void YTKACETellOutcomesLeft(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSDictionary *left = [NSUserDefaults.standardUserDefaults dictionaryForKey:YTKACEUntoldKey];
+        NSArray *outcomes = left[@"outcomes"];
+        if (![outcomes isKindOfClass:NSArray.class] || outcomes.count == 0 ||
+            YTKACEUntoldOutcomes.count != 0) return;
+        YTKACEUntoldOutcomes = [outcomes mutableCopy];
+        YTKACEUntoldTrouble = [left[@"trouble"] boolValue];
+        YTKACEWhenOnScreen(^{ YTKACEWhenOutOfTheWay(^{ YTKACETellOutcomes(); }); });
     });
 }
 

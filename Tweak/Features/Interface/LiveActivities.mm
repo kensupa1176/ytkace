@@ -558,13 +558,16 @@ static NSString *YTKACELiveOutcomeTitle(NSUInteger completed, NSUInteger failed,
 
 // The first card that is still going, which the numbers are taken from; with
 // `songs`, a file of the library being taken apart is one too. A playlist's
-// numbers are its own: what is beside it is no part of it. A song that has come
-// down and is being taken apart is for when there's nothing else.
+// numbers are its own: what is beside it is no part of it, nor is a video tried
+// again from its card. A song that has come down and is being taken apart is for
+// when there's nothing else.
 static NSDictionary *YTKACELiveCurrentJob(BOOL batch, BOOL songs) {
     NSDictionary *apart = nil;
     for (NSDictionary *job in YTKACEDownloadProgressView.sharedView.jobSnapshot) {
         if (YTKACEJobIsOver(job)) continue;
-        if (batch ? !YTKACEJobIsFromPlaylist(job[@"identifier"]) : !songs && !YTKACELiveIsDownload(job)) continue;
+        if (batch ? !YTKACEJobIsFromPlaylist(job[@"identifier"]) ||
+                ![YTKACEDownloadCoordinator.sharedCoordinator jobReportsBack:job[@"identifier"]]
+            : !songs && !YTKACELiveIsDownload(job)) continue;
         if (!YTKACEStageIsSeparating(job[@"stage"])) return job;
         if (apart == nil) apart = job;
     }
@@ -594,6 +597,7 @@ static void YTKACEPushDownloadActivity(void) {
         // Turned off with one up.
         if (YTKACELiveDownloadShown) YTKACELiveEnd(@"download", 0.0);
         YTKACELiveDownloadShown = NO;
+        if (!YTKACELiveBatchActive) YTKACELiveBatchName = nil;
         YTKACELiveResetOutcomes();
         return;
     }
@@ -611,6 +615,15 @@ static void YTKACEPushDownloadActivity(void) {
     NSString *name = YTKACELiveClip(YTKACELiveBatchName.length != 0 ? YTKACELiveBatchName : YTKACEBrandName, 40);
     YTKACELiveArtwork *art = YTKACELiveArtFor(@"download");
     if (current == nil && !YTKACELiveBatchActive) {
+        // The next one is about to start. Behind other apps iOS starts no new
+        // activity, so this one stays up for it. Nothing was sent, so what comes
+        // next needn't wait.
+        if (YTKACELiveDownloadShown && (YTKACEPlaylistDownloadIsRunning() ||
+                (YTKACEResumingDownloads() && !YTKACEResumedDownloadIsHeld()))) {
+            YTKACELiveLastDownloadPush = 0.0;
+            return;
+        }
+        YTKACELiveBatchName = nil;
         NSString *failedID = failed == 1 ? YTKACELiveFailedJobs.anyObject : nil;
         YTKACELiveResetOutcomes();
         if (!YTKACELiveDownloadShown) return;
@@ -718,7 +731,7 @@ NSDictionary *YTKACEDownloadOverview(void) {
     NSMutableDictionary *overview = [@{
         @"batch": @(batch), @"done": @(done), @"total": @(total), @"progress": @(progress),
         @"overall": @(overall), @"paused": @(paused), @"left": @(left),
-        @"name": YTKACELiveBatchName ?: @""
+        @"name": YTKACELiveBatchName ?: @"", @"begun": @(YTKACECurrentPlaylistHasBegun())
     } mutableCopy];
     if (current != nil) overview[@"current"] = current;
     return overview;
@@ -744,7 +757,8 @@ void YTKACELiveActivityBatch(NSString *name, NSUInteger done, NSUInteger total, 
     dispatch_async(dispatch_get_main_queue(), ^{
         // A new or resumed playlist times itself from here, and so does one
         // that has waited for another to end.
-        if (active && (!YTKACELiveBatchActive || done < YTKACELiveBatchDone)) {
+        if (active && (!YTKACELiveBatchActive || done < YTKACELiveBatchDone || total != YTKACELiveBatchTotal ||
+                       ![(name ?: @"") isEqualToString:YTKACELiveBatchName ?: @""])) {
             YTKACELiveEtaStart = 0.0;
         }
         YTKACELiveBatchName = [name copy];

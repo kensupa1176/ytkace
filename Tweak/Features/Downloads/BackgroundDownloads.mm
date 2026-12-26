@@ -105,8 +105,17 @@ static NSData *YTKACESilenceWAV(void) {
 }
 
 static void YTKACEStartSilence(void) {
-    if (YTKACESilencePlayer != nil || YTKACEYouTubePlaying()) return;
     AVAudioSession *session = AVAudioSession.sharedInstance;
+    if (YTKACESilencePlayer != nil) {
+        if (YTKACESilencePlayer.playing) return;
+        // A call or an alarm has stopped it.
+        [session setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeDefault
+                     options:AVAudioSessionCategoryOptionMixWithOthers error:nil];
+        [session setActive:YES error:nil];
+        [YTKACESilencePlayer play];
+        return;
+    }
+    if (YTKACEYouTubePlaying()) return;
     YTKACESavedCategory = session.category;
     YTKACESavedMode = session.mode;
     YTKACESavedOptions = session.categoryOptions;
@@ -152,22 +161,23 @@ static void YTKACEEndKeepAlive(void) {
 }
 
 static void YTKACECheckKeepAlive(void) {
-    static BOOL told;
+    static BOOL waited;
     const BOOL away = UIApplication.sharedApplication.applicationState == UIApplicationStateBackground;
     if (!away || !YTKACEDownloadsBusy()) {
-        // The Live Activity stays as it is once YouTube sleeps, so it's told
-        // that the playlist has been let go, and gets until the next look.
-        const BOOL tells = away && !told && YTKACEPlaylistDownloadIsLetGo();
-        told = tells;
-        if (!tells) {
+        // The Live Activity stays as it is once YouTube sleeps, and shows an end
+        // a moment later: it gets until the next look. That the playlist has been
+        // let go, it has to be told.
+        const BOOL waits = away && !waited;
+        waited = waits;
+        if (!waits) {
             YTKACEEndKeepAlive();
-            return;
+        } else if (YTKACEPlaylistDownloadIsLetGo()) {
+            [NSNotificationCenter.defaultCenter
+                postNotificationName:YTKACEDownloadJobsDidChangeNotification object:nil];
         }
-        [NSNotificationCenter.defaultCenter
-            postNotificationName:YTKACEDownloadJobsDidChangeNotification object:nil];
         return;
     }
-    told = NO;
+    waited = NO;
     if (YTKACEYouTubePlaying()) {
         YTKACEStopSilence();
     } else {
@@ -205,5 +215,11 @@ void YTKACEInstallBackgroundDownloads(void) {
                          queue:NSOperationQueue.mainQueue
                     usingBlock:^(__unused NSNotification *note) {
         YTKACEEndKeepAlive();
+    }];
+    [center addObserverForName:AVAudioSessionInterruptionNotification object:nil
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(NSNotification *note) {
+        if ([note.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue] ==
+                AVAudioSessionInterruptionTypeEnded && YTKACEKeepAliveTimer != nil) YTKACECheckKeepAlive();
     }];
 }

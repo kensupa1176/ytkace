@@ -81,10 +81,12 @@ NSString *_Nullable YTKACEAccountKey(void);
 // YouTube is being used signed out, or in incognito.
 BOOL YTKACEAccountSignedOut(void);
 // The download in progress and the queue: current (job), batch, done, total,
-// progress, overall, paused, left (seconds, -1 when unknown), name.
+// progress, overall, paused, left (seconds, -1 when unknown), name, begun.
 NSDictionary *YTKACEDownloadOverview(void);
 // The playlist being downloaded and the index of the video it is on.
 NSArray<NSDictionary *> *_Nullable YTKACECurrentPlaylistQueue(NSUInteger *_Nullable index);
+// NO while it still waits for a download from before it.
+BOOL YTKACECurrentPlaylistHasBegun(void);
 // The playlists waiting behind it, each with its "folder" and "items".
 NSArray<NSDictionary *> *YTKACEWaitingPlaylists(void);
 void YTKACEInstallDownloadDetails(void);

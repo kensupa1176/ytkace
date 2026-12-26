@@ -2570,7 +2570,8 @@ static YTKACEStreamOption *YTKACEPreferredAudio(NSArray<YTKACEStreamOption *> *o
             NSMutableDictionary *entry = [@{
                 @"videoID": job.videoID, @"title": job.title ?: @"",
                 @"audioOnly": @(job.audioOnly), @"height": @(YTKACEOptionHeight(job.videoOption)),
-                @"photos": @(job.savesToPhotos), @"category": job.category ?: @""
+                @"photos": @(job.savesToPhotos), @"category": job.category ?: @"",
+                @"qualityLabel": job.audioOnly ? @"" : job.videoOption.qualityLabel ?: @""
             } mutableCopy];
             if (YTKACEJobIsClip(job)) {
                 entry[@"clipStart"] = @(job.clipStart);
@@ -2824,6 +2825,10 @@ static NSDictionary *YTKACEPreferredCaptionChoice(NSArray<NSDictionary *> *choic
     return self.activeJobs[identifier].orderBase;
 }
 
+- (BOOL)jobReportsBack:(NSString *)identifier {
+    return self.activeJobs[identifier].resultHandler != nil;
+}
+
 - (void)cancelJobsWithOrderBase:(NSDate *)orderBase {
     NSMutableArray<NSString *> *identifiers = [NSMutableArray array];
     for (NSString *identifier in self.activeJobs) {
@@ -2920,7 +2925,7 @@ static NSDictionary *YTKACEPreferredCaptionChoice(NSArray<NSDictionary *> *choic
                               savesToPhotos:savesToPhotos sharesFile:sharesFile folder:folder
                                 folderIndex:folderIndex orderBase:orderBase clipStart:clipStart
                                     clipEnd:clipEnd result:result audioEffect:nil stemKind:nil
-                                   clipPost:nil category:nil];
+                                   clipPost:nil category:nil qualityLabel:nil];
 }
 
 - (BOOL)enqueueDownloadForResponse:(id)response
@@ -2937,7 +2942,8 @@ static NSDictionary *YTKACEPreferredCaptionChoice(NSArray<NSDictionary *> *choic
                        audioEffect:(NSDictionary *)audioEffect
                           stemKind:(NSNumber *)stemKind
                           clipPost:(NSDictionary *)clipPost
-                          category:(NSString *)category {
+                          category:(NSString *)category
+                      qualityLabel:(NSString *)qualityLabel {
     if (response == nil) return NO;
     YTKACEStreamOption *audio =
         [YTKACEStreamResolver audioOptionsFromPlayerResponse:response].firstObject;
@@ -2947,7 +2953,12 @@ static NSDictionary *YTKACEPreferredCaptionChoice(NSArray<NSDictionary *> *choic
         NSArray<YTKACEStreamOption *> *options =
             [YTKACEStreamResolver videoOptionsFromPlayerResponse:response];
         if (options.count == 0) return NO;
-        if (quality > 0) {
+        for (YTKACEStreamOption *option in options) {
+            if (qualityLabel.length == 0 || ![option.qualityLabel isEqualToString:qualityLabel]) continue;
+            video = option;
+            break;
+        }
+        if (video == nil && quality > 0) {
             for (YTKACEStreamOption *option in options) {
                 if (YTKACEOptionHeight(option) <= quality) {
                     video = option;
@@ -3320,7 +3331,7 @@ static NSDictionary *YTKACEPreferredCaptionChoice(NSArray<NSDictionary *> *choic
     // nothing to count.
     NSString *stage = YTKACELocalized(@"Separating audio");
     [YTKACEDownloadProgressView.sharedView updateJob:identifier
-        stage:YTKACEStemModelReady() ? stage : YTKACELocalized(@"Getting ready (first time only)")
+        stage:YTKACEStemModelReady() ? stage : YTKACELocalized(@"Getting ready (takes a moment)")
         progress:0.0 downloadedBytes:0 totalBytes:0];
     YTKACEDownloadLog(identifier, @"stem start");
     NSURL *output = [job.folder URLByAppendingPathComponent:@"stem.m4a"];
@@ -3663,6 +3674,11 @@ static NSDictionary *YTKACEPreferredCaptionChoice(NSArray<NSDictionary *> *choic
     if (outcome != YTKACEDownloadOutcomeFailed) {
         [self.retryableJobs removeObjectForKey:job.identifier];
     }
+    // Off the record right away: should YouTube be closed now, it isn't fetched
+    // once more.
+    NSMutableSet<NSString *> *going = [NSMutableSet setWithArray:self.activeJobs.allKeys];
+    [going removeObject:job.identifier];
+    YTKACEPrunePendingDownloads(going);
     YTKACEDownloadResultHandler handler = job.resultHandler;
     job.resultHandler = nil;
     if (handler != nil) handler(outcome);

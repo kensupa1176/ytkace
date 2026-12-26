@@ -68,6 +68,7 @@ FOUNDATION_EXPORT NSString *YTKACEPlaylistFolder(NSString *playlistID, NSString 
 // came back from a backup doesn't say which video it is, and is told by its name:
 // `listing` is the playlist ({videoId, title}, the title as a file has it). Where
 // that doesn't tell, the ids written down for the folder (`recorded`) count too.
+// Of two videos with one title, the file is the one's that is written down.
 FOUNDATION_EXPORT NSSet<NSString *> *YTKACEPlaylistFolderVideoIDs(NSString *folder, NSString *category,
                                                                   NSArray<NSDictionary *> *listing,
                                                                   NSArray<NSString *> *_Nullable recorded);

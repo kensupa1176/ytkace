@@ -27,7 +27,7 @@ NSNotificationName const YTKACEDownloadJobsDidChangeNotification = @"YTKACEDownl
 
 BOOL YTKACEStageIsSeparating(NSString *stage) {
     return [@[YTKACELocalized(@"Separating audio"), YTKACELocalized(@"Waiting for the other song"),
-              YTKACELocalized(@"Getting ready (first time only)")] containsObject:stage ?: @""];
+              YTKACELocalized(@"Getting ready (takes a moment)")] containsObject:stage ?: @""];
 }
 
 BOOL YTKACEStageIsSettled(NSString *stage) {
