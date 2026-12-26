@@ -914,8 +914,9 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     for (NSUInteger index = 0; index < steps.count; index++) {
         UIButton *nudge = [self smallButton:steps[index][0] action:@selector(nudgeTapped:) tag:(NSInteger)index];
         [nudge addTarget:self action:@selector(nudgeDown:) forControlEvents:UIControlEventTouchDown];
-        [nudge addTarget:self action:@selector(nudgeEnded)
-            forControlEvents:UIControlEventTouchUpOutside | UIControlEventTouchCancel | UIControlEventTouchDragExit];
+        [nudge addTarget:self action:@selector(stopNudgeRepeat) forControlEvents:UIControlEventTouchDragExit];
+        [nudge addTarget:self action:@selector(nudgeEnded) forControlEvents:UIControlEventTouchUpOutside];
+        [nudge addTarget:self action:@selector(nudgeCancelled) forControlEvents:UIControlEventTouchCancel];
         [nudges addObject:nudge];
     }
     self.nowButton = [self smallButton:YTKACELocalized(@"Current Position") action:@selector(nowTapped) tag:0];
@@ -989,9 +990,10 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     previewConfiguration.imagePadding = 6.0;
     previewConfiguration.contentInsets = NSDirectionalEdgeInsetsMake(7.0, 8.0, 7.0, 8.0);
     previewConfiguration.titleLineBreakMode = NSLineBreakByTruncatingTail;
+    UIFont *previewFont = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
     previewConfiguration.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *attributes) {
         NSMutableDictionary *result = [attributes mutableCopy];
-        result[NSFontAttributeName] = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
+        result[NSFontAttributeName] = previewFont;
         return result;
     };
     self.previewButton = [UIButton buttonWithConfiguration:previewConfiguration primaryAction:nil];
@@ -1006,10 +1008,23 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     [self.downloadButton addTarget:self action:@selector(downloadTapped) forControlEvents:UIControlEventTouchUpInside];
     UIStackView *actions = [self row:@[self.previewButton, self.downloadButton] spacing:10.0];
     actions.alignment = UIStackViewAlignmentFill;
+    // A third of the row, or what either of its titles takes with the symbol and
+    // the space around them: the one it has changes while it plays.
+    CGFloat title = 0.0;
+    for (NSString *name in @[YTKACELocalized(@"Preview"), YTKACELocalized(@"Stop")]) {
+        const CGFloat width = [name sizeWithAttributes:@{NSFontAttributeName: previewFont}].width;
+        title = MAX(title, width);
+    }
+    NSLayoutConstraint *previewMost = [self.previewButton.widthAnchor
+        constraintLessThanOrEqualToAnchor:actions.widthAnchor multiplier:0.45];
+    previewMost.priority = UILayoutPriorityRequired - 1;
+    NSLayoutConstraint *previewLeast = [self.previewButton.widthAnchor
+        constraintGreaterThanOrEqualToConstant:ceil(title) + 46.0];
+    previewLeast.priority = UILayoutPriorityRequired - 2;
     NSLayoutConstraint *previewWidth = [self.previewButton.widthAnchor constraintEqualToAnchor:actions.widthAnchor
                                                                                     multiplier:0.34];
-    previewWidth.priority = UILayoutPriorityRequired - 1;
-    previewWidth.active = YES;
+    previewWidth.priority = UILayoutPriorityRequired - 3;
+    [NSLayoutConstraint activateConstraints:@[previewMost, previewLeast, previewWidth]];
 
     self.kindControl = [[UISegmentedControl alloc] initWithItems:@[YTKACELocalized(@"Video"),
                                                                    YTKACELocalized(@"Audio"),
@@ -1285,6 +1300,7 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
         // that is held stays until it's let go.
         if (self.timeline.dragging != 4) self.timeline.position = -1.0;
         self.running = NO;
+        self.target = -1.0;
         if (!self.previewing) return;
         self.previewing = NO;
         [self refresh];
@@ -1304,7 +1320,7 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
         limit = self.duration - YTKACEClipEndMargin - 0.3 * (MAX(rate, 1.0) - 1.0);
     }
     const NSInteger dragging = self.timeline.dragging;
-    if (dragging >= 0 && dragging != 3 && !self.timeline.tapping) {
+    if (dragging >= 0 && dragging != 3 && !self.timeline.tapping && !self.previewing) {
         // The picture is a handle's by then, and the playhead goes with it.
         if (dragging != 4) self.timeline.position = now;
         return;
@@ -1320,8 +1336,9 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     self.timeline.position = now;
     if (!self.running) return;
     // Whoever started it, it stops where the range does, so that this is heard.
-    // From beyond that it goes on.
-    const NSTimeInterval end = last < self.end - 0.05 ? MIN(self.end, limit) : limit;
+    // From beyond that it goes on, and so it does from where it was stopped, which
+    // may be a little early.
+    const NSTimeInterval end = last < self.end - MIN(0.05, 0.1 * rate) ? MIN(self.end, limit) : limit;
     const NSTimeInterval left = (end - now) / rate;
     if (left <= 0.0) {
         [self stopPlaying];
@@ -1504,7 +1521,8 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
 
 // As far as the end of the range, or on past it when it starts from there.
 - (void)playFrom:(NSTimeInterval)time {
-    if (self.seek == nil || self.playback == nil || self.currentTime == nil) return;
+    // Nor once the sheet is going: nothing would stop it any more.
+    if (self.seek == nil || self.playback == nil || self.currentTime == nil || self.timer == nil) return;
     const NSTimeInterval origin = self.currentTime();
     if (!isfinite(origin)) return;
     self.stops++;
@@ -1521,7 +1539,7 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
 // The picture at a handle that is being moved, with the video standing still.
 - (void)showHandle:(NSInteger)handle {
     if (self.seek == nil) return;
-    if (!self.held) {
+    if (!self.held || self.previewing) {
         self.held = YES;
         [self stopPlaying];
     }
@@ -1586,7 +1604,7 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
         [self refresh];
         [self.timeline reveal:self.activeHandle == 1 ? self.end : self.start];
         // While it plays it's left to, for Current Position to set this one.
-        if (!self.running && self.target < 0.0) [self hearHandle:self.activeHandle];
+        if (!self.running && !self.previewing) [self hearHandle:self.activeHandle];
         return;
     }
     // A second tap types the time.
@@ -1659,11 +1677,18 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     [self hearHandle:self.activeHandle];
 }
 
+// Let go beside the button.
 - (void)nudgeEnded {
+    const BOOL repeated = self.repeated;
     [self stopNudgeRepeat];
-    // `repeated` stays until the next press, so coming back onto the button
-    // and letting go there doesn't move the handle once more.
-    if (self.repeated) [self hearHandle:self.activeHandle];
+    self.repeated = NO;
+    if (repeated) [self hearHandle:self.activeHandle];
+}
+
+- (void)nudgeCancelled {
+    [self stopNudgeRepeat];
+    self.repeated = NO;
+    self.held = NO;
 }
 
 - (void)zoomTapped {
@@ -1685,7 +1710,7 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     } else {
         // It ends here, and so does what's heard.
         [self setStart:self.start end:now moving:1];
-        if (self.running || self.previewing) [self stopPlaying];
+        [self stopPlaying];
     }
     [[UISelectionFeedbackGenerator new] selectionChanged];
 }

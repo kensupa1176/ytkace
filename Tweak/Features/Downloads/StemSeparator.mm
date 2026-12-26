@@ -817,7 +817,9 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
         const double share = (double)emit / (double)expected / YTKACEStemNetwork::Steps;
         int step = 0;
         const bool through = network.run(work.spectrum, parts, [&]() -> bool {
-            tell(MIN(before + share * (double)++step, 0.99));
+            // Not inside MIN, which may work its argument out twice.
+            step++;
+            tell(MIN(before + share * step, 0.99));
             return !YTKACEStemWaitForApp(cancelled);
         });
         if (!through) {
