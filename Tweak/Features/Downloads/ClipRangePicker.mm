@@ -68,8 +68,14 @@ static NSTimeInterval YTKACEClipRound(NSTimeInterval value) {
 static const CGFloat YTKACEClipBarHeight = 44.0;
 static const CGFloat YTKACEClipOverviewHeight = 6.0;
 static const CGFloat YTKACEClipKnobSize = 16.0;
-// How far a finger goes before a touch inside the range isn't a tap any more.
+// How far along the bar a finger goes before a touch isn't a tap any more, and
+// how far across it still is one.
 static const CGFloat YTKACEClipTapSlack = 5.0;
+static const CGFloat YTKACEClipTapDrift = 10.0;
+// One that goes across the bar this soon was meant for the sheet.
+static const NSTimeInterval YTKACEClipSwipeTime = 0.25;
+// How much is heard of the range before its end when that is set.
+static const NSTimeInterval YTKACEClipTail = 3.0;
 // Videos up to this long are fine-grained enough on the whole bar.
 static const NSTimeInterval YTKACEClipZoomableDuration = 30.0;
 
@@ -90,8 +96,13 @@ static const NSTimeInterval YTKACEClipZoomableDuration = 30.0;
 @property(nonatomic, strong) UIView *endHandle;
 @property(nonatomic, strong) UIView *playhead;
 @property(nonatomic, strong) UIView *knob;
-@property(nonatomic, assign) CGFloat touchX;
+@property(nonatomic, assign) CGPoint touchPoint;
+@property(nonatomic, assign) NSTimeInterval touchedAt;
+// It may still be a tap, which brings the playhead to the finger. Nothing moves
+// until that is settled.
 @property(nonatomic, assign) BOOL tapping;
+// The playhead is away from the finger, and comes to it once that moves.
+@property(nonatomic, assign) BOOL fetching;
 @property(nonatomic, strong) UIView *overview;
 @property(nonatomic, strong) UIView *overviewSelection;
 @property(nonatomic, strong) UIView *overviewWindow;
@@ -429,11 +440,12 @@ static UIView *YTKACEClipPlainView(void) {
     [self setNeedsLayout];
 }
 
-- (void)tell:(BOOL)finished {
+// Something held was moved, or for the playhead taken hold of.
+- (void)tell:(YTKACEClipScrub)phase {
     if (self.dragging == 4) {
-        if (self.scrubbed != nil) self.scrubbed(self.position, finished);
+        if (self.scrubbed != nil) self.scrubbed(self.position, phase);
     } else if (self.changed != nil) {
-        self.changed([self reportedHandle], finished);
+        self.changed([self reportedHandle], NO);
     }
 }
 
@@ -478,7 +490,8 @@ static UIView *YTKACEClipPlainView(void) {
     self.lastPoint = point;
     self.fineScale = 1.0;
     self.snapped = nil;
-    self.touchX = point.x;
+    self.touchPoint = point;
+    self.touchedAt = touch.timestamp;
     self.tapping = NO;
     [self.feedback prepare];
     if ([self zoomed] && point.y < [self barTop] - 2.0) {
@@ -492,11 +505,15 @@ static UIView *YTKACEClipPlainView(void) {
     CGFloat toEnd = fabs(point.x - (endX + YTKACEClipHandleWidth * 0.5));
     if ([self takesPlayheadAt:point handle:MIN(toStart, toEnd)]) {
         self.dragging = 4;
-        const BOOL near = [self showsTime:self.position] &&
-            fabs(point.x - [self xForTime:self.position]) <= 22.0;
-        self.dragTime = near ? self.position : [self timeForX:point.x];
+        const CGFloat off = [self showsTime:self.position]
+            ? fabs(point.x - [self xForTime:self.position]) : INFINITY;
+        const BOOL beneath = point.y > [self barTop] + [self barHeight];
+        // Right beside it, it's taken from where it is.
+        self.fetching = off > 22.0;
+        self.tapping = off > (beneath ? 12.0 : 6.0);
+        self.dragTime = self.position;
         [self applyDragTime];
-        [self tell:NO];
+        if (!self.tapping) [self tell:YTKACEClipScrubBegan];
         return YES;
     }
     // A grabbed handle keeps its place until the finger moves, then follows
@@ -528,9 +545,8 @@ static UIView *YTKACEClipPlainView(void) {
         [self applyDragTime];
     }
     [self setNeedsLayout];
-    // Inside the range it may still be a tap, which brings the playhead.
     self.tapping = self.dragging == 2 && self.scrubbed != nil && self.position >= 0.0;
-    if (!self.tapping) [self tell:NO];
+    if (!self.tapping) [self tell:YTKACEClipScrubMoved];
     return YES;
 }
 
@@ -544,8 +560,25 @@ static UIView *YTKACEClipPlainView(void) {
         return YES;
     }
     if (self.dragging < 0) return NO;
-    if (self.tapping && fabs(point.x - self.touchX) < YTKACEClipTapSlack) return YES;
-    self.tapping = NO;
+    if (self.tapping) {
+        const CGFloat along = fabs(point.x - self.touchPoint.x);
+        const CGFloat across = fabs(point.y - self.touchPoint.y);
+        if (across >= YTKACEClipTapDrift && across > along &&
+            touch.timestamp - self.touchedAt < YTKACEClipSwipeTime) {
+            self.dragging = -1;
+            [self finishTracking:YES];
+            return NO;
+        }
+        if (along < YTKACEClipTapSlack) return YES;
+        self.tapping = NO;
+        if (self.dragging == 4) {
+            if (self.fetching) {
+                self.dragTime = [self timeForX:point.x - moved];
+                [self applyDragTime];
+            }
+            [self tell:YTKACEClipScrubBegan];
+        }
+    }
     CGFloat scale = [self fineScaleForY:point.y];
     if (scale != self.fineScale) {
         // Slowing down while the bar scrolls stops the scroll: the handle is
@@ -560,11 +593,11 @@ static UIView *YTKACEClipPlainView(void) {
     self.dragTime += (NSTimeInterval)(moved * scale) * [self windowLength] / [self trackWidth];
     [self applyDragTime];
     [self updateAutoPan];
-    [self tell:NO];
+    [self tell:YTKACEClipScrubMoved];
     return YES;
 }
 
-- (void)finishTracking {
+- (void)finishTracking:(BOOL)cancelled {
     [self stopAutoPan];
     self.tapping = NO;
     const BOOL scrubbing = self.dragging == 4;
@@ -576,25 +609,33 @@ static UIView *YTKACEClipPlainView(void) {
     self.dragging = -1;
     self.fineScale = 1.0;
     [self setNeedsLayout];
-    if (scrubbing && self.scrubbed != nil) self.scrubbed(self.position, YES);
-    if (self.changed != nil && handle >= 0) self.changed(handle, YES);
+    if (scrubbing && self.scrubbed != nil) {
+        self.scrubbed(self.position, cancelled ? YTKACEClipScrubCancelled : YTKACEClipScrubEnded);
+    }
+    if (self.changed != nil && handle >= 0) self.changed(handle, !cancelled || self.scrubbed == nil);
 }
 
 - (void)endTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
     (void)event;
     if (self.tapping) {
-        self.dragging = 4;
-        self.dragTime = [self timeForX:touch != nil ? [touch locationInView:self].x : self.touchX];
-        [self applyDragTime];
+        const CGPoint point = touch != nil ? [touch locationInView:self] : self.touchPoint;
+        if (fabs(point.y - self.touchPoint.y) < YTKACEClipTapDrift) {
+            self.dragging = 4;
+            self.dragTime = [self timeForX:point.x];
+            [self applyDragTime];
+        } else {
+            // Up or down it was meant for the sheet.
+            self.dragging = -1;
+        }
     }
-    [self finishTracking];
+    [self finishTracking:NO];
 }
 
 - (void)cancelTrackingWithEvent:(UIEvent *)event {
     (void)event;
     // Not moved yet, so there is nothing to tell.
     if (self.tapping) self.dragging = -1;
-    [self finishTracking];
+    [self finishTracking:YES];
 }
 
 #pragma mark Scrolling while dragging
@@ -652,7 +693,7 @@ static UIView *YTKACEClipPlainView(void) {
     self.dragTime += shifted;
     [self applyDragTime];
     [self changedWindow];
-    [self tell:NO];
+    [self tell:YTKACEClipScrubMoved];
 }
 
 @end
@@ -708,13 +749,16 @@ static UIView *YTKACEClipPlainView(void) {
 @property(nonatomic, copy) NSString *detentBeforeTyping;
 @property(nonatomic, strong) NSTimer *timer;
 @property(nonatomic, assign) BOOL previewing;
-@property(nonatomic, assign) BOOL previewReachedRange;
-@property(nonatomic, assign) CFTimeInterval previewStartedAt;
-// Played from where the playhead was put, and not just to the range's end.
-@property(nonatomic, assign) BOOL previewsOn;
-// Where the playhead was put, until the player is seen there; below zero then.
-@property(nonatomic, assign) NSTimeInterval scrubTarget;
-@property(nonatomic, assign) CFTimeInterval scrubbedAt;
+@property(nonatomic, assign) CFTimeInterval playedAt;
+// Where it plays from, until the player is seen there; below zero then. For a
+// moment after a seek it still reports the time it had, which is the origin.
+@property(nonatomic, assign) NSTimeInterval target;
+@property(nonatomic, assign) NSTimeInterval origin;
+// The player was seen going on by itself, whoever started it.
+@property(nonatomic, assign) BOOL running;
+// It was stopped for a handle that is being moved.
+@property(nonatomic, assign) BOOL held;
+@property(nonatomic, assign) NSUInteger stops;
 @property(nonatomic, assign) CFTimeInterval lastSeek;
 @property(nonatomic, assign) NSTimeInterval lastTime;
 @end
@@ -738,7 +782,7 @@ static UIView *YTKACEClipPlainView(void) {
     }
     if (_end < _start + YTKACEClipMinimumLength) _end = _start + YTKACEClipMinimumLength;
     _handler = [handler copy];
-    _scrubTarget = -1.0;
+    _target = -1.0;
     return self;
 }
 
@@ -849,8 +893,8 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
         [weakSelf refreshScale];
     };
     if ([self live]) {
-        self.timeline.scrubbed = ^(NSTimeInterval time, BOOL finished) {
-            [weakSelf scrubbedTo:time finished:finished];
+        self.timeline.scrubbed = ^(NSTimeInterval time, YTKACEClipScrub phase) {
+            [weakSelf scrubbedTo:time phase:phase];
         };
     }
     // Room above the bar for the overview shown when zoomed in, and under it for
@@ -1227,6 +1271,7 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     [self stopNudgeRepeat];
     if (self.previewing && self.playback != nil) self.playback(NO);
     self.previewing = NO;
+    self.stops++;
     [self refresh];
 }
 
@@ -1236,8 +1281,10 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     const BOOL here = isfinite(now);
     if (self.previewButton.enabled != here) self.previewButton.enabled = self.nowButton.enabled = here;
     if (!here) {
-        // The player has gone on to another video, or an ad is on.
-        self.timeline.position = -1.0;
+        // The player has gone on to another video, or an ad is on. A playhead
+        // that is held stays until it's let go.
+        if (self.timeline.dragging != 4) self.timeline.position = -1.0;
+        self.running = NO;
         if (!self.previewing) return;
         self.previewing = NO;
         [self refresh];
@@ -1245,33 +1292,46 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     }
     // The sheet's height follows what's chosen in it, and a finger.
     if (self.fitPlayer != nil) self.fitPlayer([self.view convertPoint:CGPointZero toView:nil].y);
-    // The player reports the old time for a moment after a seek.
-    if (self.scrubTarget >= 0.0 && (fabs(now - self.scrubTarget) < 0.5 ||
-            CACurrentMediaTime() - self.scrubbedAt > 1.5)) self.scrubTarget = -1.0;
-    if (self.timeline.dragging != 4 && self.scrubTarget < 0.0) self.timeline.position = now;
-    const BOOL moved = now > self.lastTime;
+    const NSTimeInterval last = self.lastTime;
     self.lastTime = now;
+    // A leap is a seek, unless it's played from here and only this was late.
+    self.running = now > last && (self.previewing || now - last < 1.0);
     // It isn't played to its very end, where the next video would take over; and
     // this only looks ten times a second.
     NSTimeInterval limit = INFINITY;
+    const double rate = MAX(YTKACECurrentPlaybackRate(), 0.1);
     if (self.duration > 0.0 && !self.stillGoing && YTKACEClipRangeSheetHoldsVideo()) {
-        limit = self.duration - YTKACEClipEndMargin - 0.3 * (MAX(YTKACECurrentPlaybackRate(), 1.0) - 1.0);
+        limit = self.duration - YTKACEClipEndMargin - 0.3 * (MAX(rate, 1.0) - 1.0);
     }
-    if (!self.previewing) {
-        if (moved && now > limit && self.playback != nil) self.playback(NO);
+    const NSInteger dragging = self.timeline.dragging;
+    if (dragging >= 0 && dragging != 3 && !self.timeline.tapping) {
+        // The picture is a handle's by then, and the playhead goes with it.
+        if (dragging != 4) self.timeline.position = now;
         return;
     }
-    // YouTube's player reports the old time for a moment after a seek
-    // (the end handle's), so the end only counts once the player is seen
-    // inside the range, or after a moment for very short ranges.
-    const NSTimeInterval end = self.previewsOn ? limit : MIN(self.end, limit);
-    if (now < end - 0.3) self.previewReachedRange = YES;
-    BOOL settled = self.previewReachedRange || CACurrentMediaTime() - self.previewStartedAt > 1.0;
-    const BOOL atEnd = isfinite(limit) && now > self.duration - YTKACEClipEndMargin + 0.2;
-    if ((settled && now >= end - 0.05) || atEnd) {
-        self.previewing = NO;
-        if (self.playback != nil) self.playback(NO);
-        [self refresh];
+    if (self.target >= 0.0) {
+        const BOOL there = fabs(now - self.target) <= fabs(now - self.origin) ||
+            fabs(self.origin - self.target) < 0.3;
+        if (!there && CACurrentMediaTime() - self.playedAt < 8.0) return;
+        self.target = -1.0;
+        self.timeline.position = now;
+        return;
+    }
+    self.timeline.position = now;
+    if (!self.running) return;
+    // Whoever started it, it stops where the range does, so that this is heard.
+    // From beyond that it goes on.
+    const NSTimeInterval end = last < self.end - 0.05 ? MIN(self.end, limit) : limit;
+    const NSTimeInterval left = (end - now) / rate;
+    if (left <= 0.0) {
+        [self stopPlaying];
+    } else if (left < 0.12) {
+        const NSUInteger stops = ++self.stops;
+        __weak YTKACEClipRangeController *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(left * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (weakSelf.stops == stops) [weakSelf stopPlaying];
+        });
     }
 }
 
@@ -1388,7 +1448,8 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     configuration.image = [UIImage systemImageNamed:zoomed ? @"minus.magnifyingglass" : @"plus.magnifyingglass"];
     self.zoomButton.configuration = configuration;
     NSInteger dragging = self.timeline.dragging;
-    BOOL holding = dragging >= 0 && dragging != 3;
+    // A touch that may still be a tap holds nothing yet.
+    BOOL holding = dragging >= 0 && dragging != 3 && !self.timeline.tapping;
     self.zoomButton.hidden = holding || ![self.timeline canZoom];
     self.hintLabel.hidden = !holding;
     if (!holding) return;
@@ -1424,52 +1485,79 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     [self.timeline reveal:handle == 1 ? end : start];
 }
 
-- (void)seekPlayer:(NSTimeInterval)time {
+// Answers where it went: never to the very end.
+- (NSTimeInterval)seekPlayer:(NSTimeInterval)time {
     if (self.duration > 0.0) time = MIN(time, MAX(self.duration - YTKACEClipEndMargin, 0.0));
     self.seek(time);
+    return time;
 }
 
-- (void)seekToHandle:(NSInteger)handle force:(BOOL)force {
+- (void)stopPlaying {
+    self.stops++;
+    self.target = -1.0;
+    self.running = NO;
+    if (self.playback != nil) self.playback(NO);
+    if (!self.previewing) return;
+    self.previewing = NO;
+    [self refresh];
+}
+
+// As far as the end of the range, or on past it when it starts from there.
+- (void)playFrom:(NSTimeInterval)time {
+    if (self.seek == nil || self.playback == nil || self.currentTime == nil) return;
+    const NSTimeInterval origin = self.currentTime();
+    if (!isfinite(origin)) return;
+    self.stops++;
+    self.origin = origin;
+    self.target = [self seekPlayer:time];
+    self.playedAt = CACurrentMediaTime();
+    self.lastSeek = self.playedAt;
+    self.previewing = YES;
+    self.timeline.position = self.target;
+    self.playback(YES);
+    [self refresh];
+}
+
+// The picture at a handle that is being moved, with the video standing still.
+- (void)showHandle:(NSInteger)handle {
     if (self.seek == nil) return;
-    self.scrubTarget = -1.0;
-    if (self.previewing) {
-        self.previewing = NO;
-        if (self.playback != nil) self.playback(NO);
-        [self refresh];
+    if (!self.held) {
+        self.held = YES;
+        [self stopPlaying];
     }
-    CFTimeInterval now = CACurrentMediaTime();
-    if (!force && now - self.lastSeek < 0.12) return;
+    const CFTimeInterval now = CACurrentMediaTime();
+    if (now - self.lastSeek < 0.12) return;
     self.lastSeek = now;
     [self seekPlayer:handle == 1 ? self.end : self.start];
 }
 
-// Let go, the playhead plays from there: what's heard is what it was moved for.
-- (void)scrubbedTo:(NSTimeInterval)time finished:(BOOL)finished {
+// Once it's set, what the range starts with is heard, or what it ends with.
+- (void)hearHandle:(NSInteger)handle {
+    self.held = NO;
+    [self playFrom:handle == 1 ? MAX(self.start, self.end - YTKACEClipTail) : self.start];
+}
+
+// The video stands still while the playhead is held. Let go, it plays from there:
+// what's heard is what it was moved for.
+- (void)scrubbedTo:(NSTimeInterval)time phase:(YTKACEClipScrub)phase {
     if (self.seek == nil) return;
-    const CFTimeInterval now = CACurrentMediaTime();
-    if (!finished) {
-        self.scrubTarget = -1.0;
-        if (self.previewing) {
-            self.previewing = NO;
-            if (self.playback != nil) self.playback(NO);
-            [self refresh];
-        }
+    if (phase == YTKACEClipScrubBegan || phase == YTKACEClipScrubMoved) {
+        if (phase == YTKACEClipScrubBegan || self.previewing) [self stopPlaying];
         [self refreshScale];
+        const CFTimeInterval now = CACurrentMediaTime();
         if (now - self.lastSeek < 0.12) return;
         self.lastSeek = now;
         [self seekPlayer:time];
         return;
     }
-    self.lastSeek = now;
-    self.scrubTarget = time;
-    self.scrubbedAt = now;
-    self.previewing = YES;
-    self.previewsOn = YES;
-    self.previewReachedRange = NO;
-    self.previewStartedAt = now;
-    [self seekPlayer:time];
-    if (self.playback != nil) self.playback(YES);
-    [self refresh];
+    const BOOL here = self.currentTime != nil && isfinite(self.currentTime());
+    if (phase == YTKACEClipScrubCancelled || self.timer == nil || !here) {
+        self.target = -1.0;
+        self.previewing = NO;
+        [self refresh];
+        return;
+    }
+    [self playFrom:time];
 }
 
 - (void)timelineChangedHandle:(NSInteger)handle finished:(BOOL)finished {
@@ -1477,7 +1565,13 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     self.start = self.timeline.start;
     self.end = self.timeline.end;
     [self refresh];
-    [self seekToHandle:handle force:finished];
+    if (finished) {
+        [self hearHandle:handle];
+    } else {
+        [self showHandle:handle];
+        // Taken out of the finger's hold, it stays quiet.
+        if (self.timeline.dragging < 0) self.held = NO;
+    }
 }
 
 #pragma mark Actions
@@ -1491,7 +1585,8 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
         self.activeHandle = button.tag;
         [self refresh];
         [self.timeline reveal:self.activeHandle == 1 ? self.end : self.start];
-        [self seekToHandle:self.activeHandle force:YES];
+        // While it plays it's left to, for Current Position to set this one.
+        if (!self.running && self.target < 0.0) [self hearHandle:self.activeHandle];
         return;
     }
     // A second tap types the time.
@@ -1517,7 +1612,7 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
         if (strongSelf == nil || value < 0.0) return;
         if (handle == 0) [strongSelf setStart:value end:strongSelf.end moving:0];
         else [strongSelf setStart:strongSelf.start end:value moving:1];
-        [strongSelf seekToHandle:handle force:YES];
+        [strongSelf hearHandle:handle];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
@@ -1548,7 +1643,7 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     if (CACurrentMediaTime() - self.repeatBegan < 0.45) return;
     self.repeated = YES;
     [self nudgeBy:self.repeatStep];
-    [self seekToHandle:self.activeHandle force:NO];
+    [self showHandle:self.activeHandle];
 }
 
 - (void)stopNudgeRepeat {
@@ -1561,14 +1656,14 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     [self stopNudgeRepeat];
     self.repeated = NO;
     if (!repeated) [self nudgeBy:button.tag];
-    [self seekToHandle:self.activeHandle force:YES];
+    [self hearHandle:self.activeHandle];
 }
 
 - (void)nudgeEnded {
     [self stopNudgeRepeat];
     // `repeated` stays until the next press, so coming back onto the button
     // and letting go there doesn't move the handle once more.
-    if (self.repeated) [self seekToHandle:self.activeHandle force:YES];
+    if (self.repeated) [self hearHandle:self.activeHandle];
 }
 
 - (void)zoomTapped {
@@ -1584,9 +1679,14 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     if (self.currentTime == nil) return;
     NSTimeInterval now = self.currentTime();
     if (!isfinite(now)) return;
-    if (self.scrubTarget >= 0.0) now = self.scrubTarget;
-    if (self.activeHandle == 0) [self setStart:now end:self.end moving:0];
-    else [self setStart:self.start end:now moving:1];
+    if (self.target >= 0.0) now = self.target;
+    if (self.activeHandle == 0) {
+        [self setStart:now end:self.end moving:0];
+    } else {
+        // It ends here, and so does what's heard.
+        [self setStart:self.start end:now moving:1];
+        if (self.running || self.previewing) [self stopPlaying];
+    }
     [[UISelectionFeedbackGenerator new] selectionChanged];
 }
 
@@ -1599,7 +1699,7 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     self.activeHandle = handle;
     [self refresh];
     [self.timeline reveal:handle == 1 ? self.end : self.start];
-    [self seekToHandle:handle force:YES];
+    [self hearHandle:handle];
 }
 
 - (void)chapterTapped:(UIButton *)button {
@@ -1611,7 +1711,7 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
         ? [self.chapters[(NSUInteger)button.tag + 1][@"start"] doubleValue] : [self maximumTime];
     self.activeHandle = 0;
     [self setStart:start end:end moving:0];
-    [self seekToHandle:0 force:YES];
+    [self hearHandle:0];
 }
 
 - (void)kindChanged {
@@ -1679,20 +1779,8 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
 }
 
 - (void)previewTapped {
-    if (self.seek == nil || self.playback == nil) return;
-    if (self.previewing) {
-        self.previewing = NO;
-        self.playback(NO);
-    } else {
-        self.previewing = YES;
-        self.previewsOn = NO;
-        self.scrubTarget = -1.0;
-        self.previewReachedRange = NO;
-        self.previewStartedAt = CACurrentMediaTime();
-        [self seekPlayer:self.start];
-        self.playback(YES);
-    }
-    [self refresh];
+    if (self.previewing) [self stopPlaying];
+    else [self playFrom:self.start];
 }
 
 - (void)downloadTapped {

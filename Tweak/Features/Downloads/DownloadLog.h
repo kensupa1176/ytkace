@@ -10,6 +10,12 @@ FOUNDATION_EXPORT void YTKACESetDebugLogsEnabled(BOOL enabled);
 FOUNDATION_EXPORT void YTKACEDebugLogWrite(NSString *identifier,
                                            NSString *format, ...)
     NS_FORMAT_FUNCTION(2, 3);
+// Once, as the app starts. The end of what was there stays, under a line that
+// says what this is and what it runs on: when iOS stops the app, the last thing
+// it did is only there.
+FOUNDATION_EXPORT void YTKACEOpenDownloadLog(NSString *version);
+// Lines are written half a second late; this waits until they are.
+FOUNDATION_EXPORT void YTKACEFlushDownloadLog(void);
 FOUNDATION_EXPORT NSString *YTKACEDownloadLogContents(void);
 FOUNDATION_EXPORT void YTKACEClearDownloadLog(void);
 

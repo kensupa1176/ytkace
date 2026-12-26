@@ -2,12 +2,12 @@
 
 #import "DownloadLog.h"
 #import "StemModel.h"
+#import "StemNetwork.h"
 #import "../../Runtime/Localization.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <Accelerate/Accelerate.h>
 #import <AudioToolbox/AudioToolbox.h>
-#import <CoreML/CoreML.h>
 #import <UIKit/UIKit.h>
 #import <mach/mach.h>
 #import <mach/task_info.h>
@@ -18,39 +18,33 @@
 #import <stdlib.h>
 #import <string.h>
 
-// The model (SCNet, converted to Core ML) is only the learned core: the
-// spectrogram it eats and the sixteen planes it hands back are made out here.
-// Every number below is part of the contract it was traced with, so a change to
-// any of them doesn't fail loudly - it quietly ruins the sound or shuffles the
-// parts. The FFTs along the time axis inside the network were replaced by
-// constant matrices, which is why the segment length cannot be moved at all.
+// The network is only the learned core: the spectrogram it eats and the one it
+// hands back are made out here. Every number below is part of what it was trained
+// with, so a change to any of them doesn't fail loudly - it quietly ruins the
+// sound or shuffles the parts.
 static const size_t YTKACEStemFFT = 4096;
 static const size_t YTKACEStemHop = 1024;
-// n_fft/2 + 1 bins: this model keeps the Nyquist bin, where the one before it
-// dropped it.
+// n_fft/2 + 1 bins, the Nyquist bin with them.
 static const size_t YTKACEStemBins = YTKACEStemFFT / 2 + 1;
 static const size_t YTKACEStemPad = YTKACEStemFFT / 2;
-static const size_t YTKACEStemFrames = 476;
-static const size_t YTKACEStemPlanes = 4;   // L_re, L_im, R_re, R_im
-static const size_t YTKACEStemPartCount = 4;
-static const size_t YTKACEStemOutPlanes = YTKACEStemPartCount * YTKACEStemPlanes;
+static const size_t YTKACEStemFrames = YTKACEStemNetwork::Frames;
+static const size_t YTKACEStemPlanes = YTKACEStemNetwork::Planes;
+// From one bin to the next in the network's [bin][plane][frame].
+static const size_t YTKACEStemBinStep = YTKACEStemPlanes * YTKACEStemFrames;
+static_assert(YTKACEStemBins == YTKACEStemNetwork::Bins && YTKACEStemPlanes == 4,
+              "the spectra are written for this network");
 static const double YTKACEStemRate = 44100.0;
 
-// The parts the model gives back, in the order it gives them.
+// The parts the network finds, in the order it has them.
 static const size_t YTKACEStemPartDrums = 0;
 static const size_t YTKACEStemPartBass = 1;
 static const size_t YTKACEStemPartOther = 2;
 static const size_t YTKACEStemPartVocals = 3;
 
-// The names the conversion gave the two features: spec (1, 4, 2049, 476) in,
-// stems (1, 16, 2049, 476) out.
-static NSString *const YTKACEStemInputName = @"spec";
-static NSString *const YTKACEStemOutputName = @"stems";
-
 // A chunk is hop * (frames - 1) samples, not hop * frames: with the centred
 // padding a run of L samples gives L/hop + 1 frames, so 486400 is what comes to
-// the 476 frames the model's shape asks for. 487424 would give 477. That is
-// 11.03 seconds, the "eleven second segment" the model was trained on.
+// the 476 frames the network asks for. 487424 would give 477. That is
+// 11.03 seconds, the "eleven second segment" it was trained on.
 static const size_t YTKACEStemChunk = YTKACEStemHop * (YTKACEStemFrames - 1);
 // Chunks are laid over each other by a quarter and crossfaded, so each one
 // moves on by the other three quarters.
@@ -76,7 +70,7 @@ static_assert(YTKACEStemPad < YTKACEStemChunk, "one mirror has to fill the paddi
 // comes out at twice the mathematical transform. Both go on the bins at once.
 // Checked against an unwindowed, centred, normalised reference: exact.
 static const float YTKACEStemForwardScale = 0.5f / 64.0f;
-// The rebuild undoes that: the model answers in those same normalised units, so
+// The rebuild undoes that: the network answers in those same normalised units, so
 // the bins want sqrt(n_fft) back, and vDSP's inverse leaves the 1/n_fft of the
 // mathematical transform to the caller - sqrt(n)/n is 1/sqrt(n). The division
 // by the summed window, which is flat at n_fft/hop for a rectangular one, is
@@ -84,33 +78,24 @@ static const float YTKACEStemForwardScale = 0.5f / 64.0f;
 static const float YTKACEStemInverseScale =
     (1.0f / 64.0f) / (float)(YTKACEStemFFT / YTKACEStemHop);
 
-// No real part of a song is this quiet for eleven seconds, so a rebuild this
-// small out of a chunk that had sound in it is the hardware's doing, not the
-// music's.
+// No real part of a song is this quiet for eleven seconds. One such chunk may be
+// a rest; a whole song of them is no result.
 static const float YTKACEStemSilent = 1.0e-7f;
 static const float YTKACEStemAudible = 1.0e-4f;
-// The four parts add back up to the mix, nearly: over music they leave out a
-// few thousandths of its energy, and a twentieth or more once a number inside
-// the network has gone wrong. Only a chunk this loud can tell; noise and single
-// clicks leave out more by nature.
-static const float YTKACEStemLoud = 0.05f;
-static const double YTKACEStemMostLeftOut = 0.01;
 
 // What has to be left of the memory iOS gives the app, or it is stopped without
-// a word. The weights, what the network works in and the arrays around it come
-// to about 300 MB at the least, and YouTube needs some over. Both are guesses
-// until a device's log says better.
-static const size_t YTKACEStemRoomToStart = (size_t)500 << 20;
-static const size_t YTKACEStemRoomToGoOn = (size_t)120 << 20;
-// On the GPU it came to 1.2 GB in the simulator, on the CPU to next to nothing.
-// Slower is better than YouTube being stopped.
-static const size_t YTKACEStemRoomForGPU = (size_t)1400 << 20;
+// a word: before anything is done, before the network takes its 125 MB, and
+// before each chunk, which takes no more. The rest is for YouTube, which goes on
+// playing.
+static const size_t YTKACEStemRoomToStart = (size_t)320 << 20;
+static const size_t YTKACEStemRoomToOpen = (size_t)220 << 20;
+static const size_t YTKACEStemRoomToGoOn = (size_t)80 << 20;
 
 // Frames read from the file and handed to the writer at a time.
 static const AVAudioFrameCount YTKACEStemReadChunk = 16384;
 static const size_t YTKACEStemWriteChunk = 32768;
 
-// One at a time. The buffers and the model are large and this runs inside
+// One at a time. The buffers and the network are large and this runs inside
 // YouTube's own process, where a second run is what gets the whole app stopped.
 static std::atomic<bool> YTKACEStemBusy(false);
 
@@ -140,49 +125,65 @@ NSString *YTKACEStemKindSuffix(YTKACEStemKind kind) {
     return [NSString stringWithFormat:@" [%@]", name];
 }
 
-// Which of the model's four parts make up `kind`, and how many. Backing is
-// added up out of the other three rather than taken off the mix: see
-// YTKACEStemSynthesise.
-static size_t YTKACEStemPartsForKind(YTKACEStemKind kind, size_t *parts) {
-    switch (kind) {
-        case YTKACEStemDrums:
-            parts[0] = YTKACEStemPartDrums;
-            return 1;
-        case YTKACEStemBass:
-            parts[0] = YTKACEStemPartBass;
-            return 1;
-        case YTKACEStemOther:
-            parts[0] = YTKACEStemPartOther;
-            return 1;
-        case YTKACEStemVocals:
-            parts[0] = YTKACEStemPartVocals;
-            return 1;
-        case YTKACEStemBacking:
-            parts[0] = YTKACEStemPartDrums;
-            parts[1] = YTKACEStemPartBass;
-            parts[2] = YTKACEStemPartOther;
-            return 3;
-    }
-    return 0;
+// Which of the network's four parts make up `kind`. Backing is the three that
+// aren't the voice, added up: taking the voice off the mix instead would leave
+// what the four together miss of it in the backing track, as a ghost of the
+// voice.
+static void YTKACEStemPartsForKind(YTKACEStemKind kind, bool (&parts)[YTKACEStemNetwork::Parts]) {
+    parts[YTKACEStemPartDrums] = kind == YTKACEStemBacking || kind == YTKACEStemDrums;
+    parts[YTKACEStemPartBass] = kind == YTKACEStemBacking || kind == YTKACEStemBass;
+    parts[YTKACEStemPartOther] = kind == YTKACEStemBacking || kind == YTKACEStemOther;
+    parts[YTKACEStemPartVocals] = kind == YTKACEStemVocals;
 }
 
 #pragma mark - Memory
 
-// What iOS counts this process as using. It is the number jetsam watches, and
-// the one worth knowing after a separation, because this is YouTube's process.
-static unsigned long long YTKACEStemFootprint(void) {
+// What iOS counts this process as using, and the most that was so far. It is the
+// number the app is stopped over, because this is YouTube's process.
+static unsigned long long YTKACEStemFootprint(unsigned long long *most) {
     task_vm_info_data_t info;
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
     const kern_return_t result =
         task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count);
     if (result != KERN_SUCCESS) return 0;
+    if (most != nullptr) *most = (unsigned long long)MAX(info.ledger_phys_footprint_peak, 0);
     return (unsigned long long)info.phys_footprint;
 }
 
-// How much more it may use. Nothing to say is no reason to stop.
+// How much more it may use. That is 0 for an app over its limit, but also where
+// there is none to tell, as in the simulator. No iPhone with iOS 17 has a limit
+// under a gigabyte, so below that it's the second.
 static size_t YTKACEStemRoom(void) {
     const size_t room = os_proc_available_memory();
-    return room != 0 ? room : SIZE_MAX;
+    if (room == 0 && YTKACEStemFootprint(nullptr) < (1ull << 30)) return SIZE_MAX;
+    return room;
+}
+
+// Says where the work is and what it has taken, and has it on the disk before
+// going on: when iOS stops the app, this is all there is to go by.
+static void YTKACEStemNote(NSString *step) {
+    unsigned long long most = 0;
+    const unsigned long long now = YTKACEStemFootprint(&most);
+    const size_t room = YTKACEStemRoom();
+    YTKACEDownloadLog(@"stem", @"%@: %lluMB in use, %lluMB at most, %@ left", step, now >> 20,
+        most >> 20, room == SIZE_MAX ? @"?" : [NSString stringWithFormat:@"%zuMB", room >> 20]);
+    YTKACEFlushDownloadLog();
+}
+
+static NSString *YTKACEStemNoMemory(void) {
+    return YTKACELocalized(
+        @"There wasn't enough memory to separate this audio. Close YouTube, open it again, "
+        @"then try once more.");
+}
+
+// Asks YouTube, and everything else in it, to let go of what it can make again.
+static void YTKACEStemAskForRoom(void) {
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        [NSNotificationCenter.defaultCenter
+            postNotificationName:UIApplicationDidReceiveMemoryWarningNotification
+                          object:UIApplication.sharedApplication];
+    });
+    [NSThread sleepForTimeInterval:0.5];
 }
 
 #pragma mark - Working buffers
@@ -200,6 +201,7 @@ struct YTKACEStemWork {
     float *frame = nullptr;                   // n_fft: one frame at a time
     float *dft[4] = { nullptr, nullptr, nullptr, nullptr };
     float *taper = nullptr;                   // n_fft - hop: the short ends
+    float *spectrum = nullptr;                // what the network takes and gives
     vDSP_DFT_Setup forward = nullptr;
     vDSP_DFT_Setup inverse = nullptr;
 
@@ -214,7 +216,8 @@ struct YTKACEStemWork {
 
     BOOL prepare(void) {
         const size_t floats = 4 * YTKACEStemSpan + 2 * YTKACEStemOverlap +
-                              5 * YTKACEStemFFT + (YTKACEStemFFT - YTKACEStemHop);
+                              5 * YTKACEStemFFT + (YTKACEStemFFT - YTKACEStemHop) +
+                              YTKACEStemBins * YTKACEStemBinStep;
         // calloc rather than a C++ container: a refused allocation inside
         // YouTube has to turn into a message, not a throw that takes the app
         // down with it.
@@ -243,6 +246,8 @@ struct YTKACEStemWork {
             cursor += YTKACEStemFFT;
         }
         taper = cursor;
+        cursor += YTKACEStemFFT - YTKACEStemHop;
+        spectrum = cursor;
 
         // torch.istft divides the overlap-add by the window summed over the
         // frames that reach each sample. The window is rectangular, so that sum
@@ -266,7 +271,7 @@ struct YTKACEStemWork {
 
 #pragma mark - Reading the input
 
-// The model only knows 44.1 kHz stereo, and YouTube's audio is usually 48 kHz,
+// The network only knows 44.1 kHz stereo, and YouTube's audio is usually 48 kHz,
 // so everything goes through a converter on the way in. It is pulled a buffer
 // at a time rather than read whole: a five minute song as floats is over a
 // hundred megabytes, which is not something to hold inside YouTube.
@@ -396,7 +401,7 @@ static NSURL *YTKACEStemPlainCopy(NSURL *input, NSURL *folder, BOOL (^cancelled)
 
 #pragma mark - Writing the output
 
-// AAC in an m4a at the rate the model works at. 256 kbps for the pair is about
+// AAC in an m4a at the rate the network works at. 256 kbps for the pair is about
 // twice what YouTube sends, so this second encoding costs little; the encoder's
 // own rate when it won't take that one.
 static AVAudioFile *YTKACEStemWriter(NSURL *output, NSError **error) {
@@ -433,23 +438,14 @@ static void YTKACEStemReflect(float *buffer) {
     }
 }
 
-// The largest element index the given strides reach, plus one: enough to turn
-// an unexpected layout away instead of reading or writing past the buffer.
-static size_t YTKACEStemReach(size_t planes, size_t planeStride,
-                              size_t binStride, size_t frameStride) {
-    return (planes - 1) * planeStride + (YTKACEStemBins - 1) * binStride +
-           (YTKACEStemFrames - 1) * frameStride + 1;
-}
-
-// Writes the chunk's spectra into the model's input.
-static void YTKACEStemAnalyse(YTKACEStemWork *work, float *values, size_t planeStride,
-                              size_t binStride, size_t frameStride) {
+// Writes the chunk's spectra where the network takes them.
+static void YTKACEStemAnalyse(YTKACEStemWork *work) {
     DSPSplitComplex packed = { work->dft[0], work->dft[1] };
     DSPSplitComplex spectrum = { work->dft[2], work->dft[3] };
-    const size_t nyquist = (YTKACEStemBins - 1) * binStride;
+    const size_t nyquist = (YTKACEStemBins - 1) * YTKACEStemBinStep;
     for (size_t frame = 0; frame < YTKACEStemFrames; frame++) {
         for (size_t channel = 0; channel < 2; channel++) {
-            // There is no window to multiply by - the model was traced on a
+            // There is no window to multiply by - the network was trained on a
             // rectangular one - so the samples go in untouched and the scale
             // goes on the bins afterwards, which is 2048 multiplies apiece
             // rather than 4096.
@@ -464,79 +460,46 @@ static void YTKACEStemAnalyse(YTKACEStemWork *work, float *values, size_t planeS
                        (vDSP_Length)(YTKACEStemFFT / 2));
             vDSP_vsmul(spectrum.imagp, 1, &YTKACEStemForwardScale, spectrum.imagp, 1,
                        (vDSP_Length)(YTKACEStemFFT / 2));
-            // The planes run [channel][real/imag], so the two of a channel sit
-            // next to each other: L_re, L_im, R_re, R_im.
-            const size_t re = (2 * channel) * planeStride + frame * frameStride;
-            const size_t im = (2 * channel + 1) * planeStride + frame * frameStride;
+            // The two planes of a channel sit next to each other: L_re, L_im,
+            // R_re, R_im.
+            float *re = work->spectrum + 2 * channel * YTKACEStemFrames + frame;
+            float *im = re + YTKACEStemFrames;
             // vDSP keeps the two real bins in one slot: DC in the real part,
-            // Nyquist in the imaginary one. This model wants a bin for each,
+            // Nyquist in the imaginary one. The network wants a bin for each,
             // and neither of them has an imaginary part to give.
-            values[re] = spectrum.realp[0];
-            values[im] = 0.0f;
-            values[re + nyquist] = spectrum.imagp[0];
-            values[im + nyquist] = 0.0f;
+            re[0] = spectrum.realp[0];
+            im[0] = 0.0f;
+            re[nyquist] = spectrum.imagp[0];
+            im[nyquist] = 0.0f;
             for (size_t bin = 1; bin < YTKACEStemFFT / 2; bin++) {
-                values[re + bin * binStride] = spectrum.realp[bin];
-                values[im + bin * binStride] = spectrum.imagp[bin];
+                re[bin * YTKACEStemBinStep] = spectrum.realp[bin];
+                im[bin * YTKACEStemBinStep] = spectrum.imagp[bin];
             }
         }
     }
 }
 
-// Turns the parts named in `parts` back into sound, overlap-added into `sum`.
-static void YTKACEStemSynthesise(YTKACEStemWork *work, const float *values,
-                                 size_t planeStride, size_t binStride,
-                                 size_t frameStride, const size_t *parts,
-                                 size_t partCount) {
+// Turns what the network gave back into sound, overlap-added into `sum`.
+static void YTKACEStemSynthesise(YTKACEStemWork *work) {
     memset(work->sum[0], 0, YTKACEStemSpan * sizeof(float));
     memset(work->sum[1], 0, YTKACEStemSpan * sizeof(float));
     // The same two pairs as the analysis, in the same places: the even and odd
     // samples in the first, the bins in the second.
     DSPSplitComplex packed = { work->dft[0], work->dft[1] };
     DSPSplitComplex spectrum = { work->dft[2], work->dft[3] };
-    const size_t nyquist = (YTKACEStemBins - 1) * binStride;
+    const size_t nyquist = (YTKACEStemBins - 1) * YTKACEStemBinStep;
     for (size_t frame = 0; frame < YTKACEStemFrames; frame++) {
         for (size_t channel = 0; channel < 2; channel++) {
-            // More than one part is the backing track, and the three are added
-            // up here, as bins, rather than rebuilt one at a time and added as
-            // sound: the transform is linear, so the answer is the same, and
-            // this pays for one inverse instead of three.
-            //
-            // Adding what the model found also beats taking the voice off the
-            // mix. The four parts don't add back up to the mix exactly, so a
-            // subtraction leaves that difference in the backing track as a
-            // ghost of the voice; adding drums, bass and other leaves out
-            // whatever none of them caught, which is only ever quiet.
-            for (size_t part = 0; part < partCount; part++) {
-                // [part][channel][real/imag]: four planes a part.
-                const size_t base = parts[part] * YTKACEStemPlanes;
-                const size_t re = (base + 2 * channel) * planeStride +
-                                  frame * frameStride;
-                const size_t im = (base + 2 * channel + 1) * planeStride +
-                                  frame * frameStride;
-                // Back into the one slot vDSP keeps the two real bins in. The
-                // imaginary part a real bin was given is dropped, which is what
-                // an inverse real transform does with it anyway.
-                const float dc = values[re];
-                const float top = values[re + nyquist];
-                if (part == 0) {
-                    spectrum.realp[0] = dc;
-                    spectrum.imagp[0] = top;
-                } else {
-                    spectrum.realp[0] += dc;
-                    spectrum.imagp[0] += top;
-                }
-                for (size_t bin = 1; bin < YTKACEStemFFT / 2; bin++) {
-                    const float real = values[re + bin * binStride];
-                    const float imaginary = values[im + bin * binStride];
-                    if (part == 0) {
-                        spectrum.realp[bin] = real;
-                        spectrum.imagp[bin] = imaginary;
-                    } else {
-                        spectrum.realp[bin] += real;
-                        spectrum.imagp[bin] += imaginary;
-                    }
-                }
+            const float *re = work->spectrum + 2 * channel * YTKACEStemFrames + frame;
+            const float *im = re + YTKACEStemFrames;
+            // Back into the one slot vDSP keeps the two real bins in. The
+            // imaginary part a real bin was given is dropped, which is what an
+            // inverse real transform does with it anyway.
+            spectrum.realp[0] = re[0];
+            spectrum.imagp[0] = re[nyquist];
+            for (size_t bin = 1; bin < YTKACEStemFFT / 2; bin++) {
+                spectrum.realp[bin] = re[bin * YTKACEStemBinStep];
+                spectrum.imagp[bin] = im[bin * YTKACEStemBinStep];
             }
             vDSP_DFT_Execute(work->inverse, spectrum.realp, spectrum.imagp,
                              packed.realp, packed.imagp);
@@ -578,9 +541,8 @@ static float YTKACEStemWeight(size_t index) {
 
 #pragma mark - Being in the background
 
-// iOS doesn't let an app use the GPU from the background, and what the model
-// answers around then can't be trusted: it may fail, or come back with parts
-// of it never worked out.
+// Behind other apps iOS holds an app up, cuts its downloads off, and stops one
+// that keeps the processor busy, which this does. So the work waits.
 static std::atomic<bool> YTKACEStemAway(false);
 static std::atomic<unsigned> YTKACEStemTimesAway(0);
 
@@ -612,127 +574,22 @@ static BOOL YTKACEStemWaitForApp(BOOL (^cancelled)(void)) {
     return cancelled == nil || !cancelled();
 }
 
-#pragma mark - The model
+#pragma mark - The weights
 
-// The model on the given hardware, or nil with a line to show in `message`,
-// which stays nil when it was cancelled.
-API_AVAILABLE(ios(17.0))
-static MLModel *YTKACEStemEngine(MLComputeUnits units,
-                                 void (^fetching)(int64_t bytes, int64_t total),
-                                 BOOL (^cancelled)(void), NSString **message) {
+// Nil with a line to show in `message`, which stays nil when it was cancelled.
+static NSData *YTKACEStemFetchWeights(void (^fetching)(int64_t bytes, int64_t total),
+                                      BOOL (^cancelled)(void), NSString **message) {
     while (YTKACEStemWaitForApp(cancelled)) {
         const unsigned before = YTKACEStemTimesAway.load();
         NSString *failure = nil;
-        MLModel *model = nil;
-        @autoreleasepool {
-            model = YTKACELoadStemModel(units, fetching, cancelled, &failure);
-        }
-        if (model != nil) return model;
-        // Making it ready uses the GPU too, and iOS may have cut a download off.
+        NSData *weights = YTKACEStemWeights(fetching, cancelled, &failure);
+        if (weights != nil) return weights;
+        // Behind other apps the download may have been cut off.
         if (YTKACEStemTimesAway.load() != before) continue;
         *message = failure;
         return nil;
     }
     return nil;
-}
-
-// Whether the package is the one this file is written for.
-API_AVAILABLE(ios(17.0))
-static BOOL YTKACEStemModelFits(MLModel *model) {
-    MLModelDescription *described = model.modelDescription;
-    MLMultiArrayConstraint *constraint =
-        described.inputDescriptionsByName[YTKACEStemInputName].multiArrayConstraint;
-    MLFeatureDescription *answered = described.outputDescriptionsByName[YTKACEStemOutputName];
-    if (constraint != nil && answered.multiArrayConstraint != nil &&
-        constraint.dataType == MLMultiArrayDataTypeFloat32 && constraint.shape.count == 4 &&
-        constraint.shape[1].unsignedLongValue == YTKACEStemPlanes &&
-        constraint.shape[2].unsignedLongValue == YTKACEStemBins &&
-        constraint.shape[3].unsignedLongValue == YTKACEStemFrames) return YES;
-    YTKACEDownloadLog(@"stem", @"this model takes %@ shaped %@ of type %ld and gives %@",
-        described.inputDescriptionsByName.allKeys, constraint.shape, (long)constraint.dataType,
-        described.outputDescriptionsByName.allKeys);
-    return NO;
-}
-
-// Asks the model about the chunk in `feature`. Nil when it gave nothing, or
-// when `cancelled` said to stop.
-API_AVAILABLE(ios(17.0))
-static MLMultiArray *YTKACEStemPredict(MLModel *model, MLMultiArray *feature,
-                                       BOOL (^cancelled)(void)) {
-    NSUInteger failures = 0;
-    while (YTKACEStemWaitForApp(cancelled)) {
-        const unsigned before = YTKACEStemTimesAway.load();
-        NSError *failure = nil;
-        MLMultiArray *answer = nil;
-        // Of its own, so an answer that isn't used is gone before the next.
-        @autoreleasepool {
-            MLDictionaryFeatureProvider *provider = [[MLDictionaryFeatureProvider alloc]
-                initWithDictionary:@{ YTKACEStemInputName: feature } error:&failure];
-            id<MLFeatureProvider> result = provider != nil
-                ? [model predictionFromFeatures:provider error:&failure] : nil;
-            answer = [result featureValueForName:YTKACEStemOutputName].multiArrayValue;
-        }
-        if (YTKACEStemTimesAway.load() != before) {
-            YTKACEDownloadLog(@"stem", @"went to the background, asking again");
-            continue;
-        }
-        if (answer != nil) return answer;
-        failures += 1;
-        YTKACEDownloadLog(@"stem", @"no answer: %@ %ld %@", failure.domain, (long)failure.code,
-            failure.localizedDescription ?: @"unknown");
-        if (failures == 2) return nil;
-        // The GPU can come back a moment after the app does.
-        [NSThread sleepForTimeInterval:1.0];
-    }
-    return nil;
-}
-
-// Writes the chunk's spectra into the model's input. The strides are read each
-// time: the array may hand over other memory, laid out another way, from one
-// call to the next.
-API_AVAILABLE(ios(17.0))
-static BOOL YTKACEStemFill(YTKACEStemWork *work, MLMultiArray *feature) {
-    __block BOOL fits = NO;
-    [feature getMutableBytesWithHandler:^(void *bytes, NSInteger size,
-                                          NSArray<NSNumber *> *strides) {
-        if (strides.count != 4) return;
-        const NSInteger plane = strides[1].integerValue;
-        const NSInteger bin = strides[2].integerValue;
-        const NSInteger frame = strides[3].integerValue;
-        if (plane <= 0 || bin <= 0 || frame <= 0 || size < 0) return;
-        const size_t need = YTKACEStemReach(YTKACEStemPlanes, (size_t)plane, (size_t)bin,
-                                            (size_t)frame) * sizeof(float);
-        if ((size_t)size < need) return;
-        YTKACEStemAnalyse(work, (float *)bytes, (size_t)plane, (size_t)bin, (size_t)frame);
-        fits = YES;
-    }];
-    return fits;
-}
-
-// Rebuilds the parts named in `parts` out of the model's answer, into
-// work->sum. NO when the answer isn't laid out the way it has to be.
-API_AVAILABLE(ios(17.0))
-static BOOL YTKACEStemRebuild(YTKACEStemWork *work, MLMultiArray *answer, const size_t *parts,
-                              size_t partCount) {
-    NSArray<NSNumber *> *strides = answer.strides;
-    if (answer.dataType != MLMultiArrayDataTypeFloat32 || strides.count != 4 ||
-        answer.count != (NSInteger)(YTKACEStemOutPlanes * YTKACEStemBins * YTKACEStemFrames)) {
-        return NO;
-    }
-    const NSInteger plane = strides[1].integerValue;
-    const NSInteger bin = strides[2].integerValue;
-    const NSInteger frame = strides[3].integerValue;
-    if (plane <= 0 || bin <= 0 || frame <= 0) return NO;
-    const size_t need = YTKACEStemReach(YTKACEStemOutPlanes, (size_t)plane, (size_t)bin,
-                                        (size_t)frame) * sizeof(float);
-    __block BOOL fits = NO;
-    [answer getBytesWithHandler:^(const void *bytes, NSInteger size) {
-        if (size < 0 || (size_t)size < need) return;
-        YTKACEStemSynthesise(work, (const float *)bytes, (size_t)plane, (size_t)bin,
-                             (size_t)frame, parts, partCount);
-        fits = YES;
-    }];
-    return fits;
 }
 
 #pragma mark - Whether an answer can be right
@@ -753,50 +610,25 @@ static float YTKACEStemPeak(float *const *sides) {
     return peak;
 }
 
-// How much of the mix is missing from the four parts put back together in
-// work->sum, as a share of its energy.
-static double YTKACEStemLeftover(const YTKACEStemWork *work) {
-    double whole = 0.0;
-    double missing = 0.0;
-    for (size_t channel = 0; channel < 2; channel++) {
-        const float *mix = work->chunk[channel] + YTKACEStemPad;
-        const float *sum = work->sum[channel] + YTKACEStemPad;
-        for (size_t index = 0; index < YTKACEStemChunk; index++) {
-            const double wanted = mix[index];
-            const double lost = wanted - sum[index];
-            whole += wanted * wanted;
-            missing += lost * lost;
-        }
-    }
-    return whole > 0.0 ? missing / whole : 0.0;
-}
-
 #pragma mark - The separation
 
 // Runs the whole thing on the calling thread and answers nil, or a line to show
 // the person. `stopped` is set when the caller asked for it to stop.
-API_AVAILABLE(ios(17.0))
 static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
                                void (^fetching)(int64_t bytes, int64_t total),
                                void (^progress)(double fraction),
                                BOOL (^cancelled)(void), BOOL *stopped) {
-    size_t partList[YTKACEStemPartCount];
-    const size_t partCount = YTKACEStemPartsForKind(kind, partList);
-    if (partCount == 0) {
-        YTKACEDownloadLog(@"stem", @"no parts make up kind %ld", (long)kind);
-        return YTKACELocalized(@"Something went wrong partway. Try again.");
+    bool parts[YTKACEStemNetwork::Parts];
+    YTKACEStemPartsForKind(kind, parts);
+    YTKACEStemNote(@"starting");
+    if (YTKACEStemRoom() < YTKACEStemRoomToStart) {
+        YTKACEStemAskForRoom();
+        YTKACEStemNote(@"asked for room");
     }
-    static const size_t everyPart[YTKACEStemPartCount] = {
-        YTKACEStemPartDrums, YTKACEStemPartBass, YTKACEStemPartOther, YTKACEStemPartVocals
-    };
-
-    const size_t room = YTKACEStemRoom();
-    YTKACEDownloadLog(@"stem", @"room %zuMB footprint %lluMB", room >> 20,
-        YTKACEStemFootprint() >> 20);
     YTKACEStemWork work;
-    if (room < YTKACEStemRoomToStart || !work.prepare()) {
+    if (YTKACEStemRoom() < YTKACEStemRoomToStart || !work.prepare()) {
         YTKACEDownloadLog(@"stem", @"not enough room to start");
-        return YTKACELocalized(@"There wasn't enough memory to separate this audio.");
+        return YTKACEStemNoMemory();
     }
 
     YTKACEStemSource source;
@@ -878,33 +710,24 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
         return YTKACELocalized(@"The separated audio could not be saved.");
     }
 
-    // The GPU, or the CPU where that can't be had. Not the Neural Engine, which
-    // only works in Float16: this network doesn't fit in that (StemModel.h).
     NSString *failure = nil;
-    BOOL onCPU = room < YTKACEStemRoomForGPU;
-    MLModel *model = YTKACEStemEngine(onCPU ? MLComputeUnitsCPUOnly : MLComputeUnitsCPUAndGPU,
-                                      fetching, cancelled, &failure);
-    // Without the model there is nothing the CPU could do better.
-    if (model == nil && failure != nil && !onCPU && YTKACEStemModelReady()) {
-        failure = nil;
-        model = YTKACEStemEngine(MLComputeUnitsCPUOnly, fetching, cancelled, &failure);
-        onCPU = YES;
-    }
+    NSData *weights = YTKACEStemFetchWeights(fetching, cancelled, &failure);
     if (cancelled != nil && cancelled()) {
         *stopped = YES;
         return nil;
     }
-    if (model == nil) return failure ?: YTKACELocalized(@"The audio tools could not be loaded.");
-    failure = nil;
-    if (!YTKACEStemModelFits(model)) return YTKACELocalized(@"The audio tools could not be loaded.");
-
-    MLMultiArray *feature = [[MLMultiArray alloc]
-        initWithShape:@[ @1, @(YTKACEStemPlanes), @(YTKACEStemBins), @(YTKACEStemFrames) ]
-             dataType:MLMultiArrayDataTypeFloat32 error:&error];
-    if (feature == nil) {
-        YTKACEDownloadLog(@"stem", @"no room for the model's input: %@",
-            error.localizedDescription ?: @"unknown");
-        return YTKACELocalized(@"There wasn't enough memory to separate this audio.");
+    if (weights == nil) return failure ?: YTKACELocalized(@"The audio tools could not be loaded.");
+    if (!YTKACEStemWaitForApp(cancelled)) {
+        *stopped = YES;
+        return nil;
+    }
+    if (YTKACEStemRoom() < YTKACEStemRoomToOpen) YTKACEStemAskForRoom();
+    // They have been checked, so memory is all that can be wanting.
+    YTKACEStemNetwork network;
+    if (YTKACEStemRoom() < YTKACEStemRoomToOpen ||
+        !network.open(weights.bytes, weights.length)) {
+        YTKACEStemNote(@"no memory for the network");
+        return YTKACEStemNoMemory();
     }
 
     const double ratio = YTKACEStemRate / reading.sampleRate;
@@ -915,18 +738,20 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
     size_t written = 0;
     size_t gathered = 0;
     size_t chunk = 0;
-    double reported = -1.0;
-    double inference = 0.0;
-    // Whether the model has been seen to work, on a chunk loud enough to tell,
-    // and what the GPU left out when it didn't look like it.
-    BOOL proved = NO;
-    double doubted = -1.0;
+    __block double reported = -1.0;
+    void (^tell)(double) = ^(double fraction) {
+        fraction = MIN(fraction, 1.0);
+        if (progress == nil || (fraction - reported < 0.01 && fraction < 1.0)) return;
+        reported = fraction;
+        dispatch_async(dispatch_get_main_queue(), ^{ progress(fraction); });
+    };
+    double working = 0.0;
     BOOL heard = NO;
-    unsigned long long peak = YTKACEStemFootprint();
     const CFAbsoluteTime runStarted = CFAbsoluteTimeGetCurrent();
+    YTKACEStemNote(@"ready");
+    tell(0.0);
 
-    // A pool a chunk: each one makes a fresh provider and a fresh output array,
-    // and sixty megabytes of those left lying about is how this kills YouTube.
+    // A pool a chunk, for what reading and writing the files leaves about.
     while (failure == nil) @autoreleasepool {
         if (cancelled != nil && cancelled()) {
             *stopped = YES;
@@ -938,12 +763,6 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
             YTKACEDownloadLog(@"stem", @"gave up after %zu chunks for %zu frames",
                 chunk, expected);
             failure = YTKACELocalized(@"Something went wrong partway. Try again.");
-            break;
-        }
-        if (YTKACEStemRoom() < YTKACEStemRoomToGoOn) {
-            YTKACEDownloadLog(@"stem", @"room %zuMB footprint %lluMB, stopping",
-                YTKACEStemRoom() >> 20, YTKACEStemFootprint() >> 20);
-            failure = YTKACELocalized(@"There wasn't enough memory to separate this audio.");
             break;
         }
         // Chunk n holds the song from n * stride to n * stride + chunk. The
@@ -970,93 +789,20 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
         }
         YTKACEStemReflect(work.chunk[0]);
         YTKACEStemReflect(work.chunk[1]);
-        // How loud this chunk of the mix is. A quiet one says nothing about
-        // whether the model works.
+        // How loud this chunk of the mix is.
         const float mixPeak = YTKACEStemPeak(work.chunk);
 
-        if (!YTKACEStemFill(&work, feature)) {
-            YTKACEDownloadLog(@"stem", @"the model's input is laid out as %@", feature.strides);
-            failure = YTKACELocalized(@"Something went wrong partway. Try again.");
+        YTKACEStemAnalyse(&work);
+
+        // Measured once the app is in front: it may have been away for minutes.
+        if (!YTKACEStemWaitForApp(cancelled)) {
+            *stopped = YES;
             break;
         }
-
-        // Until there is an answer to go on with: the GPU's, or the CPU's when
-        // the GPU's can't be right.
-        while (failure == nil) {
-            const CFAbsoluteTime asked = CFAbsoluteTimeGetCurrent();
-            MLMultiArray *predicted = YTKACEStemPredict(model, feature, cancelled);
-            if (cancelled != nil && cancelled()) {
-                *stopped = YES;
-                break;
-            }
-            const double took = CFAbsoluteTimeGetCurrent() - asked;
-            inference += took;
-            NSString *fault = predicted == nil ? @"no answer" : nil;
-            double leftover = -1.0;
-            if (predicted != nil && !proved && mixPeak > YTKACEStemLoud) {
-                leftover = YTKACEStemRebuild(&work, predicted, everyPart, YTKACEStemPartCount)
-                    ? YTKACEStemLeftover(&work) : 1.0;
-                YTKACEDownloadLog(@"stem", @"chunk %zu took %.2fs cpu=%d, the parts leave out %.1f dB",
-                    chunk + 1, took, onCPU, 10.0 * log10(leftover + 1.0e-12));
-                if (onCPU || leftover < YTKACEStemMostLeftOut) {
-                    proved = YES;
-                } else {
-                    doubted = leftover;
-                    fault = @"the parts don't add up";
-                }
-            }
-            if (fault == nil && !YTKACEStemRebuild(&work, predicted, partList, partCount)) {
-                YTKACEDownloadLog(@"stem", @"the model's output is shaped %@ laid out as %@ of type %ld",
-                    predicted.shape, predicted.strides, (long)predicted.dataType);
-                fault = @"another layout";
-            }
-            if (fault == nil) {
-                const float rebuilt = YTKACEStemPeak(work.sum);
-                if (!std::isfinite(rebuilt)) {
-                    fault = @"not a number";
-                } else if (mixPeak > YTKACEStemAudible && rebuilt < YTKACEStemSilent) {
-                    // Taken for an answer from the CPU, which has nothing to
-                    // lose it in.
-                    if (!onCPU) fault = @"silence";
-                } else {
-                    heard = YES;
-                }
-            }
-            if (fault == nil) {
-                // Music that doesn't add up on the CPU either is just like
-                // that, and the GPU is many times faster.
-                if (onCPU && doubted >= 0.0 && leftover > doubted * 0.5) {
-                    YTKACEDownloadLog(@"stem", @"back to the GPU");
-                    predicted = nil;
-                    model = nil;
-                    model = YTKACEStemEngine(MLComputeUnitsCPUAndGPU, fetching, cancelled, &failure);
-                    onCPU = NO;
-                }
-                doubted = -1.0;
-                break;
-            }
-            YTKACEDownloadLog(@"stem", @"chunk %zu: %@ cpu=%d footprint %lluMB", chunk + 1, fault,
-                onCPU, YTKACEStemFootprint() >> 20);
-            if (onCPU) {
-                failure = YTKACELocalized(@"Something went wrong partway. Try again.");
-                break;
-            }
-            // One of them at a time: each takes a few hundred megabytes.
-            predicted = nil;
-            model = nil;
-            model = YTKACEStemEngine(MLComputeUnitsCPUOnly, fetching, cancelled, &failure);
-            onCPU = YES;
-            if (model == nil && failure == nil) {
-                *stopped = YES;
-                break;
-            }
-        }
-        if (failure != nil || *stopped) break;
-        const unsigned long long footprint = YTKACEStemFootprint();
-        if (footprint > peak) peak = footprint;
-
-        if (cancelled != nil && cancelled()) {
-            *stopped = YES;
+        if (YTKACEStemRoom() < YTKACEStemRoomToGoOn) YTKACEStemAskForRoom();
+        if (YTKACEStemRoom() < YTKACEStemRoomToGoOn) {
+            YTKACEStemNote(@"not enough room to go on");
+            failure = YTKACEStemNoMemory();
             break;
         }
         // This chunk settles the song from its own start up to where the next
@@ -1066,6 +812,34 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
         const size_t settling = source.spent ? YTKACEStemChunk : YTKACEStemStride;
         const size_t waiting = gathered > written ? gathered - written : 0;
         const size_t emit = MIN(settling, waiting);
+        const CFAbsoluteTime asked = CFAbsoluteTimeGetCurrent();
+        const double before = (double)written / (double)expected;
+        const double share = (double)emit / (double)expected / YTKACEStemNetwork::Steps;
+        int step = 0;
+        const bool through = network.run(work.spectrum, parts, [&]() -> bool {
+            tell(MIN(before + share * (double)++step, 0.99));
+            return !YTKACEStemWaitForApp(cancelled);
+        });
+        if (!through) {
+            *stopped = YES;
+            break;
+        }
+        const double took = CFAbsoluteTimeGetCurrent() - asked;
+        working += took;
+        YTKACEStemSynthesise(&work);
+        const float rebuilt = YTKACEStemPeak(work.sum);
+        YTKACEStemNote([NSString stringWithFormat:@"chunk %zu took %.1fs, %.4f of %.4f", chunk + 1,
+            took, rebuilt, mixPeak]);
+        if (!std::isfinite(rebuilt)) {
+            failure = YTKACELocalized(@"Something went wrong partway. Try again.");
+            break;
+        }
+        if (mixPeak <= YTKACEStemAudible || rebuilt >= YTKACEStemSilent) heard = YES;
+
+        if (cancelled != nil && cancelled()) {
+            *stopped = YES;
+            break;
+        }
         const BOOL blending = chunk > 0;
         size_t done = 0;
         const float low = -1.0f;
@@ -1125,24 +899,15 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
         }
         chunk++;
 
-        if (progress != nil) {
-            const double fraction = MIN(1.0, (double)written / (double)expected);
-            if (fraction - reported >= 0.01 || fraction >= 1.0) {
-                reported = fraction;
-                dispatch_async(dispatch_get_main_queue(), ^{ progress(fraction); });
-            }
-        }
-        if (source.spent && written >= gathered) break;
+        // All of it only once it is, whatever that rounds to.
+        const BOOL finished = source.spent && written >= gathered;
+        tell(finished ? 1.0 : MIN((double)written / (double)expected, 0.99));
+        if (finished) break;
     }
 
-    // Let the model go before the file is finished: it is the largest thing
-    // here by far, and nothing below needs it.
-    model = nil;
-    feature = nil;
-    YTKACEDownloadLog(@"stem",
-        @"%zu frames of %zu in %zu chunks cpu=%d, %.1fs of model in %.1fs, peak %lluMB",
-        written, expected, chunk, onCPU, inference,
-        CFAbsoluteTimeGetCurrent() - runStarted, peak >> 20);
+    YTKACEStemNote([NSString stringWithFormat:
+        @"%zu frames of %zu in %zu chunks, %.1fs of the network in %.1fs", written, expected, chunk,
+        working, CFAbsoluteTimeGetCurrent() - runStarted]);
     // AVAudioFile has no -close before iOS 18; letting the last reference go is
     // what finishes the file, and the caller moves it as soon as this returns.
     writer = nil;
@@ -1160,7 +925,7 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
 #pragma mark - The way in
 
 BOOL YTKACEStemSeparationAvailable(void) {
-    // The model is specification version 8, which Core ML reads from iOS 17 on.
+    // YouTube asks for iOS 17 by now, and nothing older has been tried.
     if (@available(iOS 17.0, *)) return YES;
     return NO;
 }
@@ -1198,10 +963,8 @@ void YTKACESeparateStem(NSURL *input, NSURL *output, YTKACEStemKind kind,
             @autoreleasepool {
                 // An exception here would take YouTube down with it.
                 @try {
-                    if (@available(iOS 17.0, *)) {
-                        failure = YTKACEStemRun(input, output, kind, fetching, progress,
-                                                cancelled, &stopped);
-                    }
+                    failure = YTKACEStemRun(input, output, kind, fetching, progress, cancelled,
+                                            &stopped);
                 } @catch (NSException *exception) {
                     YTKACEDownloadLog(@"stem", @"exception %@: %@", exception.name,
                         exception.reason ?: @"");

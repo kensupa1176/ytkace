@@ -7,7 +7,7 @@
 NS_ASSUME_NONNULL_BEGIN
 
 // Takes a song apart: the drums, the bass, the voice, or everything but the
-// voice. A model does the work, so it runs over a file that has been
+// voice. A neural network does the work, so it runs over a file that has been
 // downloaded, not while something plays. iOS 17 and up.
 
 typedef NS_ENUM(NSInteger, YTKACEStemKind) {
@@ -26,14 +26,14 @@ FOUNDATION_EXPORT NSString *YTKACEStemKindName(YTKACEStemKind kind);
 // The suffix put on the file that is written, like " [Bass]".
 FOUNDATION_EXPORT NSString *YTKACEStemKindSuffix(YTKACEStemKind kind);
 
-// YES on iOS 17 and up, where the model can run at all.
+// YES on iOS 17 and up.
 FOUNDATION_EXPORT BOOL YTKACEStemSeparationAvailable(void);
 
 // Writes `kind` of `input` (any audio file iOS can read) to `output` as an
-// m4a. The model is fetched first when it isn't there yet, which `fetching`
-// hears about. `cancelled` is asked often and from a background queue;
-// returning YES stops the work and leaves no output. The other blocks run on
-// the main queue. While YouTube is in the background the work waits, and goes
+// m4a. The network's weights are fetched first when they aren't there yet, which
+// `fetching` hears about. `cancelled` is asked often and from a background
+// queue; returning YES stops the work and leaves no output. The other blocks run
+// on the main queue. While YouTube is in the background the work waits, and goes
 // on when it's back. `output` has to be in a folder of its own: a file iOS
 // doesn't open as audio is unpacked beside it first.
 FOUNDATION_EXPORT void YTKACESeparateStem(NSURL *input,
@@ -47,8 +47,8 @@ FOUNDATION_EXPORT void YTKACESeparateStem(NSURL *input,
 // YES while one is being taken apart; there is only ever one.
 FOUNDATION_EXPORT BOOL YTKACEStemSeparationRunning(void);
 
-// The model has to be fetched and compiled once before it runs, which the first
-// separation does. NO until then, for saying why that one takes longer.
+// The network's weights have to be fetched once, which the first separation does.
+// NO until then, for saying why that one takes longer.
 FOUNDATION_EXPORT BOOL YTKACEStemModelReady(void);
 // Deletes what that left on the disk, and answers how much it was; the next
 // separation fetches it again. 0 while one is running.

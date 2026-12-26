@@ -7,6 +7,14 @@ NS_ASSUME_NONNULL_BEGIN
 typedef void (^YTKACEClipRangeHandler)(NSTimeInterval start, NSTimeInterval end,
                                        BOOL audioOnly, NSDictionary *_Nullable post);
 
+typedef NS_ENUM(NSInteger, YTKACEClipScrub) {
+    YTKACEClipScrubBegan = 0,
+    YTKACEClipScrubMoved,
+    YTKACEClipScrubEnded,
+    // The finger was taken away from it, by a call or the sheet going.
+    YTKACEClipScrubCancelled,
+};
+
 // The range sheet's trimmer bar, also used where a background clip is chosen.
 // Set start and end, then setNeedsLayout; `changed` follows the handles.
 @interface YTKACEClipTimeline : UIControl
@@ -21,7 +29,7 @@ typedef void (^YTKACEClipRangeHandler)(NSTimeInterval start, NSTimeInterval end,
 @property(nonatomic, copy, nullable) void (^windowChanged)(void);
 // Set, the playhead can be moved as well: by the knob under it, by its line, or
 // with a tap inside the range. The bar then needs 16 points more for the knob.
-@property(nonatomic, copy, nullable) void (^scrubbed)(NSTimeInterval time, BOOL finished);
+@property(nonatomic, copy, nullable) void (^scrubbed)(NSTimeInterval time, YTKACEClipScrub phase);
 // 0 start handle, 1 end handle, 2 the whole range, 3 the zoomed part (on the
 // overview), 4 the playhead; -1 when nothing is held.
 @property(nonatomic, assign) NSInteger dragging;

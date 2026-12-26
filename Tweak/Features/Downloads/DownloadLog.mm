@@ -1,8 +1,10 @@
 #import "DownloadLog.h"
 
-
+#import <sys/utsname.h>
 
 static const NSUInteger YTKACEDownloadLogLimit = 512 * 1024;
+// What is kept from before the app was last opened.
+static const NSUInteger YTKACEDownloadLogKept = 64 * 1024;
 
 static NSURL *YTKACEDownloadLogURL(void) {
     static NSURL *cached = nil;
@@ -124,6 +126,17 @@ static void YTKACENoteLogRepeats(void) {
     YTKACELogRepeats = 0;
 }
 
+// The end of a log, from the start of a line: cut inside a character, none of it
+// could be read as text any more.
+static NSData *YTKACELogEnd(NSData *data, NSUInteger length) {
+    if (data.length <= length) return data;
+    const NSUInteger start = data.length - length;
+    const NSRange line = [data rangeOfData:[NSData dataWithBytes:"\n" length:1] options:0
+                                     range:NSMakeRange(start, length)];
+    const NSUInteger from = line.length != 0 ? NSMaxRange(line) : start;
+    return [data subdataWithRange:NSMakeRange(from, data.length - from)];
+}
+
 // Runs on the log queue.
 static void YTKACEFlushLog(void) {
     YTKACELogFlushScheduled = NO;
@@ -146,10 +159,8 @@ static void YTKACEFlushLog(void) {
     [handle closeAndReturnError:nil];
     if (size + bytes.length <= YTKACEDownloadLogLimit) return;
     NSData *data = [NSData dataWithContentsOfURL:URL];
-    NSUInteger keep = YTKACEDownloadLogLimit * 3 / 4;
-    if (data.length > keep) {
-        [[data subdataWithRange:NSMakeRange(data.length - keep, keep)] writeToURL:URL atomically:YES];
-    }
+    if (data.length == 0) return;
+    [YTKACELogEnd(data, YTKACEDownloadLogLimit * 3 / 4) writeToURL:URL atomically:YES];
 }
 
 static void YTKACEWriteLogLine(NSString *identifier, NSString *message) {
@@ -176,6 +187,26 @@ static void YTKACEWriteLogLine(NSString *identifier, NSString *message) {
                            YTKACEDownloadLogQueue(), ^{ YTKACEFlushLog(); });
         }
     });
+}
+
+void YTKACEOpenDownloadLog(NSString *version) {
+    dispatch_async(YTKACEDownloadLogQueue(), ^{
+        NSURL *URL = YTKACEDownloadLogURL();
+        NSData *data = [NSData dataWithContentsOfURL:URL];
+        if (data.length <= YTKACEDownloadLogKept) return;
+        [YTKACELogEnd(data, YTKACEDownloadLogKept) writeToURL:URL atomically:YES];
+    });
+    struct utsname machine;
+    uname(&machine);
+    NSProcessInfo *process = NSProcessInfo.processInfo;
+    YTKACEDownloadLog(@"log", @"===== opened: %@, YouTube %@, %s, iOS %@, %.1f GB of memory =====",
+        version, NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"?",
+        machine.machine, process.operatingSystemVersionString,
+        (double)process.physicalMemory / (1024.0 * 1024.0 * 1024.0));
+}
+
+void YTKACEFlushDownloadLog(void) {
+    dispatch_sync(YTKACEDownloadLogQueue(), ^{ YTKACEFlushLog(); });
 }
 
 NSString *YTKACEDownloadLogContents(void) {

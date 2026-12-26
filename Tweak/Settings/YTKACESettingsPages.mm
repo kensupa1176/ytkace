@@ -3155,7 +3155,7 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
                 @"is left. There are no more parts than that, so a way of playing, like an arpeggio "
                 @"or a solo, can't be asked for. It needs iOS 17 or later and takes from tens of "
                 @"seconds to a few minutes a song; ask for several and they're done one after "
-                @"another. The first time, about 13 MB is downloaded to get ready. Keep YouTube "
+                @"another. The first time, about 11 MB is downloaded to get ready. Keep YouTube "
                 @"open until it's done; the screen stays on by itself. The result is never "
                 @"perfect: a little of the voice stays in the backing track, and the voice keeps "
                 @"its echo.")

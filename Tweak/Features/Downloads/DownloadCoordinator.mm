@@ -3327,7 +3327,7 @@ static NSDictionary *YTKACEPreferredCaptionChoice(NSArray<NSDictionary *> *choic
             YTKACELocalized(@"Something went wrong partway. Try again.")];
         return;
     }
-    // The first song also has the model fetched and made ready.
+    // The first song also has the network's weights fetched.
     NSString *stage = YTKACELocalized(@"Separating audio");
     NSString *preparing = YTKACELocalized(@"Getting ready (takes a moment)");
     [YTKACEDownloadProgressView.sharedView updateJob:identifier
@@ -3339,10 +3339,9 @@ static NSDictionary *YTKACEPreferredCaptionChoice(NSArray<NSDictionary *> *choic
     YTKACESeparateStem(job.input, output, job.kind, ^(int64_t bytes, int64_t total) {
         if (job.cancelled) return;
         YTKACEStemKeepAwake(YES);
-        // The last tenth is for compiling it, which has nothing to count. The
-        // card has no room for the total beside this stage.
+        // The card has no room for the total beside this stage.
         [YTKACEDownloadProgressView.sharedView updateJob:identifier stage:preparing
-            progress:0.9 * (double)bytes / (double)total downloadedBytes:bytes totalBytes:0];
+            progress:(double)bytes / (double)total downloadedBytes:bytes totalBytes:0];
     }, ^(double fraction) {
         if (job.cancelled) return;
         YTKACEStemKeepAwake(YES);

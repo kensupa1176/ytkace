@@ -54,15 +54,13 @@ How to raise YouTube's volume past 100% in `Tweak/Features/Playback/YouTubeVolum
 
 ## SCNet separation model
 
-Separate Vocals and Backing, and Backing Track Only in the download menu, run `SCNet`, a Core ML conversion of a music source separation model that writes four parts: drums, bass, other and vocals. It isn't shipped in the build. The first time a song is taken apart, about 13 MB is fetched from the [`stem-model`](https://github.com/kensupa1176/ytkace/tree/stem-model) branch of this repository, checked, and compiled on the device. The conversion is `SCNet_fp32.mlpackage` from [simopa71/preso-stems](https://huggingface.co/simopa71/preso-stems), as it was published in December 2026; that page has since been taken down. The one change is that its larger weights are stored in 8 and 16 bits, which that branch's README describes. The files that are fetched have these SHA-256 sums:
+Separate Vocals and Backing, and Backing Track Only in the download menu, use `SCNet`, a music source separation network that finds four parts in a song: drums, bass, other and vocals. YTKACE works it out with its own code, `Tweak/Features/Downloads/StemNetwork.mm`, written after the published network; the STFT around it and the overlap-add that rebuilds the sound are its own as well.
 
-- `Manifest.json`: `ec12c22b1fde29a7427e665c223d9f69fa5987f7759d6b61cf1d4a19a41d5dea`
-- `Data/com.apple.CoreML/model.mlmodel`: `5ee0e9a754123d067e6dfa654e51bc816509c789cbc31adc7dea043a3b653b3b`
-- `Data/com.apple.CoreML/weights/weight.bin`: `a9c181a16028618c05a212eed6897941a93540c3ef4b0e670cedc0ca209b843b`
+The trained weights aren't shipped in the build. The first time a song is taken apart, about 11 MB is fetched from the [`stem-model`](https://github.com/kensupa1176/ytkace/tree/stem-model) branch of this repository and checked. They were taken from `SCNet_fp32.mlpackage`, a Core ML conversion in [simopa71/preso-stems](https://huggingface.co/simopa71/preso-stems) as it was published in December 2026; that page has since been taken down. The larger tables are stored in 8 bits, which that branch's README describes. The file has this SHA-256 sum:
 
-Only the STFT around the model and the overlap-add that rebuilds the sound were written for YTKACE.
+- `SCNet_int8.bin`: `0657e22b44ae6a6b8ab6e963ef82231fa26e8aab912cea01f41ad292a7193cd4`
 
-The model itself is **SCNet**, by **Weinan Tong** and the other authors of *SCNet: Sparse Compression Network for Music Source Separation*, published at [starrytong/SCNet](https://github.com/starrytong/SCNet) and trained on MUSDB18-HQ. Both the code and the trained weights are released under the MIT licence: asked about redistribution in [issue #35](https://github.com/starrytong/SCNet/issues/35) of that repository, the author stated that the trained weights are MIT as well and may be passed on, converted formats included, with attribution. The Core ML conversion is released under the MIT licence too. MUSDB18-HQ, the data the weights were trained on, is itself licensed for research and education.
+The network itself is **SCNet**, by **Weinan Tong** and the other authors of *SCNet: Sparse Compression Network for Music Source Separation*, published at [starrytong/SCNet](https://github.com/starrytong/SCNet) and trained on MUSDB18-HQ. Both the code and the trained weights are released under the MIT licence: asked about redistribution in [issue #35](https://github.com/starrytong/SCNet/issues/35) of that repository, the author stated that the trained weights are MIT as well and may be passed on, converted formats included, with attribution. The Core ML conversion is released under the MIT licence too. MUSDB18-HQ, the data the weights were trained on, is itself licensed for research and education.
 
 > MIT License
 >

@@ -101,7 +101,7 @@ static void YTKACEInstallModules(void) {
 __attribute__((constructor))
 static void YTKACEEntryPoint(void) {
     @autoreleasepool {
-        YTKACEClearDownloadLog();
+        YTKACEOpenDownloadLog([NSString stringWithFormat:@"%@ (%@)", YTKACEVersion, YTKACEBuild]);
         YTKACERegisterDefaults();
         YTKACEScheduleFirstLaunch();
         YTKACEInstallModules();

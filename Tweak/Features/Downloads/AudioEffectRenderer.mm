@@ -3,6 +3,8 @@
 
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
+#import <UIKit/UIKit.h>
+#import <atomic>
 #import <stddef.h>
 #import <string.h>
 #import <unistd.h>
@@ -15,6 +17,32 @@ static NSString *const YTKACEAudioEffectDomain = @"YTKACEAudioEffect";
 // that many read, so three seconds of lead is far more than enough.
 static const AVAudioFrameCount YTKACEEffectReadChunk = 32768;
 static const AVAudioFramePosition YTKACEEffectReadAhead = 131072;
+
+// Behind other apps iOS stops one that keeps the processor busy for a minute,
+// which an hour of audio would. There the work rests in between.
+static std::atomic<bool> YTKACEEffectAway(false);
+static const CFTimeInterval YTKACEEffectStint = 0.1;
+// How many are at it. Together they get what one alone would, two fifths of the
+// time.
+static std::atomic<int> YTKACEEffectRunning(0);
+
+// On the main queue.
+static void YTKACEEffectWatchApp(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        [center addObserverForName:UIApplicationDidEnterBackgroundNotification
+                            object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+            YTKACEEffectAway.store(true);
+        }];
+        [center addObserverForName:UIApplicationWillEnterForegroundNotification
+                            object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+            YTKACEEffectAway.store(false);
+        }];
+    });
+    YTKACEEffectAway.store(UIApplication.sharedApplication.applicationState ==
+                           UIApplicationStateBackground);
+}
 
 YTKACEEffectSettings YTKACEDownloadEffectsOff(void) {
     YTKACEEffectSettings effects = {};
@@ -316,6 +344,7 @@ static NSError *YTKACERenderAudioEffect(NSURL *inputURL, NSURL *outputURL,
     BOOL readAll = feeds ? NO : YES;
     NSUInteger stalls = 0;
     double reported = 0.0;
+    CFAbsoluteTime rested = CFAbsoluteTimeGetCurrent();
     // A pool a round: an hour of audio is tens of thousands of rounds.
     while (failure == nil && engine.manualRenderingSampleTime < target) @autoreleasepool {
         if (cancelled != nil && cancelled()) {
@@ -389,6 +418,12 @@ static NSError *YTKACERenderAudioEffect(NSURL *inputURL, NSURL *outputURL,
                 progress(fraction);
             }
         }
+        if (YTKACEEffectAway.load() &&
+            CFAbsoluteTimeGetCurrent() - rested >= YTKACEEffectStint) {
+            const int running = MAX(YTKACEEffectRunning.load(), 1);
+            [NSThread sleepForTimeInterval:YTKACEEffectStint * (2.5 * running - 1.0)];
+            rested = CFAbsoluteTimeGetCurrent();
+        }
     }
     [player stop];
     [engine stop];
@@ -427,16 +462,19 @@ static NSError *YTKACERenderAudioEffect(NSURL *inputURL, NSURL *outputURL,
     const double pitch = isfinite(semitones) ? MIN(MAX(semitones, -24.0), 24.0) : 0.0;
     const double rate = isfinite(speed) && speed > 0.0 ? MIN(MAX(speed, 0.25), 4.0) : 1.0;
     const YTKACEEffectSettings checked = YTKACEEffectsChecked(effects);
+    dispatch_async(dispatch_get_main_queue(), ^{ YTKACEEffectWatchApp(); });
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         const CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
         NSError *error = nil;
         // Everything is let go of inside the pool, which closes the new file
         // before FFmpeg or the library opens it: AVAudioFile has no -close
         // before iOS 18.
+        YTKACEEffectRunning.fetch_add(1);
         @autoreleasepool {
             error = YTKACERenderAudioEffect(inputURL, outputURL, pitch, rate, checked,
                                             progress, cancelled);
         }
+        YTKACEEffectRunning.fetch_sub(1);
         if (error != nil) [NSFileManager.defaultManager removeItemAtURL:outputURL error:nil];
         YTKACEDownloadLog(@"effect", @"render elapsed=%.1fs error=%@",
             CFAbsoluteTimeGetCurrent() - started, error.localizedDescription ?: @"none");
