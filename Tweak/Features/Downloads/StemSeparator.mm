@@ -102,6 +102,9 @@ static const double YTKACEStemMostLeftOut = 0.01;
 // until a device's log says better.
 static const size_t YTKACEStemRoomToStart = (size_t)500 << 20;
 static const size_t YTKACEStemRoomToGoOn = (size_t)120 << 20;
+// On the GPU it came to 1.2 GB in the simulator, on the CPU to next to nothing.
+// Slower is better than YouTube being stopped.
+static const size_t YTKACEStemRoomForGPU = (size_t)1400 << 20;
 
 // Frames read from the file and handed to the writer at a time.
 static const AVAudioFrameCount YTKACEStemReadChunk = 16384;
@@ -878,10 +881,11 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
     // The GPU, or the CPU where that can't be had. Not the Neural Engine, which
     // only works in Float16: this network doesn't fit in that (StemModel.h).
     NSString *failure = nil;
-    BOOL onCPU = NO;
-    MLModel *model = YTKACEStemEngine(MLComputeUnitsCPUAndGPU, fetching, cancelled, &failure);
+    BOOL onCPU = room < YTKACEStemRoomForGPU;
+    MLModel *model = YTKACEStemEngine(onCPU ? MLComputeUnitsCPUOnly : MLComputeUnitsCPUAndGPU,
+                                      fetching, cancelled, &failure);
     // Without the model there is nothing the CPU could do better.
-    if (model == nil && failure != nil && YTKACEStemModelReady()) {
+    if (model == nil && failure != nil && !onCPU && YTKACEStemModelReady()) {
         failure = nil;
         model = YTKACEStemEngine(MLComputeUnitsCPUOnly, fetching, cancelled, &failure);
         onCPU = YES;
