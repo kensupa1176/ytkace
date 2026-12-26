@@ -1,17 +1,26 @@
-# SCNet, with 8-bit weights
+# The weights of SCNet
 
-The model YTKACE takes songs apart with. It isn't in the app; the app fetches it from here, by commit, the first time a song is taken apart.
+What YTKACE takes songs apart with. It isn't in the app; the app fetches it from here, by commit, the first time a song is taken apart.
 
-It is `SCNet_fp32.mlpackage` from simopa71/preso-stems, a Core ML conversion of [SCNet](https://github.com/starrytong/SCNet) that writes four parts: drums, bass, other and vocals. Only the way its weights are stored was changed, which takes it from 46 MB to 13 MB:
+[SCNet](https://github.com/starrytong/SCNet) is a network that finds four parts in a song: drums, bass, other and vocals. These are its published weights by way of `SCNet_fp32.mlpackage` from simopa71/preso-stems, a Core ML conversion.
 
-- the 99 largest weights of its `lstm`, `conv`, `conv_transpose` and `linear` layers are signed 8-bit numbers with one Float32 scale for each output channel (`constexpr_affine_dequantize`);
-- the 8 other arrays of 2048 numbers or more are Float16 (`constexpr_cast`);
-- the rest, and every other operation in the program, is as it was. The network still works in Float32.
+## `SCNet_int8.bin`
 
-| File | Bytes | SHA-256 |
-| --- | --- | --- |
-| `Manifest.json` | 617 | `ec12c22b1fde29a7427e665c223d9f69fa5987f7759d6b61cf1d4a19a41d5dea` |
-| `Data/com.apple.CoreML/model.mlmodel` | 381513 | `5ee0e9a754123d067e6dfa654e51bc816509c789cbc31adc7dea043a3b653b3b` |
-| `Data/com.apple.CoreML/weights/weight.bin` | 12454208 | `a9c181a16028618c05a212eed6897941a93540c3ef4b0e670cedc0ca209b843b` |
+What the app uses now. The network is worked out by YTKACE's own code (`Tweak/Features/Downloads/StemNetwork.mm` in `main`), and this holds its tables in the order that comes to them. All numbers are little-endian:
+
+- `YTKSCN01`, the number of tables (`uint32`), and a zero (`uint32`);
+- for each table: whether it holds whole numbers (`uint32`), its rows and columns (`uint32` each), and a zero (`uint32`); if it does, one Float32 scale for each row; the numbers, Float32 or signed 8-bit, row by row; and zeros up to the next 16 bytes.
+
+The 99 largest tables are kept in 8 bits, everything else in Float32.
+
+| Bytes | SHA-256 |
+| --- | --- |
+| 10901648 | `0657e22b44ae6a6b8ab6e963ef82231fa26e8aab912cea01f41ad292a7193cd4` |
+
+## `SCNet_int8.mlpackage`
+
+The same weights inside the Core ML conversion, for the build of 26 December 2026 that ran it with Core ML. Nothing newer uses it.
+
+## Licence
 
 SCNet is by Weinan Tong and the other authors of *SCNet: Sparse Compression Network for Music Source Separation*, and is under the MIT licence in `LICENSE`, trained weights included. It was trained on MUSDB18-HQ, which is itself licensed for research and education.
