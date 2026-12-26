@@ -54,11 +54,11 @@ How to raise YouTube's volume past 100% in `Tweak/Features/Playback/YouTubeVolum
 
 ## SCNet separation model
 
-Separate Vocals and Backing, and Backing Track Only in the download menu, run `SCNet`, a Core ML conversion of a music source separation model that writes four parts: drums, bass, other and vocals. It is shipped in the build, unmodified, as `Resources/YTKACE.bundle/Stem/SCNet_fp32.mlpackage` (about 45 MB), and compiled on the device the first time a song is taken apart. The conversion is `SCNet_fp32.mlpackage` from [simopa71/preso-stems](https://huggingface.co/simopa71/preso-stems), as it was published in December 2026; that page has since been taken down. Its files have these SHA-256 sums:
+Separate Vocals and Backing, and Backing Track Only in the download menu, run `SCNet`, a Core ML conversion of a music source separation model that writes four parts: drums, bass, other and vocals. It isn't shipped in the build. The first time a song is taken apart, about 13 MB is fetched from the [`stem-model`](https://github.com/kensupa1176/ytkace/tree/stem-model) branch of this repository, checked, and compiled on the device. The conversion is `SCNet_fp32.mlpackage` from [simopa71/preso-stems](https://huggingface.co/simopa71/preso-stems), as it was published in December 2026; that page has since been taken down. The one change is that its larger weights are stored in 8 and 16 bits, which that branch's README describes. The files that are fetched have these SHA-256 sums:
 
 - `Manifest.json`: `ec12c22b1fde29a7427e665c223d9f69fa5987f7759d6b61cf1d4a19a41d5dea`
-- `Data/com.apple.CoreML/model.mlmodel`: `1a96b1efe357797abca675f0d854924a6056b7cc8785ebe4725febd9aae124d0`
-- `Data/com.apple.CoreML/weights/weight.bin`: `19068667fcbdb502673e9b15a3887170303b4c5aac99550dc923ad11f794cd37`
+- `Data/com.apple.CoreML/model.mlmodel`: `5ee0e9a754123d067e6dfa654e51bc816509c789cbc31adc7dea043a3b653b3b`
+- `Data/com.apple.CoreML/weights/weight.bin`: `a9c181a16028618c05a212eed6897941a93540c3ef4b0e670cedc0ca209b843b`
 
 Only the STFT around the model and the overlap-add that rebuilds the sound were written for YTKACE.
 

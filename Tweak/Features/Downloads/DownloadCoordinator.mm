@@ -3327,16 +3327,23 @@ static NSDictionary *YTKACEPreferredCaptionChoice(NSArray<NSDictionary *> *choic
             YTKACELocalized(@"Something went wrong partway. Try again.")];
         return;
     }
-    // The first song also has the model made ready, which takes a while with
-    // nothing to count.
+    // The first song also has the model fetched and made ready.
     NSString *stage = YTKACELocalized(@"Separating audio");
+    NSString *preparing = YTKACELocalized(@"Getting ready (takes a moment)");
     [YTKACEDownloadProgressView.sharedView updateJob:identifier
-        stage:YTKACEStemModelReady() ? stage : YTKACELocalized(@"Getting ready (takes a moment)")
+        stage:YTKACEStemModelReady() ? stage : preparing
         progress:0.0 downloadedBytes:0 totalBytes:0];
     YTKACEDownloadLog(identifier, @"stem start");
     NSURL *output = [job.folder URLByAppendingPathComponent:@"stem.m4a"];
     __weak YTKACEDownloadCoordinator *weakSelf = self;
-    YTKACESeparateStem(job.input, output, job.kind, ^(double fraction) {
+    YTKACESeparateStem(job.input, output, job.kind, ^(int64_t bytes, int64_t total) {
+        if (job.cancelled) return;
+        YTKACEStemKeepAwake(YES);
+        // The last tenth is for compiling it, which has nothing to count. The
+        // card has no room for the total beside this stage.
+        [YTKACEDownloadProgressView.sharedView updateJob:identifier stage:preparing
+            progress:0.9 * (double)bytes / (double)total downloadedBytes:bytes totalBytes:0];
+    }, ^(double fraction) {
         if (job.cancelled) return;
         YTKACEStemKeepAwake(YES);
         [YTKACEDownloadProgressView.sharedView updateJob:identifier stage:stage

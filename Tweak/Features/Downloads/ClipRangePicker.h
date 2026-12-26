@@ -19,8 +19,11 @@ typedef void (^YTKACEClipRangeHandler)(NSTimeInterval start, NSTimeInterval end,
 @property(nonatomic, copy, nullable) NSArray<NSNumber *> *chapterStarts;
 @property(nonatomic, copy, nullable) void (^changed)(NSInteger handle, BOOL finished);
 @property(nonatomic, copy, nullable) void (^windowChanged)(void);
+// Set, the playhead can be moved as well: by the knob under it, by its line, or
+// with a tap inside the range. The bar then needs 16 points more for the knob.
+@property(nonatomic, copy, nullable) void (^scrubbed)(NSTimeInterval time, BOOL finished);
 // 0 start handle, 1 end handle, 2 the whole range, 3 the zoomed part (on the
-// overview); -1 when nothing is held.
+// overview), 4 the playhead; -1 when nothing is held.
 @property(nonatomic, assign) NSInteger dragging;
 // How much slower than the finger a held handle moves: 1, 0.5, 0.25 or 0.1.
 @property(nonatomic, assign) CGFloat fineScale;
@@ -35,7 +38,8 @@ typedef void (^YTKACEClipRangeHandler)(NSTimeInterval start, NSTimeInterval end,
 
 // Download a Range: a sheet with the video's timeline. Two handles mark the
 // start and end; when the video is the one playing, moving them seeks the
-// player above the sheet so the frame shows, and the range can be previewed.
+// player above the sheet so the frame shows, and the range can be previewed. The
+// playhead between them can be moved to hear what is where.
 // The range is saved as a video or as audio, or posted to YouTube with the
 // privacy and title chosen in the sheet.
 @interface YTKACEClipRangeController : UIViewController

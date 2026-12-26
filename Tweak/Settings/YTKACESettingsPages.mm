@@ -3002,7 +3002,7 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
         if (YTKACEDownloadProgressView.sharedView.jobSnapshot.count == 0) {
             freed += YTKACEPurgeDownloadScratch(YES);
         }
-        // Made again from the one in the app the next time it's needed.
+        // Fetched again the next time it's needed.
         freed += (NSUInteger)YTKACEPurgeStemModel();
         freed += YTKACEPurgeSystemCaches();
         NSString *summary = freed == 0
@@ -3155,9 +3155,10 @@ static NSDictionary *YTKACEDownloadsDefinition(void) {
                 @"is left. There are no more parts than that, so a way of playing, like an arpeggio "
                 @"or a solo, can't be asked for. It needs iOS 17 or later and takes from tens of "
                 @"seconds to a few minutes a song; ask for several and they're done one after "
-                @"another. Keep YouTube open until it's done; the screen stays on by itself. The "
-                @"result is never perfect: a little of the voice stays in the backing track, and "
-                @"the voice keeps its echo.")
+                @"another. The first time, about 13 MB is downloaded to get ready. Keep YouTube "
+                @"open until it's done; the screen stays on by itself. The result is never "
+                @"perfect: a little of the voice stays in the backing track, and the voice keeps "
+                @"its echo.")
         ],
         @[
             YTKACEToggleDetail(@"Exclude Downloads from iCloud Backup",

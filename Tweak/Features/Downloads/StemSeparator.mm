@@ -614,17 +614,18 @@ static BOOL YTKACEStemWaitForApp(BOOL (^cancelled)(void)) {
 // The model on the given hardware, or nil with a line to show in `message`,
 // which stays nil when it was cancelled.
 API_AVAILABLE(ios(17.0))
-static MLModel *YTKACEStemEngine(MLComputeUnits units, BOOL (^cancelled)(void),
-                                 NSString **message) {
+static MLModel *YTKACEStemEngine(MLComputeUnits units,
+                                 void (^fetching)(int64_t bytes, int64_t total),
+                                 BOOL (^cancelled)(void), NSString **message) {
     while (YTKACEStemWaitForApp(cancelled)) {
         const unsigned before = YTKACEStemTimesAway.load();
         NSString *failure = nil;
         MLModel *model = nil;
         @autoreleasepool {
-            model = YTKACELoadStemModel(units, &failure);
+            model = YTKACELoadStemModel(units, fetching, cancelled, &failure);
         }
         if (model != nil) return model;
-        // Making it ready uses the GPU too.
+        // Making it ready uses the GPU too, and iOS may have cut a download off.
         if (YTKACEStemTimesAway.load() != before) continue;
         *message = failure;
         return nil;
@@ -773,6 +774,7 @@ static double YTKACEStemLeftover(const YTKACEStemWork *work) {
 // the person. `stopped` is set when the caller asked for it to stop.
 API_AVAILABLE(ios(17.0))
 static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
+                               void (^fetching)(int64_t bytes, int64_t total),
                                void (^progress)(double fraction),
                                BOOL (^cancelled)(void), BOOL *stopped) {
     size_t partList[YTKACEStemPartCount];
@@ -877,10 +879,11 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
     // only works in Float16: this network doesn't fit in that (StemModel.h).
     NSString *failure = nil;
     BOOL onCPU = NO;
-    MLModel *model = YTKACEStemEngine(MLComputeUnitsCPUAndGPU, cancelled, &failure);
-    if (model == nil && failure != nil) {
-        NSString *second = nil;
-        model = YTKACEStemEngine(MLComputeUnitsCPUOnly, cancelled, &second);
+    MLModel *model = YTKACEStemEngine(MLComputeUnitsCPUAndGPU, fetching, cancelled, &failure);
+    // Without the model there is nothing the CPU could do better.
+    if (model == nil && failure != nil && YTKACEStemModelReady()) {
+        failure = nil;
+        model = YTKACEStemEngine(MLComputeUnitsCPUOnly, fetching, cancelled, &failure);
         onCPU = YES;
     }
     if (cancelled != nil && cancelled()) {
@@ -1022,7 +1025,7 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
                     YTKACEDownloadLog(@"stem", @"back to the GPU");
                     predicted = nil;
                     model = nil;
-                    model = YTKACEStemEngine(MLComputeUnitsCPUAndGPU, cancelled, &failure);
+                    model = YTKACEStemEngine(MLComputeUnitsCPUAndGPU, fetching, cancelled, &failure);
                     onCPU = NO;
                 }
                 doubted = -1.0;
@@ -1037,7 +1040,7 @@ static NSString *YTKACEStemRun(NSURL *input, NSURL *output, YTKACEStemKind kind,
             // One of them at a time: each takes a few hundred megabytes.
             predicted = nil;
             model = nil;
-            model = YTKACEStemEngine(MLComputeUnitsCPUOnly, cancelled, &failure);
+            model = YTKACEStemEngine(MLComputeUnitsCPUOnly, fetching, cancelled, &failure);
             onCPU = YES;
             if (model == nil && failure == nil) {
                 *stopped = YES;
@@ -1163,6 +1166,7 @@ BOOL YTKACEStemSeparationRunning(void) {
 }
 
 void YTKACESeparateStem(NSURL *input, NSURL *output, YTKACEStemKind kind,
+                        void (^fetching)(int64_t bytes, int64_t total),
                         void (^progress)(double fraction),
                         BOOL (^cancelled)(void),
                         void (^completion)(BOOL saved, NSString *error)) {
@@ -1191,7 +1195,8 @@ void YTKACESeparateStem(NSURL *input, NSURL *output, YTKACEStemKind kind,
                 // An exception here would take YouTube down with it.
                 @try {
                     if (@available(iOS 17.0, *)) {
-                        failure = YTKACEStemRun(input, output, kind, progress, cancelled, &stopped);
+                        failure = YTKACEStemRun(input, output, kind, fetching, progress,
+                                                cancelled, &stopped);
                     }
                 } @catch (NSException *exception) {
                     YTKACEDownloadLog(@"stem", @"exception %@: %@", exception.name,
