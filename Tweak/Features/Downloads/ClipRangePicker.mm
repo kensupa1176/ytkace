@@ -756,6 +756,9 @@ static UIView *YTKACEClipPlainView(void) {
 @property(nonatomic, assign) NSTimeInterval origin;
 // The player was seen going on by itself, whoever started it.
 @property(nonatomic, assign) BOOL running;
+// When it last was, or was told to: a preview that hasn't gone on for a while
+// was stopped from outside, with YouTube's own button or by a call.
+@property(nonatomic, assign) CFTimeInterval movedAt;
 // It was stopped for a handle that is being moved.
 @property(nonatomic, assign) BOOL held;
 @property(nonatomic, assign) NSUInteger stops;
@@ -1004,6 +1007,7 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     downloadConfiguration.titleAlignment = UIButtonConfigurationTitleAlignmentCenter;
     downloadConfiguration.titleLineBreakMode = NSLineBreakByTruncatingTail;
     downloadConfiguration.subtitleLineBreakMode = NSLineBreakByTruncatingTail;
+    downloadConfiguration.contentInsets = NSDirectionalEdgeInsetsMake(7.0, 8.0, 7.0, 8.0);
     self.downloadButton = [UIButton buttonWithConfiguration:downloadConfiguration primaryAction:nil];
     [self.downloadButton addTarget:self action:@selector(downloadTapped) forControlEvents:UIControlEventTouchUpInside];
     UIStackView *actions = [self row:@[self.previewButton, self.downloadButton] spacing:10.0];
@@ -1312,6 +1316,7 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     self.lastTime = now;
     // A leap is a seek, unless it's played from here and only this was late.
     self.running = now > last && (self.previewing || now - last < 1.0);
+    if (self.running) self.movedAt = CACurrentMediaTime();
     // It isn't played to its very end, where the next video would take over; and
     // this only looks ten times a second.
     NSTimeInterval limit = INFINITY;
@@ -1529,6 +1534,7 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
     self.origin = origin;
     self.target = [self seekPlayer:time];
     self.playedAt = CACurrentMediaTime();
+    self.movedAt = self.playedAt;
     self.lastSeek = self.playedAt;
     self.previewing = YES;
     self.timeline.position = self.target;
@@ -1604,7 +1610,8 @@ static UILabel *YTKACEClipLabel(UIFont *font, UIColor *color) {
         [self refresh];
         [self.timeline reveal:self.activeHandle == 1 ? self.end : self.start];
         // While it plays it's left to, for Current Position to set this one.
-        if (!self.running && !self.previewing) [self hearHandle:self.activeHandle];
+        const BOOL stalled = self.target < 0.0 && CACurrentMediaTime() - self.movedAt > 1.0;
+        if (!self.running && (!self.previewing || stalled)) [self hearHandle:self.activeHandle];
         return;
     }
     // A second tap types the time.
